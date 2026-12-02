@@ -32,6 +32,7 @@ from core.hitl_paths import (
     hitl_idea_log_path,
     hitl_state_dir,
 )
+from core.hitl_tool_client import DECISION_SCOPES
 from core.hitl_util import (
     atomic_write_json,
     atomic_write_text,
@@ -302,6 +303,29 @@ def _compact_json(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
+_DECISION_SCOPE_FIELDS = ("scope", "depends_on_decisions")
+
+
+def _decision_scope_metadata(
+    record: Dict[str, Any], *, idea_type: Optional[str] = None
+) -> Dict[str, Any]:
+    metadata = {key: record[key] for key in _DECISION_SCOPE_FIELDS if key in record}
+    if not metadata:
+        return metadata
+    if (idea_type or record.get("idea_type")) not in {"decision", "proposal"}:
+        raise HitlValidationError("Scope metadata is only valid on decisions and proposals.")
+    if "scope" in metadata and metadata["scope"] not in DECISION_SCOPES:
+        raise HitlValidationError("Scope must be low, medium, high, or unknown.")
+    if "depends_on_decisions" in metadata:
+        links = metadata["depends_on_decisions"]
+        if not isinstance(links, list) or any(
+            not isinstance(link, str) or not link.strip() for link in links
+        ):
+            raise HitlValidationError("depends_on_decisions must be a list of idea IDs.")
+        metadata["depends_on_decisions"] = sorted({link.strip() for link in links})
+    return metadata
+
+
 def _ordered_idea_record(record: Dict[str, Any]) -> Dict[str, Any]:
     ordered: Dict[str, Any] = {}
     for key in IDEA_RECORD_FIELD_ORDER:
@@ -452,6 +476,22 @@ def _validate_premises(premises: List[str], existing_ids: Optional[set[str]]) ->
             "HITL_ERROR unknown_premise\n"
             f"Unknown premise idea id(s): {', '.join(missing)}\n"
             "Run `hitl-view-ideas`, then retry using only finalized idea ids that appear there."
+        )
+
+
+
+def _validate_decision_dependencies(
+    links: List[str], records: Iterable[Dict[str, Any]]
+) -> None:
+    choice_ids = {
+        idea["idea_id"]
+        for idea in records
+        if idea.get("idea_type") in {"decision", "proposal"}
+    }
+    invalid = sorted(set(links) - choice_ids)
+    if invalid:
+        raise HitlValidationError(
+            f"Dependency IDs must refer to prior decisions or proposals: {', '.join(invalid)}."
         )
 
 
@@ -987,6 +1027,7 @@ class HitlIdeaLog:
         payload = {
             key: value for key, value in dict(record).items() if key not in {"idea_id", "timestamp"}
         }
+        payload.update(_decision_scope_metadata(payload))
         payload.setdefault("premises", [])
         payload["premises"] = _normalize_premises(payload["premises"])
         if payload.get("idea_type") == "decision" and "options" in payload:
@@ -1194,6 +1235,10 @@ class HitlIdeaLog:
                     blocks.append(f"  {option['option_id']}: {option['text']}")
             premises = _normalize_premises(record.get("premises"))
             blocks.append(f"premises: {', '.join(premises) if premises else 'none'}")
+            if "scope" in record:
+                blocks.append(f"scope: {record['scope']}")
+            if record.get("depends_on_decisions"):
+                blocks.append(f"depends_on_decisions: {', '.join(record['depends_on_decisions'])}")
             children = used_by.get(record_id, [])
             blocks.append(f"used_by: {', '.join(children) if children else 'none'}")
             artifacts = record.get("related_artifacts")
@@ -1233,6 +1278,13 @@ class HitlIdeaLog:
             raise HitlValidationError(f"Invalid hitl_stage: {record['hitl_stage']}")
         if record["level"] not in LEVELS:
             raise HitlValidationError(f"Invalid level: {record['level']}")
+        scope_metadata = _decision_scope_metadata(record)
+        links = scope_metadata.get("depends_on_decisions", [])
+        if links:
+            if existing_records is None:
+                _validate_premises(links, existing_ids)
+            else:
+                _validate_decision_dependencies(links, existing_records)
         if record["idea_type"] not in IDEA_TYPES:
             raise HitlValidationError(f"Invalid idea_type: {record['idea_type']}")
         idea_id = str(record["idea_id"]).strip()
@@ -3423,7 +3475,8 @@ class HitlRuntime:
         if role == "proposer":
             self._require_exact_payload_fields(
                 payload,
-                fields={"proposal_type", "premises", "proposal"},
+                fields={"proposal_type", "premises", "proposal"}
+                | (payload.keys() & _DECISION_SCOPE_FIELDS),
                 context="Proposal candidate output",
             )
             record = self._record_from_proposal_tool_payload(payload)
@@ -3436,6 +3489,7 @@ class HitlRuntime:
                 "proposal_type": record["proposal_type"],
                 "premises": premises,
                 "proposal": record["proposal"],
+                **_decision_scope_metadata(record),
             }, dependencies
 
         if role == "verifier":
@@ -4614,6 +4668,7 @@ class HitlRuntime:
                     "proposal_type": record.get("proposal_type"),
                     "premises": record.get("premises", []),
                     "proposal": record.get("proposal"),
+                    **_decision_scope_metadata(record),
                     "provenance": {
                         key: record.get(key)
                         for key in ("parent_node_id", "attempt_id")
@@ -8421,6 +8476,12 @@ class HitlRuntime:
             "related_artifacts": _as_related_artifacts(payload.get("related_artifacts")),
             "raised": raised,
         }
+        scope_metadata = _decision_scope_metadata(payload, idea_type=record["idea_type"])
+        links = scope_metadata.get("depends_on_decisions", [])
+        if links:
+            self.validate_visible_idea_premises(links)
+            _validate_decision_dependencies(links, self.log.records())
+        record.update(scope_metadata)
         _apply_runtime_provenance(record, self._tool_context.get("provenance"))
         if idea_type == "decision":
             record["decision_needed"] = _require_text(
@@ -8487,6 +8548,12 @@ class HitlRuntime:
             "proposal": _require_text(payload.get("proposal"), "proposal", "HITL proposal idea"),
             "raised": False,
         }
+        scope_metadata = _decision_scope_metadata(payload, idea_type=record["idea_type"])
+        links = scope_metadata.get("depends_on_decisions", [])
+        if links:
+            self.validate_visible_idea_premises(links)
+            _validate_decision_dependencies(links, self.log.records())
+        record.update(scope_metadata)
         _apply_runtime_provenance(record, self._tool_context.get("provenance"))
         return record
 
@@ -9091,6 +9158,10 @@ class HitlRuntime:
         *,
         existing_ids: Optional[set[str]] = None,
     ) -> None:
+        _validate_premises(
+            _decision_scope_metadata(raised_idea).get("depends_on_decisions", []),
+            existing_ids,
+        )
         for field in [
             "pipeline_stage",
             "hitl_stage",
@@ -9157,6 +9228,7 @@ class HitlRuntime:
             "worker_context": raised_idea.get("context", ""),
             "worker_escalation_reason": raised_idea.get("reason_for_escalation", ""),
             "related_artifacts": _as_related_artifacts(raised_idea.get("related_artifacts")),
+            **_decision_scope_metadata(raised_idea),
             **record_extra,
         }
         if idea_type == "decision":

@@ -558,3 +558,19 @@ The main implementation entry points are:
 The behavioral contracts supplied to workers and the manager live under
 `templates/hitl/`. Those templates define how agents use the runtime protocol;
 the Python runtime remains authoritative for validation and state transitions.
+
+
+## Decision scope
+
+Workers can annotate a reported decision, a raised decision, or a submitted
+proposal with `--scope low|medium|high|unknown`. Low covers a local choice,
+medium covers a cluster of dependent choices, and high covers choices that
+govern or reopen several major research commitments. Use unknown when the
+available evidence is too limited. Scope applies at any stage and independently
+of A/B/C decision authority.
+
+Use `--depends-on-decision I<N>` once per prior finalized decision or proposal
+whose revision would reopen the current choice. The idea log stores these IDs
+as `depends_on_decisions`, separate from supporting premises. The estimated
+scope and links on raised decisions are preserved when the decision is
+finalized. Existing commands and idea records may omit both fields.

@@ -11,7 +11,9 @@ from core.hitl_tool_client import (
     HitlToolClientError,
     add_common_arguments,
     artifacts,
+    add_decision_scope_arguments,
     command_error,
+    decision_scope_payload,
     fail,
     post_to_runtime,
 )
@@ -48,6 +50,7 @@ def _parser() -> argparse.ArgumentParser:
 
     decision = subparsers.add_parser("decision", help="Raise a blocking decision idea.")
     add_common_arguments(decision)
+    add_decision_scope_arguments(decision)
     decision.add_argument("--decision-needed", required=True)
     decision.add_argument(
         "--option",
@@ -75,6 +78,7 @@ def _payload(args: argparse.Namespace) -> Dict[str, Any]:
             raise HitlCommandUsageError("decision ideas require at least one --option.")
         payload["decision_needed"] = args.decision_needed
         payload["options"] = args.option
+        payload.update(decision_scope_payload(args))
     return payload
 
 
