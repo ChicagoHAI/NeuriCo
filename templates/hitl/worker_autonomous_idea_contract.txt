@@ -35,6 +35,22 @@ HITL ideas could inform the judgment. If a prior finalized idea supports the new
 idea, cite it with repeated `--premise I<N>`. Use only idea ids shown by
 `hitl-view-ideas`.
 
+When reporting or raising a decision, or submitting a proposal, mark its
+anticipated downstream scope with `--scope low|medium|high|unknown`:
+- Low: a local choice with few or no dependent decisions, such as selecting a
+  seed for one replicate.
+- Medium: a choice that governs a cluster of dependent decisions, such as
+  replacing a baseline and revisiting its configuration and comparison.
+- High: a choice that governs or reopens several major research commitments,
+  such as replacing a proposal and revisiting the hypotheses, tests, and
+  evaluation. A late revision can have high scope within one investigation.
+- Unknown: the available evidence is too limited to assign scope.
+
+Use repeated `--depends-on-decision I<N>` for prior finalized decisions or
+proposals whose revision would make you revisit this choice. Cite supporting
+evidence separately using `--premise`. Scope describes downstream reach
+independently of stage and A/B/C authority.
+
 NeuriCo runtime owns HITL state. It supplies only the commands legal for this
 worker invocation. Use `hitl-view-ideas` to read finalized ideas and the
 stage-specific reporting, raising, proposal, or finish command described below.

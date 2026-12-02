@@ -131,6 +131,28 @@ def post_to_runtime(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     return parsed
 
 
+DECISION_SCOPES = ("low", "medium", "high", "unknown")
+
+
+def add_decision_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scope", choices=DECISION_SCOPES)
+    parser.add_argument(
+        "--depends-on-decision",
+        action="append",
+        default=[],
+        help="Prior decision or proposal that constrains this choice. Repeat as needed.",
+    )
+
+
+def decision_scope_payload(args: argparse.Namespace) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {}
+    if args.scope is not None:
+        payload["scope"] = args.scope
+    if args.depends_on_decision:
+        payload["depends_on_decisions"] = args.depends_on_decision
+    return payload
+
+
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--category", dest="idea_category", required=True)
     parser.add_argument(
