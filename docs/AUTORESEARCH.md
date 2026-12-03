@@ -52,9 +52,14 @@ uv run python src/core/runner.py <idea_id> --compute-backend dsi-slurm-native \
 
 With `dsi-slurm` or `dsi-slurm-native`, `--continue-recover` first cancels the
 Slurm jobs recorded under the workspace's un-archived `dsi-slurm-artifacts/`
-(the interrupted attempt's jobs) and moves those bundles to
-`logs/interrupted/`, then restores the best checkpoint. The interrupted
-attempt's jobs are not resubmitted; the next iteration starts a new attempt.
+(the interrupted attempt's jobs). A bundle moves to `logs/interrupted/` only
+after `squeue` confirms its job is gone (it waits up to a minute). If a job is
+still queued or `squeue` fails, its bundle stays in `dsi-slurm-artifacts/` and
+recovery stops with the job IDs, so you can check or `scancel` them and rerun
+`--continue-recover`. Recovery then restores the best checkpoint, including
+tracked files such as `scoring/results.json` that the interrupted scorer had
+cleared. The interrupted attempt's jobs are not resubmitted; the next iteration
+starts a new attempt.
 
 With `dsi-slurm-native`, the sealed scorer (`scoring/eval.py`) also runs in a
 Slurm job (`srun`, default `--partition=general --gres=gpu:1 --cpus-per-task=8

@@ -1469,12 +1469,9 @@ def validate_continue_autoresearch_workspace(
         work_dir / "scoring" / "interface.md",
         work_dir / "scoring" / "eval.py",
     ]
-    missing = [str(path.relative_to(work_dir)) for path in required_paths if not path.exists()]
-    if missing:
-        raise ValueError(
-            "Cannot continue AutoResearch because required scoring files are missing: "
-            + ", ".join(missing)
-        )
+
+    def _missing_required():
+        return [str(path.relative_to(work_dir)) for path in required_paths if not path.exists()]
 
     def _disallowed_dirty():
         return [
@@ -1484,7 +1481,13 @@ def validate_continue_autoresearch_workspace(
         ]
 
     status_lines = _disallowed_dirty()
-    if auto_restore and (status_lines or checkpoints.current_sha() != current_best_sha):
+    if auto_restore and (
+        status_lines
+        or checkpoints.current_sha() != current_best_sha
+        # e.g. the scorer was interrupted while scoring files were sealed away;
+        # the saved best commit still tracks them.
+        or _missing_required()
+    ):
         # An interrupted attempt can leave the working tree dirty or HEAD ahead
         # of the saved current best. Restore to current_best_sha and treat the
         # interrupted attempt as rejected. restore_checkpoint resets only tracked
@@ -1495,6 +1498,13 @@ def validate_continue_autoresearch_workspace(
         )
         checkpoints.restore_checkpoint(current_best_sha)
         status_lines = _disallowed_dirty()
+
+    missing = _missing_required()
+    if missing:
+        raise ValueError(
+            "Cannot continue AutoResearch because required scoring files are missing: "
+            + ", ".join(missing)
+        )
 
     if status_lines:
         raise ValueError(

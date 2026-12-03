@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import getpass
 import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
+import time
 from typing import Any, Callable, Dict, Iterator, Optional
 
 from core.compute_backend import get_runtime_compute_backend
@@ -194,43 +197,137 @@ def _job_ids_from_artifacts(work_dir: Path) -> list:
     )
 
 
+class StaleSlurmJobsError(RuntimeError):
+    """Stale Slurm jobs from an interrupted attempt could not be confirmed stopped."""
+
+    def __init__(self, job_ids: list, detail: str):
+        self.job_ids = list(job_ids)
+        super().__init__(
+            "Could not confirm that Slurm job(s) from the interrupted attempt have "
+            f"stopped: {', '.join(self.job_ids)} ({detail}). Their bundles are kept in "
+            "dsi-slurm-artifacts/ so --continue-recover can retry. Check with "
+            f"`squeue -j {','.join(self.job_ids)}`, cancel them with "
+            f"`scancel {' '.join(self.job_ids)}` if needed, then rerun --continue-recover."
+        )
+
+
+def _slurm_argv(idea: Dict[str, Any], argv: list) -> list:
+    """Run a Slurm command locally (native) or on login.ds over SSH (dsi-slurm)."""
+    if is_dsi_slurm_backend(idea):
+        return [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+            "login.ds", " ".join(shlex.quote(part) for part in argv),
+        ]
+    return list(argv)
+
+
+def _queued_job_ids(
+    idea: Dict[str, Any],
+    run: Callable[..., subprocess.CompletedProcess],
+) -> Optional[set]:
+    """Return the base IDs of this user's jobs still known to squeue, or None on failure.
+
+    squeue -j errors on job IDs Slurm has already purged, so list the user's
+    jobs instead and match base IDs (array tasks print as ``<id>_<task>``).
+    """
+    if is_dsi_slurm_backend(idea):
+        argv = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+            "login.ds", 'squeue -h -u "$USER" -o %i',
+        ]
+    else:
+        argv = ["squeue", "-h", "-u", getpass.getuser(), "-o", "%i"]
+    try:
+        result = run(argv, check=False, text=True, capture_output=True)
+    except Exception:
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    return {
+        line.strip().split("_", 1)[0]
+        for line in (getattr(result, "stdout", "") or "").splitlines()
+        if line.strip()
+    }
+
+
 def cancel_stale_dsi_slurm_jobs(
     idea: Dict[str, Any],
     work_dir: Path,
     *,
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+    confirm_timeout: float = 60.0,
+    poll_interval: float = 3.0,
 ) -> list:
     """
     Cancel Slurm jobs left behind by an interrupted attempt.
 
     Jobs are discovered from the workspace's un-archived
-    ``dsi-slurm-artifacts/<JOB_ID>/`` bundles, then the stale bundles are
-    moved into ``logs/`` so they neither block --continue-recover (untracked
-    files) nor leak into the next attempt. Returns the job IDs passed to
-    scancel. Never raises: recovery should proceed even if Slurm is unreachable.
+    ``dsi-slurm-artifacts/<JOB_ID>/`` bundles. After scancel, squeue must
+    confirm each job is gone before its bundle is moved into
+    ``logs/interrupted/`` (so it neither blocks --continue-recover nor leaks
+    into the next attempt). A bundle whose job cannot be confirmed stopped
+    (scancel or squeue failed, or the job is still queued) stays in place and
+    StaleSlurmJobsError is raised, so recovery never starts a new attempt
+    while an old job may still write into the workspace, and a later
+    recovery can retry. Returns the job IDs confirmed stopped.
     """
     from core.dsi_slurm_artifacts import DSI_SLURM_ARTIFACTS_DIR, move_dsi_slurm_artifacts
 
     if not (is_dsi_slurm_backend(idea) or is_dsi_slurm_native_backend(idea)):
         return []
+    work_dir = Path(work_dir)
+    archive = work_dir / "logs" / "interrupted" / DSI_SLURM_ARTIFACTS_DIR
     job_ids = _job_ids_from_artifacts(work_dir)
-    if job_ids:
-        scancel = ["scancel", *job_ids]
-        if is_dsi_slurm_backend(idea):
-            scancel = [
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
-                "login.ds", " ".join(shlex.quote(part) for part in scancel),
-            ]
+    if not job_ids:
         try:
-            run(scancel, check=False, text=True, capture_output=True)
-            print(f"⚠️  Cancelled stale Slurm job(s) from interrupted attempt: {', '.join(job_ids)}")
+            move_dsi_slurm_artifacts(work_dir, archive)
         except Exception as exc:
-            print(f"Warning: failed to cancel stale Slurm jobs {job_ids}: {exc}")
+            print(f"Warning: failed to archive stale dsi-slurm-artifacts: {exc}")
+        return []
+
+    scancel_error = ""
     try:
-        move_dsi_slurm_artifacts(
-            work_dir,
-            Path(work_dir) / "logs" / "interrupted" / DSI_SLURM_ARTIFACTS_DIR,
-        )
+        result = run(_slurm_argv(idea, ["scancel", *job_ids]), check=False, text=True, capture_output=True)
+        if getattr(result, "returncode", 1) != 0:
+            # scancel also fails for jobs that already finished; squeue decides.
+            scancel_error = (getattr(result, "stderr", "") or "").strip() or (
+                f"scancel exited {result.returncode}"
+            )
+    except Exception as exc:
+        scancel_error = str(exc)
+
+    deadline = time.monotonic() + confirm_timeout
+    remaining: Optional[set] = None
+    while True:
+        queued = _queued_job_ids(idea, run)
+        remaining = None if queued is None else {job for job in job_ids if job in queued}
+        if remaining == set() or time.monotonic() >= deadline:
+            break
+        sleep(poll_interval)
+
+    stopped = [] if remaining is None else [job for job in job_ids if job not in remaining]
+    try:
+        if len(stopped) == len(job_ids):
+            move_dsi_slurm_artifacts(work_dir, archive)
+        else:
+            for job in stopped:
+                target = archive / job
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.rmtree(target, ignore_errors=True)
+                shutil.move(str(work_dir / DSI_SLURM_ARTIFACTS_DIR / job), str(target))
     except Exception as exc:
         print(f"Warning: failed to archive stale dsi-slurm-artifacts: {exc}")
-    return job_ids
+
+    if stopped:
+        print(f"⚠️  Cancelled stale Slurm job(s) from interrupted attempt: {', '.join(stopped)}")
+    unconfirmed = [job for job in job_ids if job not in stopped]
+    if unconfirmed:
+        if remaining is None:
+            detail = "squeue failed"
+        else:
+            detail = f"still in squeue after {confirm_timeout:g}s"
+        if scancel_error:
+            detail += f"; scancel: {scancel_error}"
+        raise StaleSlurmJobsError(unconfirmed, detail)
+    return stopped
