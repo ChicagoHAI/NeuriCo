@@ -2288,15 +2288,24 @@ class ResearchPipelineOrchestrator:
         import shlex
 
         dsi_remote_info = None
+        # Only a stage that created an SSH remote workspace may remove one: a
+        # native stage must never act on a leftover dsi-slurm record.
+        created_ssh_workspace = False
         try:
             from core.dsi_slurm_remote import (
+                build_native_workspace_info,
                 create_remote_workspace,
                 is_dsi_slurm_backend,
+                is_dsi_slurm_native_backend,
                 remove_remote_workspace,
             )
 
-            if is_dsi_slurm_backend(idea):
+            if is_dsi_slurm_native_backend(idea):
+                dsi_remote_info = build_native_workspace_info(self.work_dir)
+                print(f"DSI native workspace (shared FS): {dsi_remote_info['remote_root']}")
+            elif is_dsi_slurm_backend(idea):
                 dsi_remote_info = create_remote_workspace(self.work_dir)
+                created_ssh_workspace = True
                 print(f"DSI remote workspace: {dsi_remote_info['remote_root']}")
 
             # Ordinary runs build their standard task prompt here. HITL passes
@@ -2445,7 +2454,7 @@ class ResearchPipelineOrchestrator:
                 self.state.complete_stage("experiment_runner", False, result)
             raise
         finally:
-            if dsi_remote_info is not None:
+            if created_ssh_workspace:
                 try:
                     remove_remote_workspace(self.work_dir)
                 except Exception as cleanup_error:
