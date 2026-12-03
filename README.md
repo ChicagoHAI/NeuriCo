@@ -54,7 +54,7 @@ manifest, credential contract, and local protocol test.
 
 **Provider access:**
 
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or Antigravity CLI (`agy`)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or Antigravity CLI (`agy`; install with `curl -fsSL https://antigravity.google/cli/install.sh | bash`)
 - Provider login uses OAuth; provider API keys are not required
 
 **Recommended for GitHub publishing:**
@@ -152,7 +152,10 @@ the host:
 claude  # or: codex, agy
 ```
 
-In Docker mode, credentials are automatically mounted into containers.
+In Docker mode, credentials are automatically mounted into containers. agy
+stores its login under `~/.gemini/antigravity-cli`. With `--provider agy`,
+NeuriCo uses agy's default model unless you pass `--model`, for example
+`--model gemini-4-neon-xhigh` (`agy models` lists the choices).
 
 ### Workspace configuration
 
