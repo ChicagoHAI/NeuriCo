@@ -32,7 +32,12 @@ import time
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.security import sanitize_text
-from core.agent_cli import CLI_COMMANDS, build_agent_command, build_agent_environment
+from core.agent_cli import (
+    CLI_COMMANDS,
+    build_agent_command,
+    build_agent_environment,
+    encode_agent_prompt,
+)
 from core.research_environment import (
     read_workspace_mode,
     research_environment_template_variables,
@@ -266,7 +271,7 @@ def run_bootstrap_rule_maker(
 
         transcript_file = transcript_path.open("w", encoding="utf-8") if transcript_path else None
         try:
-            process.stdin.write(prompt)
+            process.stdin.write(encode_agent_prompt(cmd, prompt))
             process.stdin.close()
 
             for line in iter(process.stdout.readline, ""):

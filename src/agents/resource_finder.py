@@ -1,7 +1,7 @@
 """
 Resource Finder Agent
 
-This module launches a CLI agent (Claude Code, Codex, or Gemini) to conduct
+This module launches a CLI agent (Claude Code, Codex, or agy) to conduct
 literature review, find and download papers, search for datasets, and gather
 all resources needed for research experimentation.
 
@@ -21,7 +21,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.security import sanitize_text
 from core.agent_runner import run_prebuilt_cli_agent
-from core.agent_cli import CLI_COMMANDS, build_agent_command, build_agent_environment
+from core.agent_cli import (
+    CLI_COMMANDS,
+    build_agent_command,
+    build_agent_environment,
+    encode_agent_prompt,
+)
 
 
 def generate_resource_finder_prompt(
@@ -99,7 +104,7 @@ def run_resource_finder(
     Args:
         idea: Full idea specification
         work_dir: Working directory for research
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         templates_dir: Path to templates directory (auto-detected if None)
         timeout: Maximum execution time in seconds (default: 45 min)
         full_permissions: Allow full permissions to CLI agents (default: True)
@@ -232,12 +237,12 @@ def run_resource_finder(
                 )
 
                 # Send prompt
-                process.stdin.write(prompt)
+                process.stdin.write(encode_agent_prompt(cmd, prompt))
                 process.stdin.close()
 
                 # Stream output to both log file and transcript file (sanitized for security)
                 # For Claude/Codex with JSON flags, the output IS the transcript
-                # For Gemini, the output is regular text but sessions are saved separately
+                # For agy, --output-format stream-json makes the output the transcript too
                 for line in iter(process.stdout.readline, ""):
                     if line:
                         sanitized_line = sanitize_text(line)

@@ -108,7 +108,7 @@ scoring stages).
 |---|---|
 | `--submit` | Submit the idea after conversion (creates the workspace) |
 | `--run` | Run research immediately after submission (requires `--submit`) |
-| `--provider claude\|codex\|gemini` | Provider for repo naming and `--run` execution |
+| `--provider claude\|codex\|agy` | Provider for repo naming and `--run` execution |
 | `--output PATH` | Where to write the converted YAML (default: auto under `ideas/`) |
 | `--no-github` | Skip GitHub repository creation (only with `--submit`) |
 | `--github-org ORG` | GitHub organization (default: `GITHUB_ORG` env var) |

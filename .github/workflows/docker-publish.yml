@@ -72,5 +72,5 @@ jobs:
           docker run --rm --entrypoint claude ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest --version || true
           echo "Codex version:"
           docker run --rm --entrypoint codex ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest --version || true
-          echo "Gemini version:"
-          docker run --rm --entrypoint gemini ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest --version || true
+          echo "agy version:"
+          docker run --rm --entrypoint agy ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest --version || true

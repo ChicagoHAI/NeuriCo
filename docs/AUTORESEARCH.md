@@ -18,7 +18,7 @@ iterations:
 | `./neurico run <idea_id> --provider claude --no-github --full-permissions --autoresearch --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --autoresearch --autoresearch-iterations 3` |
 
 Omit `--no-github` when the idea has a configured GitHub repository. Replace
-`claude` with `codex` or `gemini` after authenticating that provider.
+`claude` with `codex` or `agy` after authenticating that provider.
 
 ## Continue AutoResearch
 

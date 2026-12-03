@@ -574,7 +574,7 @@ Location: {run_dir}
             work_dir: Workspace directory with experiment results
             style: Paper style (neurips, icml, acl, or any custom style)
             style_config: Style configuration dict with package_name, package_options, bib_style
-            provider: AI provider (claude, codex, gemini) for skill path resolution
+            provider: AI provider (claude, codex, agy) for skill path resolution
             domain: Research domain for template override lookup
 
         Returns:

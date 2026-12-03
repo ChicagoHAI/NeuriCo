@@ -62,7 +62,7 @@ AUTORESEARCH_LOG_PATTERNS = (
 )
 AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
-AGENT_LOCAL_PATTERNS = (".claude/", ".gemini/", ".codex/")
+AGENT_LOCAL_PATTERNS = (".claude/", ".agents/", ".codex/")
 PRIVATE_RUNTIME_PATTERNS = (
     f"{HITL_RELATIVE_ROOT.as_posix()}/",
     ".neurico/hitl-artifacts/",

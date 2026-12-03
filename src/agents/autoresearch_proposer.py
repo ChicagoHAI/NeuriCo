@@ -29,6 +29,7 @@ from core.agent_cli import (
     append_prompt_block,
     build_agent_command,
     build_agent_environment,
+    encode_agent_prompt,
     provider_skill_root,
 )
 
@@ -443,7 +444,7 @@ def run_autoresearch_proposer(
                     cwd=str(attempt_dir),
                 )
 
-                process.stdin.write(prompt)
+                process.stdin.write(encode_agent_prompt(cmd, prompt))
                 process.stdin.close()
 
                 for line in iter(process.stdout.readline, ""):
