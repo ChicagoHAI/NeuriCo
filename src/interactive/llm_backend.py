@@ -1015,7 +1015,7 @@ class LLMBackend:
         if not api_key:
             raise ValueError("OPENROUTER_API_KEY environment variable required for openrouter backend")
 
-        model = self.model or "anthropic/claude-sonnet-4"
+        model = self.model or "anthropic/claude-sonnet-4.6"
 
         payload = {
             "model": model,
