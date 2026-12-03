@@ -44,6 +44,7 @@ from core.agent_cli import (
     MODEL_ENV_VAR,
     build_agent_command,
     build_agent_environment,
+    encode_agent_prompt,
     provider_workspace_root,
 )
 from core.security import sanitize_text
@@ -425,7 +426,7 @@ class ResearchRunner:
 
         Args:
             idea_id: Unique identifier of the idea
-            provider: AI provider (claude, gemini, codex)
+            provider: AI provider (claude, codex, agy)
             timeout: Maximum execution time in seconds (for experiment runner)
             full_permissions: Allow full permissions to CLI agents (default: False)
             multi_agent: Use multi-agent pipeline (default: True)
@@ -1546,7 +1547,7 @@ class ResearchRunner:
                 )
 
                 # Send session instructions
-                process.stdin.write(session_instructions)
+                process.stdin.write(encode_agent_prompt(cmd, session_instructions))
                 process.stdin.close()
 
                 # Stream output (sanitized for security)
@@ -1641,7 +1642,7 @@ https://github.com/ChicagoHAI/neurico
 
         Args:
             idea_id: ID of the idea with comments
-            provider: AI provider (claude, codex, gemini)
+            provider: AI provider (claude, codex, agy)
             timeout: Maximum execution time in seconds (default: 30 min)
             full_permissions: Allow full permissions to CLI agents
             workspace_mode: Optional dependency-layout selection for a workspace
@@ -1837,7 +1838,7 @@ https://github.com/ChicagoHAI/neurico
         skills_src = self.project_root / "templates" / "skills"
         provider_skill_roots = [
             provider_workspace_root(provider)
-            for provider in ("claude", "gemini", "codex")
+            for provider in ("claude", "codex", "agy")
         ]
         compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm"}
         backend_skill_names = {
@@ -2074,7 +2075,7 @@ def main():
     parser.add_argument(
         "--provider",
         default="claude",
-        choices=["claude", "gemini", "codex"],
+        choices=["claude", "codex", "agy"],
         help="AI provider to use (default: claude)",
     )
     parser.add_argument(
@@ -2112,7 +2113,7 @@ def main():
         "--full-permissions",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Allow full permissions to CLI agents (codex/gemini: --yolo, claude: --dangerously-skip-permissions) (default: True, use --no-full-permissions to disable)",
+        help="Allow full permissions to CLI agents (codex: --yolo, claude/agy: --dangerously-skip-permissions) (default: True, use --no-full-permissions to disable)",
     )
     parser.add_argument(
         "--legacy-mode",

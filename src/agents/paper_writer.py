@@ -18,11 +18,6 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
 if sys.stderr.encoding and sys.stderr.encoding.lower() != 'utf-8':
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-CLI_COMMANDS = {
-    'claude': 'claude -p',
-    'codex': 'codex exec',
-    'gemini': 'gemini'
-}
 
 
 def _load_style_config(style: str) -> Dict[str, Any]:
@@ -71,7 +66,7 @@ def generate_paper_writer_prompt(
     Args:
         work_dir: Workspace directory with experiment results
         style: Paper style (neurips, icml, acl, or any custom style)
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         domain: Research domain for template override lookup
 
     Returns:
@@ -212,7 +207,7 @@ def run_paper_writer(
 
     Args:
         work_dir: Workspace with experiment results
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         style: Paper style (neurips, icml, acl)
         timeout: Execution timeout in seconds
         full_permissions: Skip permission prompts
@@ -246,29 +241,10 @@ def run_paper_writer(
     logs_dir.mkdir(exist_ok=True)
     (logs_dir / "paper_writer_prompt.txt").write_text(prompt, encoding='utf-8')
 
-    # Build command
-    cmd = CLI_COMMANDS.get(provider, 'claude -p')
-    if full_permissions:
-        if provider == "codex":
-            cmd += " --yolo"
-        elif provider == "claude":
-            cmd += " --dangerously-skip-permissions"
-        elif provider == "gemini":
-            cmd += " --yolo --skip-trust"
+    # Build command (permissions, model override, and streaming JSON transcript flags)
+    from core.agent_cli import build_agent_command
 
-    from core.agent_cli import agent_model_flag
-
-    model_flag = agent_model_flag(provider)
-    if model_flag:
-        cmd += f" {model_flag}"
-
-    # Add streaming JSON output flags for detailed logging
-    if provider == "claude":
-        cmd += " --verbose --output-format stream-json"
-    elif provider == "codex":
-        cmd += " --json"
-    elif provider == "gemini":
-        cmd += " --output-format stream-json"
+    cmd = build_agent_command(provider, full_permissions=full_permissions)
 
     # Execute
     env = os.environ.copy()
@@ -331,7 +307,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Generate academic paper from experiment results")
     parser.add_argument("work_dir", type=Path, help="Workspace directory with experiment results")
-    parser.add_argument("--provider", default="claude", choices=["claude", "codex", "gemini"])
+    parser.add_argument("--provider", default="claude", choices=["claude", "codex", "agy"])
     parser.add_argument("--style", default=default_style, help="Paper style (must match a directory in templates/paper_styles/)")
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--no-permissions", action="store_true", help="Require permission prompts")

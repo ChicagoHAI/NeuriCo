@@ -137,11 +137,11 @@ show_status() {
         echo -e "    Codex credentials ... ${YELLOW}[EMPTY]${NC} ~/.codex exists but empty"
     fi
 
-    # Gemini credentials
-    if [ -d "$HOME/.gemini" ] && [ "$(ls -A "$HOME/.gemini" 2>/dev/null)" ]; then
-        echo -e "    Gemini credentials .. ${GREEN}[OK]${NC} ~/.gemini found"
+    # Antigravity CLI (agy) credentials
+    if [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then
+        echo -e "    agy credentials ..... ${GREEN}[OK]${NC} ~/.gemini/antigravity-cli found"
     elif [ -d "$HOME/.gemini" ]; then
-        echo -e "    Gemini credentials .. ${YELLOW}[EMPTY]${NC} ~/.gemini exists but empty"
+        echo -e "    agy credentials ..... ${YELLOW}[EMPTY]${NC} ~/.gemini exists but agy is not logged in"
     fi
 
     # Modal credentials (only relevant when modal-training / modal-vllm skills
@@ -264,11 +264,11 @@ get_cli_credential_mounts() {
         found_any=true
     fi
 
-    # Gemini CLI credentials (~/.gemini/)
+    # Antigravity CLI (agy) credentials and state (~/.gemini/antigravity-cli)
     if [ -d "$HOME/.gemini" ]; then
         mounts="$mounts -v \"$HOME/.gemini:/home/neurico/.gemini\""
         if [ "$(ls -A "$HOME/.gemini" 2>/dev/null)" ]; then
-            echo -e "  ${GREEN}[OK]${NC} Mounting Gemini credentials" >&2
+            echo -e "  ${GREEN}[OK]${NC} Mounting agy credentials (~/.gemini)" >&2
         else
             echo -e "  ${DIM}[--]${NC} Mounting ~/.gemini (empty)" >&2
         fi
@@ -291,7 +291,7 @@ get_cli_credential_mounts() {
 
     if [ "$found_any" = false ]; then
         echo -e "  ${YELLOW}[WARN]${NC} No CLI credentials found." >&2
-        echo -e "         Run 'claude', 'codex', 'gemini', or 'modal token new' on host to login first." >&2
+        echo -e "         Run 'claude', 'codex', 'agy', or 'modal token new' on host to login first." >&2
     fi
 
     echo ""  >&2
@@ -590,7 +590,7 @@ cmd_fetch() {
 # -----------------------------------------------------------------------------
 cmd_submit_local() {
     if [ -z "$1" ]; then
-        echo -e "${RED}Usage: $0 submit-local <idea.md> [--submit] [--run] [--provider claude|codex|gemini]${NC}"
+        echo -e "${RED}Usage: $0 submit-local <idea.md> [--submit] [--run] [--provider claude|codex|agy]${NC}"
         exit 1
     fi
 
@@ -892,7 +892,7 @@ hitl_web_port_from_args() {
 
 cmd_run() {
     if [ -z "$1" ]; then
-        echo -e "${RED}Usage: $0 run <idea_id> [--provider claude|codex|gemini] [options]${NC}"
+        echo -e "${RED}Usage: $0 run <idea_id> [--provider claude|codex|agy] [options]${NC}"
         exit 1
     fi
 
@@ -1044,13 +1044,15 @@ cmd_update_tools() {
             echo \"Updating Codex...\"
             npm install -g @openai/codex@latest 2>&1 | tail -1
             echo \"\"
-            echo \"Updating Gemini CLI...\"
-            npm install -g @google/gemini-cli@latest 2>&1 | tail -1
+            echo \"Updating Antigravity CLI (agy)...\"
+            # The installer exits early when agy already exists, so reinstall fresh.
+            rm -f /usr/local/bin/agy
+            curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin 2>&1 | tail -3
             echo \"\"
             echo \"Versions installed:\"
             echo \"  Claude Code: \$(claude --version 2>/dev/null || echo unknown)\"
             echo \"  Codex:       \$(codex --version 2>/dev/null || echo unknown)\"
-            echo \"  Gemini:      \$(gemini --version 2>/dev/null || echo unknown)\"
+            echo \"  agy:         \$(agy --version 2>/dev/null || echo unknown)\"
         '"
 
     # Commit the updated container as the new image
@@ -1096,7 +1098,7 @@ cmd_login() {
     echo "Run one of these commands inside the container:"
     echo "  claude   # Login to Claude Code"
     echo "  codex    # Login to Codex"
-    echo "  gemini   # Login to Gemini CLI"
+    echo "  agy      # Login to Antigravity CLI (agy)"
     echo ""
     echo "After logging in, exit the shell. Your credentials will be saved."
     echo ""
@@ -1657,21 +1659,21 @@ _setup_full() {
     echo -e "    ${DIM}You can set up multiple providers now, or add more later with: ./neurico login${NC}"
     echo ""
     # Detect existing credentials
-    local claude_status="" codex_status="" gemini_status=""
+    local claude_status="" codex_status="" agy_status=""
     if [ -d "$HOME/.claude" ] && [ "$(ls -A "$HOME/.claude" 2>/dev/null)" ]; then
         claude_status=" ${GREEN}[already configured]${NC}"
     fi
     if [ -d "$HOME/.codex" ] && [ "$(ls -A "$HOME/.codex" 2>/dev/null)" ]; then
         codex_status=" ${GREEN}[already configured]${NC}"
     fi
-    if [ -d "$HOME/.gemini" ] && [ "$(ls -A "$HOME/.gemini" 2>/dev/null)" ]; then
-        gemini_status=" ${GREEN}[already configured]${NC}"
+    if [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then
+        agy_status=" ${GREEN}[already configured]${NC}"
     fi
 
     echo -e "    ${BOLD}Which providers do you want to log in to?${NC}"
     echo -e "      [1] Claude (recommended)${claude_status}"
     echo -e "      [2] Codex${codex_status}"
-    echo -e "      [3] Gemini${gemini_status}"
+    echo -e "      [3] Antigravity (agy)${agy_status}"
     echo "      [4] Skip for now"
     echo -e "    ${DIM}Enter one or more numbers, e.g. 1 2 or 1,2,3${NC}"
     echo -ne "    > "
@@ -1696,7 +1698,7 @@ _setup_full() {
                 ;;
             3)
                 [ -z "$provider_choice" ] && provider_choice="3"
-                setup_login_provider "Gemini" "gemini" "$HOME/.gemini" "/tmp/.gemini"
+                setup_login_provider "Antigravity (agy)" "agy" "$HOME/.gemini" "/home/neurico/.gemini"
                 ;;
             4)
                 echo -e "    ${DIM}[SKIP]${NC} You can login later with: ./neurico login"
@@ -1723,7 +1725,7 @@ _setup_full() {
     local provider_flag="claude"
     case "$provider_choice" in
         2) provider_flag="codex" ;;
-        3) provider_flag="gemini" ;;
+        3) provider_flag="agy" ;;
     esac
 
     # Build the run command based on user's choice
@@ -2443,7 +2445,7 @@ cmd_help() {
     echo "  config                    Configure API keys and settings"
     echo "  update                    Pull the latest Docker image from registry"
     echo "  build                     Build the container image locally"
-    echo "  login [provider]          Login to CLI tools (claude/codex/gemini)"
+    echo "  login [provider]          Login to CLI tools (claude/codex/agy)"
     echo "  shell                     Start an interactive shell"
     echo "  fetch <url> [--submit]    Fetch idea from IdeaHub"
     echo "  submit-local <idea.md> [--submit]  Convert a local idea file (markdown/text)"
