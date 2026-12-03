@@ -30,7 +30,6 @@ from core.hitl_util import atomic_write_json, utc_now
 from core.hitl_paths import HITL_RELATIVE_ROOT
 from core.research_environment import WORKSPACE_MODE_STATE_RELATIVE_PATH
 from core.ignored_outputs import (
-    SNAPSHOT_PATTERN as IGNORED_OUTPUTS_SNAPSHOT_PATTERN,
     ensure_ignored_outputs_snapshot,
     restore_ignored_outputs_snapshot,
 )
@@ -65,10 +64,7 @@ AUTORESEARCH_LOG_PATTERNS = (
     "logs/experiment-autoresearch/",
     "logs/bootstrap_baseline/",
 )
-AUTORESEARCH_STATE_PATTERNS = (
-    ".neurico/autoresearch_state.json",
-    IGNORED_OUTPUTS_SNAPSHOT_PATTERN,
-)
+AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
 AGENT_LOCAL_PATTERNS = (".claude/", ".gemini/", ".codex/")
 PRIVATE_RUNTIME_PATTERNS = (
@@ -1685,8 +1681,13 @@ class AutoResearchController:
         # git reset only restores tracked files; keep a copy of the parent's
         # git-ignored outputs (e.g. model checkpoints the scorer reads) so a
         # rejected attempt cannot leave its outputs to be scored next time.
+        # Keep the saved best's snapshot too: until a newer best is recorded,
+        # --continue-recover restores to it and needs its outputs.
         ensure_ignored_outputs_snapshot(
-            self.work_dir, parent_sha, extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS
+            self.work_dir,
+            parent_sha,
+            extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+            keep_shas=(autoresearch_state_current_best_sha(read_autoresearch_state(self.work_dir)),),
         )
         write_current_attempt_marker(self.work_dir, attempt_marker)
 

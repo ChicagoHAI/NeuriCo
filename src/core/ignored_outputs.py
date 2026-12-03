@@ -8,12 +8,21 @@ predictions, ...) are left exactly as the rejected attempt wrote them. When the
 sealed scorer reads those files, the next attempt can be scored on the rejected
 attempt's outputs instead of the current best's.
 
-Before each attempt we copy the current best's ignored outputs into
-``.neurico/ignored_outputs_snapshot/`` (keyed by the parent checkpoint SHA, so
-repeated attempts from the same parent reuse one snapshot). After a rejected or
+Before each attempt we copy the current best's ignored outputs into a
+per-checkpoint snapshot (keyed by the parent checkpoint SHA, so repeated
+attempts from the same parent reuse one snapshot). After a rejected or
 interrupted attempt, every snapshotted file that was modified or deleted is
 copied back. Files the attempt newly created are left alone: the parent's
 tracked code and manifests never reference them.
+
+Snapshots live outside the workspace, in a hidden sibling directory
+(``<parent>/.neurico_ignored_outputs/<workspace name>/<sha>/``), so evaluators
+that search the workspace for checkpoints cannot find and score the backup.
+``NEURICO_IGNORED_OUTPUT_SNAPSHOT_DIR`` overrides the base directory.
+
+A snapshot is only pruned once it is neither the current parent nor a
+checkpoint the caller asks to keep (the saved best recorded for recovery), so
+an interrupted run can always restore the outputs of the commit it recovers to.
 
 Large shared resources (virtualenvs, base models, datasets, caches) and
 AutoResearch's own private paths are never snapshotted, and the total snapshot
@@ -31,8 +40,8 @@ import subprocess
 from pathlib import Path
 from typing import Iterable, Optional
 
-SNAPSHOT_RELATIVE_DIR = Path(".neurico") / "ignored_outputs_snapshot"
-SNAPSHOT_PATTERN = f"{SNAPSHOT_RELATIVE_DIR.as_posix()}/"
+SNAPSHOT_BASE_DIRNAME = ".neurico_ignored_outputs"
+SNAPSHOT_DIR_ENV_VAR = "NEURICO_IGNORED_OUTPUT_SNAPSHOT_DIR"
 MANIFEST_NAME = "manifest.json"
 FILES_DIRNAME = "files"
 DEFAULT_MAX_BYTES = 20 * 1024**3
@@ -47,7 +56,7 @@ SKIP_DIR_NAMES = frozenset({
 # Top-level workspace directories that hold shared resources or NeuriCo state,
 # not attempt outputs (base models, datasets, agent/tool state, logs, papers).
 SKIP_TOP_LEVEL = frozenset({
-    "models", "datasets", "data", ".claude", ".gemini", ".codex",
+    "models", "datasets", "data", ".claude", ".agents", ".gemini", ".codex",
     ".neurico", ".scoring_sealed", "logs", "paper", "paper_draft", "paper_examples",
     "dsi-slurm-artifacts",
 })
@@ -86,7 +95,7 @@ def _skipped(rel: str, extra_patterns: Iterable[str]) -> bool:
 def list_ignored_outputs(work_dir: Path, extra_skip_patterns: Iterable[str] = ()) -> list[str]:
     """Return workspace-relative paths of git-ignored output files worth snapshotting."""
     work_dir = Path(work_dir)
-    extra = tuple(extra_skip_patterns) + (SNAPSHOT_PATTERN,)
+    extra = tuple(extra_skip_patterns)
     try:
         out = subprocess.run(
             ["git", "ls-files", "--others", "--ignored", "--exclude-standard",
@@ -118,36 +127,66 @@ def _signature(path: Path) -> list[int]:
     return [st.st_size, st.st_mtime_ns]
 
 
-def _snapshot_dir(work_dir: Path) -> Path:
-    return Path(work_dir) / SNAPSHOT_RELATIVE_DIR
+def snapshot_root(work_dir: Path) -> Path:
+    """Directory holding this workspace's per-checkpoint snapshots (outside the workspace)."""
+    work_dir = Path(work_dir).resolve()
+    override = os.environ.get(SNAPSHOT_DIR_ENV_VAR)
+    base = Path(override).expanduser() if override else work_dir.parent / SNAPSHOT_BASE_DIRNAME
+    return base / work_dir.name
 
 
-def _read_manifest(work_dir: Path) -> Optional[dict]:
-    manifest_path = _snapshot_dir(work_dir) / MANIFEST_NAME
+def _snapshot_dir(work_dir: Path, sha: str) -> Path:
+    return snapshot_root(work_dir) / sha
+
+
+def _read_manifest(work_dir: Path, sha: str) -> Optional[dict]:
+    manifest_path = _snapshot_dir(work_dir, sha) / MANIFEST_NAME
     try:
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if not isinstance(manifest, dict) or manifest.get("parent_sha") != sha:
+        return None
+    return manifest if manifest.get("complete") else None
+
+
+def _prune_snapshots(work_dir: Path, keep: set[str]) -> None:
+    root = snapshot_root(work_dir)
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.name not in keep:
+            shutil.rmtree(child, ignore_errors=True)
 
 
 def ensure_ignored_outputs_snapshot(
-    work_dir: Path, parent_sha: str, extra_skip_patterns: Iterable[str] = ()
+    work_dir: Path,
+    parent_sha: str,
+    extra_skip_patterns: Iterable[str] = (),
+    keep_shas: Iterable[Optional[str]] = (),
 ) -> Optional[dict]:
     """Snapshot the parent checkpoint's ignored outputs unless already snapshotted.
 
-    Returns the manifest, or None when there is nothing to snapshot or the
-    snapshot was skipped (over the size cap or an I/O error). Never raises.
+    Snapshots of other checkpoints are deleted, except those in ``keep_shas``
+    (e.g. the saved best that recovery would restore to). Returns the manifest,
+    or None when there is nothing to snapshot or the snapshot was skipped (over
+    the size cap or an I/O error). Never raises.
     """
     work_dir = Path(work_dir)
-    existing = _read_manifest(work_dir)
-    if existing and existing.get("parent_sha") == parent_sha and existing.get("complete"):
+    keep = {parent_sha, *(sha for sha in keep_shas if sha)}
+    existing = _read_manifest(work_dir, parent_sha)
+    if existing:
+        _prune_snapshots(work_dir, keep)
         return existing
 
-    snap = _snapshot_dir(work_dir)
+    snap = _snapshot_dir(work_dir, parent_sha)
     shutil.rmtree(snap, ignore_errors=True)
     try:
         rels = list_ignored_outputs(work_dir, extra_skip_patterns)
         if not rels:
+            _prune_snapshots(work_dir, keep)
             return None
         total = sum((work_dir / rel).stat().st_size for rel in rels)
         limit = _max_bytes()
@@ -173,7 +212,9 @@ def ensure_ignored_outputs_snapshot(
             "total_bytes": total,
             "files": entries,
         }
+        # The manifest is written last, so a partial snapshot is never trusted.
         (snap / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+        _prune_snapshots(work_dir, keep)
         print(
             f"📦 Snapshotted {len(entries)} git-ignored output files "
             f"({total / 1024**2:.0f} MB) for checkpoint {parent_sha[:12]}"
@@ -188,14 +229,14 @@ def ensure_ignored_outputs_snapshot(
 def restore_ignored_outputs_snapshot(work_dir: Path, parent_sha: str) -> list[str]:
     """Copy back snapshotted outputs that were modified or deleted since the snapshot.
 
-    Only acts when the snapshot belongs to `parent_sha`. Returns the restored
-    paths. Never raises.
+    Only acts when a complete snapshot of `parent_sha` exists. Returns the
+    restored paths. Never raises.
     """
     work_dir = Path(work_dir)
-    manifest = _read_manifest(work_dir)
-    if not manifest or manifest.get("parent_sha") != parent_sha or not manifest.get("complete"):
+    manifest = _read_manifest(work_dir, parent_sha)
+    if not manifest:
         return []
-    files_root = _snapshot_dir(work_dir) / FILES_DIRNAME
+    files_root = _snapshot_dir(work_dir, parent_sha) / FILES_DIRNAME
     restored = []
     for rel, signature in manifest.get("files", {}).items():
         target = work_dir / rel
