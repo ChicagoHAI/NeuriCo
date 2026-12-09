@@ -120,6 +120,13 @@ Two login paths exist:
 
 Both set `NEURICO_LOGIN_ONLY=1` to skip paper-finder startup for faster login.
 
+agy counts as logged in only when `~/.gemini/antigravity-cli/antigravity-oauth-token`
+exists; other files in `~/.gemini` (for example legacy Gemini CLI settings) do
+not count. On macOS, agy may store its host login in Keychain, which the
+container cannot read, so macOS users sign in inside the container with
+`./neurico login agy` (run `agy` in the shell it opens), which writes the token
+file to the mounted `~/.gemini`.
+
 ## Docker-compose vs run.sh
 
 `docker-compose.yml` mounts credentials as read-only (`:ro`) to `/tmp/.claude`:

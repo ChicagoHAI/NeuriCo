@@ -253,8 +253,10 @@ if [ "${NEURICO_UPDATE_TOOLS:-0}" = "1" ]; then
     if [ -w /usr/local/bin ]; then
         echo -e "${BLUE}Updating CLI tools (NEURICO_UPDATE_TOOLS=1)...${NC}"
         npm install -g @openai/codex@latest 2>/dev/null || true
-        rm -f /usr/local/bin/agy
-        curl -fsSL https://antigravity.google/cli/install.sh 2>/dev/null | bash -s -- --dir /usr/local/bin >/dev/null 2>&1 || true
+        # Install the new agy beside the old one and swap only once it runs.
+        if ! { . /app/docker/update-agy.sh && neurico_update_agy /usr/local/bin >/dev/null 2>&1; }; then
+            echo -e "${YELLOW}[WARN]${NC} agy update failed; keeping $(agy --version 2>/dev/null || echo 'the existing agy')"
+        fi
         curl -fsSL https://claude.ai/install.sh 2>/dev/null | bash 2>/dev/null || true
         cp ~/.local/bin/claude /usr/local/bin/claude 2>/dev/null || true
         echo ""

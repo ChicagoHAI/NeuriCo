@@ -33,6 +33,25 @@ sed_inplace() {
     fi
 }
 
+# agy (Antigravity CLI) writes its OAuth login to this file under ~/.gemini.
+# ~/.gemini can also hold settings from the retired Gemini CLI, so a nonempty
+# directory is not an agy login. On macOS agy may keep the login in Keychain
+# instead, which containers cannot read; signing in inside the container
+# (./neurico login agy) writes this file.
+AGY_TOKEN_FILE="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+
+agy_credentials_present() {
+    [ -s "$AGY_TOKEN_FILE" ]
+}
+
+# Usage: provider_credentials_present <cli_command> <host_credential_dir>
+provider_credentials_present() {
+    case "$1" in
+        agy) agy_credentials_present ;;
+        *) [ -d "$2" ] && [ -n "$(ls -A "$2" 2>/dev/null)" ] ;;
+    esac
+}
+
 # Get the content digest of a remote registry image.
 # docker manifest inspect returns JSON whose *inner* "digest" fields are
 # per-platform or per-layer digests — NOT the digest of the manifest list
@@ -138,10 +157,12 @@ show_status() {
     fi
 
     # Antigravity CLI (agy) credentials
-    if [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then
+    if agy_credentials_present; then
         echo -e "    agy credentials ..... ${GREEN}[OK]${NC} ~/.gemini/antigravity-cli found"
+    elif [[ "$(uname)" == "Darwin" ]] && command -v agy >/dev/null 2>&1; then
+        echo -e "    agy credentials ..... ${DIM}[--]${NC} no container login (macOS agy uses Keychain) — run: ./neurico login agy"
     elif [ -d "$HOME/.gemini" ]; then
-        echo -e "    agy credentials ..... ${YELLOW}[EMPTY]${NC} ~/.gemini exists but agy is not logged in"
+        echo -e "    agy credentials ..... ${YELLOW}[EMPTY]${NC} ~/.gemini exists but agy is not logged in — run: ./neurico login agy"
     fi
 
     # Modal credentials (only relevant when modal-training / modal-vllm skills
@@ -267,10 +288,10 @@ get_cli_credential_mounts() {
     # Antigravity CLI (agy) credentials and state (~/.gemini/antigravity-cli)
     if [ -d "$HOME/.gemini" ]; then
         mounts="$mounts -v \"$HOME/.gemini:/home/neurico/.gemini\""
-        if [ "$(ls -A "$HOME/.gemini" 2>/dev/null)" ]; then
+        if agy_credentials_present; then
             echo -e "  ${GREEN}[OK]${NC} Mounting agy credentials (~/.gemini)" >&2
         else
-            echo -e "  ${DIM}[--]${NC} Mounting ~/.gemini (empty)" >&2
+            echo -e "  ${DIM}[--]${NC} Mounting ~/.gemini (no agy login; run ./neurico login agy)" >&2
         fi
         found_any=true
     fi
@@ -1022,38 +1043,61 @@ cmd_baseline() {
 }
 
 # -----------------------------------------------------------------------------
-# Update CLI tools (Claude, Codex, Gemini) to latest versions
+# Update CLI tools (Claude, Codex, agy) to latest versions
 # -----------------------------------------------------------------------------
+# Print the script cmd_update_tools runs as root inside the image. The agy
+# helper comes from the host checkout so images built before it existed work.
+update_tools_script() {
+    cat "$SCRIPT_DIR/update-agy.sh"
+    cat <<'UPDATE_TOOLS'
+echo "Updating Claude Code..."
+curl -fsSL https://claude.ai/install.sh | bash 2>&1 | tail -5
+# Copy native binary to system path
+cp ~/.local/bin/claude /usr/local/bin/claude 2>/dev/null || true
+echo ""
+echo "Updating Codex..."
+npm install -g @openai/codex@latest 2>&1 | tail -1
+echo ""
+echo "Updating Antigravity CLI (agy)..."
+agy_ok=true
+neurico_update_agy /usr/local/bin 2>&1 | tail -5
+if [ "${PIPESTATUS[0]}" -ne 0 ] || ! agy --version >/dev/null 2>&1; then
+    agy_ok=false
+fi
+echo ""
+echo "Versions installed:"
+echo "  Claude Code: $(claude --version 2>/dev/null || echo unknown)"
+echo "  Codex:       $(codex --version 2>/dev/null || echo unknown)"
+echo "  agy:         $(agy --version 2>/dev/null || echo unknown)"
+[ "$agy_ok" = true ]
+UPDATE_TOOLS
+}
+
 cmd_update_tools() {
     echo -e "${BLUE}Updating AI CLI tools to latest versions...${NC}"
     echo ""
 
     local container_name="neurico-update-tools-$$"
 
-    # Run as root so we can write to /usr/local/bin and /usr/lib/node_modules
-    eval "docker run --name \"$container_name\" \
+    # Run as root so we can write to /usr/local/bin and /usr/lib/node_modules.
+    # The script exits nonzero when agy could not be updated or no longer runs,
+    # and the image is then left unchanged.
+    local update_script
+    update_script="$(update_tools_script)"
+
+    local update_status=0
+    docker run --name "$container_name" \
         --user root \
         --entrypoint bash \
-        \"$IMAGE_NAME\" \
-        -c '
-            echo \"Updating Claude Code...\"
-            curl -fsSL https://claude.ai/install.sh | bash 2>&1 | tail -5
-            # Copy native binary to system path
-            cp ~/.local/bin/claude /usr/local/bin/claude 2>/dev/null || true
-            echo \"\"
-            echo \"Updating Codex...\"
-            npm install -g @openai/codex@latest 2>&1 | tail -1
-            echo \"\"
-            echo \"Updating Antigravity CLI (agy)...\"
-            # The installer exits early when agy already exists, so reinstall fresh.
-            rm -f /usr/local/bin/agy
-            curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin 2>&1 | tail -3
-            echo \"\"
-            echo \"Versions installed:\"
-            echo \"  Claude Code: \$(claude --version 2>/dev/null || echo unknown)\"
-            echo \"  Codex:       \$(codex --version 2>/dev/null || echo unknown)\"
-            echo \"  agy:         \$(agy --version 2>/dev/null || echo unknown)\"
-        '"
+        "$IMAGE_NAME" \
+        -c "$update_script" || update_status=$?
+
+    if [ "$update_status" -ne 0 ]; then
+        docker rm "$container_name" > /dev/null 2>&1 || true
+        echo ""
+        echo -e "${RED}Update failed (see output above); $IMAGE_NAME was not changed.${NC}"
+        return 1
+    fi
 
     # Commit the updated container as the new image
     echo ""
@@ -1107,12 +1151,23 @@ cmd_login() {
     # Ensure container user (uid 1000) can read/write credentials
     chmod -R a+rwX "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" 2>/dev/null || true
 
-    # Skip login if credentials already exist
-    if [ -s "$HOME/.claude/.credentials.json" ]; then
-        echo -e "  ${GREEN}[OK]${NC} Already logged in to Claude (credentials found at ~/.claude/.credentials.json)"
-        echo -e "         To force re-login, delete that file and run this command again."
-        return 0
-    fi
+    # Skip login if the requested provider's credentials already exist
+    case "$provider" in
+        claude)
+            if [ -s "$HOME/.claude/.credentials.json" ]; then
+                echo -e "  ${GREEN}[OK]${NC} Already logged in to Claude (credentials found at ~/.claude/.credentials.json)"
+                echo -e "         To force re-login, delete that file and run this command again."
+                return 0
+            fi
+            ;;
+        agy)
+            if agy_credentials_present; then
+                echo -e "  ${GREEN}[OK]${NC} Already logged in to agy (credentials found at ~/.gemini/antigravity-cli/antigravity-oauth-token)"
+                echo -e "         To force re-login, delete that file and run this command again."
+                return 0
+            fi
+            ;;
+    esac
 
     local gpu_flags=$(get_gpu_flags)
 
@@ -1442,7 +1497,7 @@ setup_login_provider() {
     local container_dir="$4"
 
     # Skip if credentials already exist
-    if [ -d "$host_dir" ] && [ "$(ls -A "$host_dir" 2>/dev/null)" ]; then
+    if provider_credentials_present "$cli_cmd" "$host_dir"; then
         echo ""
         echo -e "    ${GREEN}[OK]${NC} $display_name credentials already configured"
         echo -ne "    Re-login? [y/N] "
@@ -1489,7 +1544,7 @@ setup_login_provider() {
         $cli_cmd" < /dev/tty || true
 
     echo ""
-    if [ -d "$host_dir" ] && [ "$(ls -A "$host_dir" 2>/dev/null)" ]; then
+    if provider_credentials_present "$cli_cmd" "$host_dir"; then
         echo -e "    ${GREEN}[OK]${NC} $display_name credentials saved"
     else
         echo -e "    ${YELLOW}[WARN]${NC} No $display_name credentials detected — you can login later with: ./neurico login"
@@ -1666,7 +1721,7 @@ _setup_full() {
     if [ -d "$HOME/.codex" ] && [ "$(ls -A "$HOME/.codex" 2>/dev/null)" ]; then
         codex_status=" ${GREEN}[already configured]${NC}"
     fi
-    if [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]; then
+    if agy_credentials_present; then
         agy_status=" ${GREEN}[already configured]${NC}"
     fi
 
@@ -2455,7 +2510,7 @@ cmd_help() {
     echo "  hitl-web [id]             Open the containerized HITL idea portal"
     echo "  hitl-cli <id>             Open the containerized HITL terminal client"
     echo "  hitl-stop <id> [--yes]    Stop HITL research and preserve saved progress"
-    echo "  update-tools              Update Claude/Codex/Gemini to latest versions"
+    echo "  update-tools              Update Claude/Codex/agy to latest versions"
     echo "  bump-version <version>    Bump version across all files (e.g., 0.3.0)"
     echo "  up                        Start container in background (compose)"
     echo "  down                      Stop background container (compose)"

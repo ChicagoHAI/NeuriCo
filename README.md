@@ -153,9 +153,21 @@ claude  # or: codex, agy
 ```
 
 In Docker mode, credentials are automatically mounted into containers. agy
-stores its login under `~/.gemini/antigravity-cli`. With `--provider agy`,
-NeuriCo uses agy's default model unless you pass `--model`, for example
-`--model gemini-4-neon-xhigh` (`agy models` lists the choices).
+stores its login in `~/.gemini/antigravity-cli/antigravity-oauth-token`, and
+containers need that file. On macOS, agy may keep its login in Keychain
+instead, and a container cannot read Keychain. If that file is missing, sign
+in to agy inside the container once:
+
+```bash
+./neurico login agy   # then run `agy` in the container shell, sign in, and exit
+```
+
+The container writes the login to `~/.gemini/antigravity-cli` on the host, and
+later Docker runs reuse it. `./neurico setup` offers the same sign-in.
+
+With `--provider agy`, NeuriCo uses agy's default model unless you pass
+`--model`, for example `--model gemini-4-neon-xhigh` (`agy models` lists the
+choices). agy cannot run under `--use-scribe`.
 
 ### Workspace configuration
 
