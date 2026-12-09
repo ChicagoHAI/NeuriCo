@@ -22,12 +22,20 @@ def _idea(backend):
 
 
 class _Recorder:
-    """Stand-in for subprocess.run. squeue_out lists queued job IDs (None: squeue fails)."""
+    """Stand-in for subprocess.run.
 
-    def __init__(self, *, scancel_rc=0, squeue_out=""):
+    squeue_jobs maps this user's job IDs to their Slurm state (None: squeue
+    fails). Like real squeue, the default output only lists pending, running
+    and completing jobs; ``--states=all`` lists every state, and ``%T`` adds
+    the state column.
+    """
+
+    DEFAULT_STATES = {"PENDING", "RUNNING", "COMPLETING"}
+
+    def __init__(self, *, scancel_rc=0, squeue_jobs=None, squeue_fails=False):
         self.calls = []
         self.scancel_rc = scancel_rc
-        self.squeue_out = squeue_out
+        self.squeue_jobs = None if squeue_fails else dict(squeue_jobs or {})
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -43,11 +51,16 @@ class _Recorder:
             done.returncode = self.scancel_rc
             done.stderr = "scancel: error: Kill job error" if self.scancel_rc else ""
         elif "squeue" in command:
-            if self.squeue_out is None:
+            if self.squeue_jobs is None:
                 done.returncode = 1
                 done.stderr = "squeue: error: Unable to contact slurm controller"
             else:
-                done.stdout = self.squeue_out
+                all_states = "--states=all" in command
+                lines = []
+                for job, state in self.squeue_jobs.items():
+                    if all_states or state in self.DEFAULT_STATES:
+                        lines.append(f"{job} {state}" if "%T" in command else job)
+                done.stdout = "".join(line + "\n" for line in lines)
         return done
 
 
@@ -84,7 +97,7 @@ def test_local_backend_still_yields_none(tmp_path):
 
 def test_cancel_stale_jobs_native_uses_local_scancel_and_archives(tmp_path):
     _bundles(tmp_path, "123", "456")
-    run = _Recorder(squeue_out="999\n")  # an unrelated job is still queued
+    run = _Recorder(squeue_jobs={"999": "RUNNING"})  # an unrelated job is still queued
     cancelled = _cancel(tmp_path, run)
     assert cancelled == ["123", "456"]
     assert run.calls[0] == ["scancel", "123", "456"]
@@ -102,12 +115,12 @@ def test_cancel_stale_jobs_remote_goes_through_login_ds(tmp_path):
     assert run.calls[0][:5] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
     assert run.calls[0][5] == "login.ds"
     assert run.calls[0][6] == "scancel 789"
-    assert run.calls[1][5:] == ["login.ds", 'squeue -h -u "$USER" -o %i']
+    assert run.calls[1][5:] == ["login.ds", 'squeue -h -u "$USER" --states=all -o "%i %T"']
 
 
 def test_cancel_stale_jobs_keeps_bundle_when_job_still_queued(tmp_path):
     _bundles(tmp_path, "123", "456")
-    run = _Recorder(scancel_rc=1, squeue_out="456\n456_3\n")
+    run = _Recorder(scancel_rc=1, squeue_jobs={"456": "PENDING", "456_3": "RUNNING"})
     with pytest.raises(StaleSlurmJobsError) as excinfo:
         _cancel(tmp_path, run)
     assert excinfo.value.job_ids == ["456"]
@@ -117,7 +130,7 @@ def test_cancel_stale_jobs_keeps_bundle_when_job_still_queued(tmp_path):
     assert not (tmp_path / "dsi-slurm-artifacts" / "123").exists()
 
     # A later recovery retries the same job ID and archives it once it is gone.
-    retry = _Recorder(squeue_out="")
+    retry = _Recorder()
     assert _cancel(tmp_path, retry) == ["456"]
     assert retry.calls[0] == ["scancel", "456"]
     assert not (tmp_path / "dsi-slurm-artifacts").exists()
@@ -126,7 +139,7 @@ def test_cancel_stale_jobs_keeps_bundle_when_job_still_queued(tmp_path):
 def test_cancel_stale_jobs_keeps_bundles_when_squeue_fails(tmp_path):
     _bundles(tmp_path, "123")
     with pytest.raises(StaleSlurmJobsError, match="squeue failed"):
-        _cancel(tmp_path, _Recorder(scancel_rc=1, squeue_out=None))
+        _cancel(tmp_path, _Recorder(scancel_rc=1, squeue_fails=True))
     assert (tmp_path / "dsi-slurm-artifacts" / "123" / "slurm.out").exists()
     assert not (tmp_path / "logs" / "interrupted").exists()
 
@@ -134,19 +147,19 @@ def test_cancel_stale_jobs_keeps_bundles_when_squeue_fails(tmp_path):
 def test_cancel_stale_jobs_archives_when_scancel_fails_but_job_is_gone(tmp_path):
     # scancel errors on jobs that already finished; squeue is what decides.
     _bundles(tmp_path, "123")
-    assert _cancel(tmp_path, _Recorder(scancel_rc=1, squeue_out="")) == ["123"]
+    assert _cancel(tmp_path, _Recorder(scancel_rc=1)) == ["123"]
     assert not (tmp_path / "dsi-slurm-artifacts").exists()
 
 
 def test_cancel_stale_jobs_waits_for_jobs_to_leave_the_queue(tmp_path):
     _bundles(tmp_path, "123")
-    outputs = iter(["123\n", "123\n", ""])
+    outputs = iter([{"123": "RUNNING"}, {"123": "COMPLETING"}, {"123": "CANCELLED"}])
     run = _Recorder()
     original = run.__call__
 
     def staged(argv, **kwargs):
         if argv[0] == "squeue":
-            run.squeue_out = next(outputs)
+            run.squeue_jobs = next(outputs)
         return original(argv, **kwargs)
 
     sleeps = []
@@ -155,6 +168,110 @@ def test_cancel_stale_jobs_waits_for_jobs_to_leave_the_queue(tmp_path):
         confirm_timeout=60, poll_interval=3,
     ) == ["123"]
     assert sleeps == [3, 3]
+
+
+def test_cancel_stale_jobs_native_lists_every_state_locally(tmp_path):
+    _bundles(tmp_path, "123")
+    run = _Recorder()
+    _cancel(tmp_path, run)
+    assert run.calls[1][0] == "squeue"
+    assert "--states=all" in run.calls[1]
+    assert run.calls[1][-2:] == ["-o", "%i %T"]
+
+
+def _fake_clock(monkeypatch):
+    """Make the confirm deadline advance only when cancel_stale_dsi_slurm_jobs sleeps."""
+    import core.dsi_slurm_remote as dsi_slurm_remote
+
+    now = [0.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(dsi_slurm_remote.time, "monotonic", lambda: now[0])
+    return sleep, sleeps
+
+
+@pytest.mark.parametrize("backend", ["dsi-slurm-native", "dsi-slurm"])
+@pytest.mark.parametrize("state", ["SUSPENDED", "STOPPED", "REQUEUE_HOLD", "SPECIAL_EXIT"])
+def test_cancel_stale_jobs_waits_for_job_hidden_from_default_squeue(
+    tmp_path, monkeypatch, backend, state
+):
+    """A suspended job is missing from plain squeue output but could still resume."""
+    _bundles(tmp_path, "123")
+    run = _Recorder(scancel_rc=1, squeue_jobs={"123": state})
+    sleep, sleeps = _fake_clock(monkeypatch)
+
+    with pytest.raises(StaleSlurmJobsError, match="still active in squeue") as excinfo:
+        cancel_stale_dsi_slurm_jobs(
+            _idea(backend), tmp_path, run=run, sleep=sleep,
+            confirm_timeout=60, poll_interval=3,
+        )
+
+    assert excinfo.value.job_ids == ["123"]
+    assert sleeps == [3] * 20  # polled for the full minute before giving up
+    assert (tmp_path / "dsi-slurm-artifacts" / "123" / "slurm.out").read_text() == "log"
+    assert not (tmp_path / "logs" / "interrupted").exists()
+
+
+@pytest.mark.parametrize("backend", ["dsi-slurm-native", "dsi-slurm"])
+def test_cancel_stale_jobs_treats_terminal_states_as_gone(tmp_path, backend):
+    _bundles(tmp_path, "123", "456", "789")
+    run = _Recorder(
+        squeue_jobs={"123": "CANCELLED", "456_1": "COMPLETED", "456_2": "TIMEOUT", "789": "FAILED"}
+    )
+    assert _cancel(tmp_path, run, backend=backend) == ["123", "456", "789"]
+    assert not (tmp_path / "dsi-slurm-artifacts").exists()
+
+
+def test_cancel_stale_jobs_keeps_array_while_any_task_is_suspended(tmp_path):
+    _bundles(tmp_path, "456")
+    run = _Recorder(squeue_jobs={"456_1": "COMPLETED", "456_2": "SUSPENDED"})
+    with pytest.raises(StaleSlurmJobsError) as excinfo:
+        _cancel(tmp_path, run)
+    assert excinfo.value.job_ids == ["456"]
+    assert (tmp_path / "dsi-slurm-artifacts" / "456").exists()
+
+
+@pytest.mark.parametrize("backend", ["dsi-slurm-native", "dsi-slurm"])
+def test_continue_recover_stops_before_next_attempt_while_job_is_suspended(
+    tmp_path, monkeypatch, backend
+):
+    import functools
+
+    import core.autoresearch as autoresearch
+    import core.dsi_slurm_remote as dsi_slurm_remote
+
+    _bundles(tmp_path, "123")
+    run = _Recorder(scancel_rc=1, squeue_jobs={"123": "SUSPENDED"})
+    sleep, sleeps = _fake_clock(monkeypatch)
+    monkeypatch.setattr(
+        dsi_slurm_remote, "cancel_stale_dsi_slurm_jobs",
+        functools.partial(dsi_slurm_remote.cancel_stale_dsi_slurm_jobs, run=run, sleep=sleep),
+    )
+
+    def next_attempt(*_args, **_kwargs):
+        raise AssertionError("recovery must not continue while the old job may resume")
+
+    monkeypatch.setattr(autoresearch, "validate_continue_autoresearch_workspace", next_attempt)
+
+    with pytest.raises(StaleSlurmJobsError) as excinfo:
+        autoresearch.continue_from_current_best(
+            idea=_idea(backend), idea_id="i", work_dir=tmp_path, templates_dir=tmp_path,
+            provider="claude", full_permissions=False, scorer_timeout=1, iterations=1,
+            autoresearch_history_dir=None, proposer_timeout=1, comment_timeout=1,
+            continue_recover=True,
+        )
+    assert excinfo.value.job_ids == ["123"]
+    assert sleeps and sum(sleeps) >= 60
+    assert (tmp_path / "dsi-slurm-artifacts" / "123").exists()
+
+    # Once the job is really gone, a later --continue-recover archives the same ID.
+    run.squeue_jobs = {"123": "CANCELLED"}
+    assert dsi_slurm_remote.cancel_stale_dsi_slurm_jobs(_idea(backend), tmp_path) == ["123"]
+    assert not (tmp_path / "dsi-slurm-artifacts").exists()
 
 
 def test_cancel_stale_jobs_noop_for_local(tmp_path):

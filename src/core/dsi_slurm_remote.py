@@ -206,7 +206,7 @@ class StaleSlurmJobsError(RuntimeError):
             "Could not confirm that Slurm job(s) from the interrupted attempt have "
             f"stopped: {', '.join(self.job_ids)} ({detail}). Their bundles are kept in "
             "dsi-slurm-artifacts/ so --continue-recover can retry. Check with "
-            f"`squeue -j {','.join(self.job_ids)}`, cancel them with "
+            f"`squeue --states=all --jobs={','.join(self.job_ids)}`, cancel them with "
             f"`scancel {' '.join(self.job_ids)}` if needed, then rerun --continue-recover."
         )
 
@@ -221,33 +221,49 @@ def _slurm_argv(idea: Dict[str, Any], argv: list) -> list:
     return list(argv)
 
 
+# Job states after which a job can no longer run or write (see squeue(1),
+# JOB STATE CODES). Anything else, including SUSPENDED, STOPPED, requeue-held
+# states and states this list does not know, counts as still active.
+_SLURM_TERMINAL_STATES = frozenset({
+    "BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
+    "NODE_FAIL", "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT",
+})
+
+
 def _queued_job_ids(
     idea: Dict[str, Any],
     run: Callable[..., subprocess.CompletedProcess],
 ) -> Optional[set]:
-    """Return the base IDs of this user's jobs still known to squeue, or None on failure.
+    """Return the base IDs of this user's jobs squeue still reports as active, or None on failure.
 
     squeue -j errors on job IDs Slurm has already purged, so list the user's
     jobs instead and match base IDs (array tasks print as ``<id>_<task>``).
+    Plain squeue only shows pending, running and completing jobs, hiding
+    suspended, stopped and requeue-held ones that may still run, so ask for
+    every state and treat only terminal states as gone.
     """
     if is_dsi_slurm_backend(idea):
         argv = [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
-            "login.ds", 'squeue -h -u "$USER" -o %i',
+            "login.ds", 'squeue -h -u "$USER" --states=all -o "%i %T"',
         ]
     else:
-        argv = ["squeue", "-h", "-u", getpass.getuser(), "-o", "%i"]
+        argv = ["squeue", "-h", "-u", getpass.getuser(), "--states=all", "-o", "%i %T"]
     try:
         result = run(argv, check=False, text=True, capture_output=True)
     except Exception:
         return None
     if getattr(result, "returncode", 1) != 0:
         return None
-    return {
-        line.strip().split("_", 1)[0]
-        for line in (getattr(result, "stdout", "") or "").splitlines()
-        if line.strip()
-    }
+    active = set()
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        state = fields[1].upper() if len(fields) > 1 else ""
+        if state not in _SLURM_TERMINAL_STATES:
+            active.add(fields[0].split("_", 1)[0])
+    return active
 
 
 def cancel_stale_dsi_slurm_jobs(
@@ -264,10 +280,12 @@ def cancel_stale_dsi_slurm_jobs(
 
     Jobs are discovered from the workspace's un-archived
     ``dsi-slurm-artifacts/<JOB_ID>/`` bundles. After scancel, squeue must
-    confirm each job is gone before its bundle is moved into
+    confirm each job is gone (absent or in a terminal state) before its
+    bundle is moved into
     ``logs/interrupted/`` (so it neither blocks --continue-recover nor leaks
     into the next attempt). A bundle whose job cannot be confirmed stopped
-    (scancel or squeue failed, or the job is still queued) stays in place and
+    (scancel or squeue failed, or the job is still queued, running,
+    suspended or otherwise not finished) stays in place and
     StaleSlurmJobsError is raised, so recovery never starts a new attempt
     while an old job may still write into the workspace, and a later
     recovery can retry. Returns the job IDs confirmed stopped.
@@ -326,7 +344,7 @@ def cancel_stale_dsi_slurm_jobs(
         if remaining is None:
             detail = "squeue failed"
         else:
-            detail = f"still in squeue after {confirm_timeout:g}s"
+            detail = f"still active in squeue after {confirm_timeout:g}s"
         if scancel_error:
             detail += f"; scancel: {scancel_error}"
         raise StaleSlurmJobsError(unconfirmed, detail)
