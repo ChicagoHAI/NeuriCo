@@ -62,7 +62,9 @@ AUTORESEARCH_LOG_PATTERNS = (
 )
 AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
-AGENT_LOCAL_PATTERNS = (".claude/", ".agents/", ".codex/")
+# .gemini/ held the retired Gemini CLI provider's workspace files; existing
+# workspaces may still have it, so it stays excluded alongside .agents/.
+AGENT_LOCAL_PATTERNS = (".claude/", ".agents/", ".gemini/", ".codex/")
 PRIVATE_RUNTIME_PATTERNS = (
     f"{HITL_RELATIVE_ROOT.as_posix()}/",
     ".neurico/hitl-artifacts/",

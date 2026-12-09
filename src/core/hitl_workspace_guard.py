@@ -17,6 +17,7 @@ _BUILTIN_RUNTIME_PRIVATE_ROOTS = {
     ".claude",
     ".codex",
     ".agents",
+    ".gemini",
     ".git",
     ".neurico",
     ".venv",
