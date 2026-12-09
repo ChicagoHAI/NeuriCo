@@ -29,6 +29,10 @@ from core.autoresearch_common import (
 from core.hitl_util import atomic_write_json, utc_now
 from core.hitl_paths import HITL_RELATIVE_ROOT
 from core.research_environment import WORKSPACE_MODE_STATE_RELATIVE_PATH
+from core.ignored_outputs import (
+    ensure_ignored_outputs_snapshot,
+    restore_ignored_outputs_snapshot,
+)
 from core.whiteboard import (
     Whiteboard,
     clear_current_attempt_marker,
@@ -1477,6 +1481,15 @@ def validate_continue_autoresearch_workspace(
         )
         checkpoints.restore_checkpoint(current_best_sha)
         status_lines = _disallowed_dirty()
+    if auto_restore:
+        # An interrupted attempt may also have rewritten or created git-ignored
+        # outputs (e.g. checkpoints) even when the tracked tree looks clean.
+        restore_ignored_outputs_snapshot(
+            checkpoints.work_dir,
+            current_best_sha,
+            rejected_label="interrupted",
+            extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+        )
 
     if status_lines:
         raise ValueError(
@@ -1670,6 +1683,17 @@ class AutoResearchController:
         attempt_dir = self.history.next_attempt_dir(parent_sha)
         attempt_marker = self._attempt_id(attempt_dir)
         self._ensure_whiteboard_before(attempt_dir)
+        # git reset only restores tracked files; keep a copy of the parent's
+        # git-ignored outputs (e.g. model checkpoints the scorer reads) so a
+        # rejected attempt cannot leave its outputs to be scored next time.
+        # Keep the saved best's snapshot too: until a newer best is recorded,
+        # --continue-recover restores to it and needs its outputs.
+        ensure_ignored_outputs_snapshot(
+            self.work_dir,
+            parent_sha,
+            extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+            keep_shas=(autoresearch_state_current_best_sha(read_autoresearch_state(self.work_dir)),),
+        )
         write_current_attempt_marker(self.work_dir, attempt_marker)
 
         proposal = ""
@@ -1758,6 +1782,12 @@ class AutoResearchController:
                     decision=decision,
                 )
             self.checkpoints.restore_checkpoint(parent_sha)
+            restore_ignored_outputs_snapshot(
+                self.work_dir,
+                parent_sha,
+                rejected_label=attempt_dir.name,
+                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+            )
             self._revert_whiteboard_for(attempt_marker)
             clear_current_attempt_marker(self.work_dir)
             return AutoResearchIterationResult(
@@ -1828,6 +1858,12 @@ class AutoResearchController:
             )
         if not accepted:
             self.checkpoints.restore_checkpoint(parent_sha)
+            restore_ignored_outputs_snapshot(
+                self.work_dir,
+                parent_sha,
+                rejected_label=attempt_dir.name,
+                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+            )
             self._revert_whiteboard_for(attempt_marker)
         clear_current_attempt_marker(self.work_dir)
         return AutoResearchIterationResult(
