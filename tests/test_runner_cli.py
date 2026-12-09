@@ -72,3 +72,15 @@ def test_focus_without_supported_managed_workflow_is_parser_error(research_cli, 
     )
     constructor.assert_not_called()
     research.run_research.assert_not_called()
+
+
+def test_agy_with_scribe_is_rejected_before_research(research_cli, capsys):
+    invoke, constructor, research = research_cli
+
+    with pytest.raises(SystemExit) as exc:
+        invoke("--provider", "agy", "--use-scribe")
+
+    assert exc.value.code == 2
+    assert "--use-scribe does not support --provider agy" in capsys.readouterr().err
+    constructor.assert_not_called()
+    research.run_research.assert_not_called()

@@ -5,6 +5,8 @@ import shlex
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from core.agent_cli import (  # noqa: E402
@@ -54,3 +56,9 @@ def test_other_providers_receive_raw_prompt():
 
 def test_agy_skills_live_under_dot_agents():
     assert provider_skill_root("agy") == ".agents/skills"
+
+
+def test_agy_rejects_scribe():
+    with pytest.raises(ValueError, match="--use-scribe does not support --provider agy"):
+        build_agent_command("agy", full_permissions=True, use_scribe=True)
+    assert build_agent_command("claude", full_permissions=False, use_scribe=True).startswith("scribe claude")

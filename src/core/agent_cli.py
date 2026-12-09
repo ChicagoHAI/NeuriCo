@@ -68,6 +68,24 @@ def model_slug(provider: str, model: Optional[str]) -> str:
     return slug
 
 
+# scribe launches the provider CLI itself. NeuriCo talks to agy only through
+# stream-json on stdin/stdout, and `scribe agy` is not known to pass agy's
+# --input-format/--output-format stream-json flags, so the combination is
+# rejected before any work starts.
+SCRIBE_UNSUPPORTED_PROVIDERS = frozenset({"agy"})
+
+
+def check_scribe_provider(provider: str, use_scribe: bool) -> None:
+    """Raise ValueError when ``--use-scribe`` cannot drive ``provider``."""
+    if use_scribe and provider in SCRIBE_UNSUPPORTED_PROVIDERS:
+        raise ValueError(
+            f"--use-scribe does not support --provider {provider}. NeuriCo sends "
+            f"{provider} its prompt as stream-json on stdin, and scribe does not "
+            f"launch {provider} in stream-json mode. Run without --use-scribe, "
+            "or use --provider claude or codex with scribe."
+        )
+
+
 def build_agent_command(
     provider: str,
     *,
@@ -81,6 +99,7 @@ def build_agent_command(
         raise ValueError(
             f"Unsupported provider: {provider}. Choose from: {list(CLI_COMMANDS.keys())}"
         )
+    check_scribe_provider(provider, use_scribe)
     command = f"scribe {provider}" if use_scribe else CLI_COMMANDS[provider]
     if full_permissions:
         if provider == "codex":

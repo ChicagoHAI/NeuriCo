@@ -41,6 +41,7 @@ from core.compute_backend import attach_runtime_compute_backend
 from core.agent_cli import (
     build_agent_command,
     build_agent_environment,
+    check_scribe_provider,
     encode_agent_prompt,
 )
 from core.security import remove_github_credentials, sanitize_text
@@ -840,6 +841,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        check_scribe_provider(args.provider, args.use_scribe and args.agent == "experiment_runner")
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # Load idea spec
     import yaml

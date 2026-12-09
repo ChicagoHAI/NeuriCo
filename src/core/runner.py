@@ -44,6 +44,7 @@ from core.agent_cli import (
     MODEL_ENV_VAR,
     build_agent_command,
     build_agent_environment,
+    check_scribe_provider,
     encode_agent_prompt,
     provider_workspace_root,
 )
@@ -467,6 +468,7 @@ class ResearchRunner:
         Raises:
             ValueError: If idea not found or invalid
         """
+        check_scribe_provider(provider, use_scribe)
         print(f"🚀 Starting research: {idea_id}")
         print(f"   Provider: {provider}")
         print(f"   GitHub: {'Enabled' if self.use_github else 'Disabled'}")
@@ -2314,6 +2316,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        check_scribe_provider(args.provider, args.use_scribe)
+    except ValueError as exc:
+        parser.error(str(exc))
     autoresearch_modes = [
         name
         for name, enabled in (
