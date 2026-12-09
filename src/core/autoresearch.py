@@ -1482,9 +1482,14 @@ def validate_continue_autoresearch_workspace(
         checkpoints.restore_checkpoint(current_best_sha)
         status_lines = _disallowed_dirty()
     if auto_restore:
-        # An interrupted attempt may also have rewritten git-ignored outputs
-        # (e.g. checkpoints) even when the tracked tree looks clean.
-        restore_ignored_outputs_snapshot(checkpoints.work_dir, current_best_sha)
+        # An interrupted attempt may also have rewritten or created git-ignored
+        # outputs (e.g. checkpoints) even when the tracked tree looks clean.
+        restore_ignored_outputs_snapshot(
+            checkpoints.work_dir,
+            current_best_sha,
+            rejected_label="interrupted",
+            extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+        )
 
     if status_lines:
         raise ValueError(
@@ -1777,7 +1782,12 @@ class AutoResearchController:
                     decision=decision,
                 )
             self.checkpoints.restore_checkpoint(parent_sha)
-            restore_ignored_outputs_snapshot(self.work_dir, parent_sha)
+            restore_ignored_outputs_snapshot(
+                self.work_dir,
+                parent_sha,
+                rejected_label=attempt_dir.name,
+                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+            )
             self._revert_whiteboard_for(attempt_marker)
             clear_current_attempt_marker(self.work_dir)
             return AutoResearchIterationResult(
@@ -1848,7 +1858,12 @@ class AutoResearchController:
             )
         if not accepted:
             self.checkpoints.restore_checkpoint(parent_sha)
-            restore_ignored_outputs_snapshot(self.work_dir, parent_sha)
+            restore_ignored_outputs_snapshot(
+                self.work_dir,
+                parent_sha,
+                rejected_label=attempt_dir.name,
+                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+            )
             self._revert_whiteboard_for(attempt_marker)
         clear_current_attempt_marker(self.work_dir)
         return AutoResearchIterationResult(

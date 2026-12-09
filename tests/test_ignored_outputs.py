@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from core.ignored_outputs import (  # noqa: E402
     ensure_ignored_outputs_snapshot,
     list_ignored_outputs,
+    rejected_outputs_dir,
     restore_ignored_outputs_snapshot,
     snapshot_root,
 )
@@ -62,7 +63,7 @@ def test_lists_only_attempt_outputs(tmp_path):
     ]
 
 
-def test_restore_reverts_modified_and_deleted_outputs_keeps_new_files(tmp_path):
+def test_restore_reverts_modified_and_deleted_outputs_moves_new_files_out(tmp_path):
     work = _workspace(tmp_path)
     manifest = ensure_ignored_outputs_snapshot(work, "a" * 40)
     assert set(manifest["files"]) == {"results/ckpt/agent_s0.pt", "results/nested/models/m.pt"}
@@ -70,12 +71,35 @@ def test_restore_reverts_modified_and_deleted_outputs_keeps_new_files(tmp_path):
     (work / "results" / "ckpt" / "agent_s0.pt").write_text("rejected attempt weights")
     (work / "results" / "nested" / "models" / "m.pt").unlink()
     (work / "results" / "ckpt" / "new.pt").write_text("new file")
+    (work / "results" / "run2" / "deep").mkdir(parents=True)
+    (work / "results" / "run2" / "deep" / "w.pt").write_text("new run")
+    # New files in skipped locations (shared resources, caches) stay put.
+    (work / "models" / "downloaded.pt").write_text("new base model")
+    (work / ".venv" / "lib" / "new.pt").write_text("venv")
+    (work / ".hf_cache" / "hub" / "new.safetensors").write_text("cache")
+    (work / ".agents").mkdir()
+    (work / ".agents" / "state.pt").write_text("agent state")
+    (work / "private").mkdir()
+    (work / "private" / "x.pt").write_text("excluded by caller pattern")
 
-    restored = restore_ignored_outputs_snapshot(work, "a" * 40)
+    restored = restore_ignored_outputs_snapshot(
+        work, "a" * 40, rejected_label="attempt_1", extra_skip_patterns=["private/"]
+    )
     assert sorted(restored) == ["results/ckpt/agent_s0.pt", "results/nested/models/m.pt"]
     assert (work / "results" / "ckpt" / "agent_s0.pt").read_text() == "parent weights"
     assert (work / "results" / "nested" / "models" / "m.pt").read_text() == "nested output"
-    assert (work / "results" / "ckpt" / "new.pt").read_text() == "new file"
+    # Files the attempt created are moved out of the workspace, not deleted.
+    assert not (work / "results" / "ckpt" / "new.pt").exists()
+    assert not (work / "results" / "run2").exists()  # emptied new directories removed
+    moved = rejected_outputs_dir(work, "a" * 40) / "attempt_1"
+    assert work.resolve() not in moved.resolve().parents
+    assert (moved / "files" / "results" / "ckpt" / "new.pt").read_text() == "new file"
+    assert (moved / "files" / "results" / "run2" / "deep" / "w.pt").read_text() == "new run"
+    record = json.loads((moved / "rejected.json").read_text())
+    assert sorted(record["files"]) == ["results/ckpt/new.pt", "results/run2/deep/w.pt"]
+    for kept in ["models/downloaded.pt", ".venv/lib/new.pt", ".hf_cache/hub/new.safetensors",
+                 ".agents/state.pt", "private/x.pt"]:
+        assert (work / kept).is_file(), kept
     # Untouched resources are never copied.
     files = snapshot_root(work) / ("a" * 40) / "files"
     assert not (files / ".venv").exists()
@@ -106,11 +130,68 @@ def test_snapshot_reused_for_same_parent_and_replaced_for_new_parent(tmp_path):
     assert (work / "results" / "ckpt" / "agent_s0.pt").read_text() == "accepted child weights"
 
 
-def test_snapshot_skipped_over_size_cap(tmp_path, monkeypatch):
+def test_snapshot_over_size_cap_copies_nothing_but_still_moves_new_files(tmp_path, monkeypatch):
     work = _workspace(tmp_path)
     monkeypatch.setenv("NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB", "0.000000001")
-    assert ensure_ignored_outputs_snapshot(work, "a" * 40) is None
-    assert not (snapshot_root(work) / ("a" * 40)).exists()
+    manifest = ensure_ignored_outputs_snapshot(work, "a" * 40)
+    assert manifest["contents_saved"] is False
+    assert not (snapshot_root(work) / ("a" * 40) / "files").exists()
+
+    (work / "results" / "ckpt" / "agent_s0.pt").write_text("rejected attempt weights")
+    (work / "results" / "ckpt" / "new.pt").write_text("new file")
+    assert restore_ignored_outputs_snapshot(work, "a" * 40, rejected_label="attempt_1") == []
+    # Contents could not be restored, but the file list tells new files apart.
+    assert (work / "results" / "ckpt" / "agent_s0.pt").read_text() == "rejected attempt weights"
+    assert not (work / "results" / "ckpt" / "new.pt").exists()
+    assert (rejected_outputs_dir(work, "a" * 40) / "attempt_1" / "files" / "results" / "ckpt"
+            / "new.pt").is_file()
+
+
+def test_no_new_files_moved_without_a_trusted_manifest(tmp_path, monkeypatch):
+    work = _workspace(tmp_path)
+    # No snapshot at all (e.g. it failed with an I/O error): cannot tell what is new.
+    (work / "results" / "ckpt" / "new.pt").write_text("new file")
+    assert restore_ignored_outputs_snapshot(work, "a" * 40) == []
+    assert (work / "results" / "ckpt" / "new.pt").is_file()
+    # A manifest from before skip patterns were recorded is not trusted for moves.
+    manifest = ensure_ignored_outputs_snapshot(work, "b" * 40)
+    (work / "results" / "ckpt" / "newer.pt").write_text("newer")
+    manifest.pop("version")
+    manifest.pop("skip_patterns")
+    (snapshot_root(work) / ("b" * 40) / "manifest.json").write_text(json.dumps(manifest))
+    restore_ignored_outputs_snapshot(work, "b" * 40)
+    assert (work / "results" / "ckpt" / "newer.pt").is_file()
+
+
+def test_parent_without_ignored_outputs_still_moves_new_files(tmp_path):
+    work = _workspace(tmp_path)
+    for rel in ["results/ckpt/agent_s0.pt", "results/nested/models/m.pt"]:
+        (work / rel).unlink()
+    manifest = ensure_ignored_outputs_snapshot(work, "a" * 40)
+    assert manifest["files"] == {}
+    (work / "results" / "ckpt" / "epoch-1.pt").write_text("new")
+    restore_ignored_outputs_snapshot(work, "a" * 40, rejected_label="attempt_1")
+    assert not (work / "results" / "ckpt" / "epoch-1.pt").exists()
+    assert (rejected_outputs_dir(work, "a" * 40) / "attempt_1" / "files" / "results" / "ckpt"
+            / "epoch-1.pt").read_text() == "new"
+
+
+def test_rejected_outputs_retention(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEURICO_IGNORED_OUTPUT_REJECTED_KEEP", "2")
+    work = _workspace(tmp_path / "ws")
+    ensure_ignored_outputs_snapshot(work, "a" * 40)
+    for n in range(1, 4):
+        (work / "results" / "ckpt" / f"epoch-{n}.pt").write_text(str(n))
+        restore_ignored_outputs_snapshot(work, "a" * 40, rejected_label=f"attempt_{n}")
+    rejected = rejected_outputs_dir(work, "a" * 40)
+    assert sorted(p.name for p in rejected.iterdir()) == ["attempt_2", "attempt_3"]
+    # Re-snapshotting the same parent keeps the moved outputs.
+    (snapshot_root(work) / ("a" * 40) / "manifest.json").unlink()
+    ensure_ignored_outputs_snapshot(work, "a" * 40)
+    assert (rejected / "attempt_3" / "files" / "results" / "ckpt" / "epoch-3.pt").is_file()
+    # They are pruned together with their checkpoint's snapshot.
+    ensure_ignored_outputs_snapshot(work, "c" * 40)
+    assert not rejected.exists()
 
 
 def _write_results(work, value):
@@ -302,3 +383,96 @@ def test_continue_recover_restores_saved_best_outputs_after_later_accept(tmp_pat
     assert recovered == baseline
     # The weights on disk must match the recovered commit's recorded score (0.8).
     assert json.loads(ckpt.read_text())["score"] == 0.8
+
+
+def _latest_epoch_scorer(scored):
+    """Evaluator that scores the latest epoch checkpoint (highest epoch number)."""
+    def scorer(work_dir):
+        ckpts = sorted((work_dir / "results" / "ckpt").glob("epoch-*.pt"),
+                       key=lambda p: int(p.stem.split("-")[1]))
+        latest = ckpts[-1]
+        value = json.loads(latest.read_text())["score"]
+        scored.append((latest.name, value))
+        _write_results(work_dir, value)
+        return {"success": True, "return_code": 0}
+    return scorer
+
+
+def test_new_checkpoint_from_rejected_attempt_is_not_scored_next_time(tmp_path, monkeypatch):
+    """epoch-1.pt scores 0.8; a rejected attempt adds epoch-2.pt (0.6).
+
+    Before the fix epoch-2.pt stayed in the workspace, so the next attempt,
+    which changed nothing, was scored on it (0.6) instead of the best (0.8).
+    """
+    from core.autoresearch import CheckpointManager
+
+    for key, value in GIT_ENV.items():
+        monkeypatch.setenv(key, value)
+    work = _workspace(tmp_path / "ws")
+    for rel in ["results/ckpt/agent_s0.pt", "results/nested/models/m.pt"]:
+        (work / rel).unlink()
+    _write_ckpt_score(work / "results" / "ckpt" / "epoch-1.pt", 0.8)
+    _write_results(work, 0.8)
+    checkpoints = CheckpointManager(work)
+    parent = checkpoints.create_checkpoint("parent").sha
+
+    plans = iter([
+        lambda w: _write_ckpt_score(w / "results" / "ckpt" / "epoch-2.pt", 0.6),
+        lambda w: None,  # the next attempt makes no changes
+    ])
+
+    def comment_mode(idea, work_dir):
+        next(plans)(work_dir)
+        return {"success": True}
+
+    scored = []
+    controller = _controller(work, comment_mode, _latest_epoch_scorer(scored), checkpoints)
+    first = controller.run_iteration(1, parent)
+    assert not first.accepted, first.reason
+    assert not (work / "results" / "ckpt" / "epoch-2.pt").exists()
+    moved = rejected_outputs_dir(work, parent) / first.attempt_dir.name / "files"
+    assert json.loads((moved / "results" / "ckpt" / "epoch-2.pt").read_text())["score"] == 0.6
+
+    controller.run_iteration(2, parent)
+    assert scored == [("epoch-2.pt", 0.6), ("epoch-1.pt", 0.8)]
+
+
+def test_continue_recover_moves_out_checkpoints_created_after_saved_best(tmp_path, monkeypatch):
+    import pytest
+    from core.autoresearch import (
+        CheckpointManager,
+        validate_continue_autoresearch_workspace,
+        write_autoresearch_state,
+    )
+
+    for key, value in GIT_ENV.items():
+        monkeypatch.setenv(key, value)
+    work = _workspace(tmp_path / "ws")
+    for rel in ["results/ckpt/agent_s0.pt", "results/nested/models/m.pt"]:
+        (work / rel).unlink()
+    _write_ckpt_score(work / "results" / "ckpt" / "epoch-1.pt", 0.8)
+    _write_results(work, 0.8)
+    (work / "scoring" / "interface.md").write_text("interface\n")
+    (work / "scoring" / "eval.py").write_text("# eval\n")
+    (work / "scoring" / "targets.json").write_text(json.dumps({"acc": {"target": 0.9, "direction": "max"}}))
+    checkpoints = CheckpointManager(work)
+    baseline = checkpoints.create_checkpoint("baseline").sha
+    write_autoresearch_state(
+        work_dir=work, history_root=work / "logs" / "experiment-autoresearch",
+        lineage_source_sha=baseline, current_best_sha=baseline, last_iteration=0,
+    )
+
+    def comment_mode(idea, work_dir):
+        _write_ckpt_score(work_dir / "results" / "ckpt" / "epoch-2.pt", 0.6)
+        raise KeyboardInterrupt  # killed mid-attempt
+
+    scored = []
+    controller = _controller(work, comment_mode, _latest_epoch_scorer(scored), checkpoints)
+    with pytest.raises(KeyboardInterrupt):
+        controller.run_iteration(1, baseline)
+    assert (work / "results" / "ckpt" / "epoch-2.pt").exists()
+
+    assert validate_continue_autoresearch_workspace(work, auto_restore=True) == baseline
+    assert sorted(p.name for p in (work / "results" / "ckpt").iterdir()) == ["epoch-1.pt"]
+    assert (rejected_outputs_dir(work, baseline) / "interrupted" / "files" / "results" / "ckpt"
+            / "epoch-2.pt").is_file()
