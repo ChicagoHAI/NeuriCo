@@ -86,10 +86,11 @@ except ImportError:
 
 from core.huggingface_manager import (
     HuggingFaceManager,
+    PartialUploadError,
     add_dataset_link_to_readme,
-    dataset_private_for_run,
     dataset_repo_name_for_run,
     record_hf_publication,
+    resolve_dataset_visibility,
 )
 
 
@@ -2107,29 +2108,21 @@ https://github.com/ChicagoHAI/neurico
 
         return publication
 
-    def _github_visibility_for_hf(
-        self, metadata: Dict[str, Any], github_url: Optional[str]
-    ) -> Optional[bool]:
-        """Return the run's GitHub repository visibility, or None when unknown."""
-        if not github_url:
-            return None
-        recorded = metadata.get("github_repo_private")
-        if isinstance(recorded, bool):
-            return recorded
+    def _github_lookup_for_hf(self):
+        """GitHub visibility lookup through the run's authenticated client.
+
+        None (the default lookup, using GITHUB_TOKEN) when the run has no client.
+        """
         manager = getattr(self, "github_manager", None)
-        if not (getattr(self, "use_github", False) and manager):
+        client = getattr(manager, "github", None) if getattr(self, "use_github", False) else None
+        if client is None:
             return None
-        repo_name = str(metadata.get("github_repo_name") or "").strip()
-        if not repo_name:
-            repo_name = github_url.rstrip("/").rsplit("/", 1)[-1]
-        try:
-            return _github_repository_private(manager.get_research_repo(repo_name))
-        except Exception as e:
-            print(
-                "   ⚠️  Could not determine the GitHub repository visibility "
-                f"({sanitize_text(str(e))}); the dataset will be private"
-            )
-            return None
+
+        def lookup(owner: str, name: str) -> Optional[bool]:
+            private = getattr(client.get_repo(f"{owner}/{name}"), "private", None)
+            return private if isinstance(private, bool) else None
+
+        return lookup
 
     def _publish_hf_dataset(
         self,
@@ -2160,9 +2153,13 @@ https://github.com/ChicagoHAI/neurico
                 github_repo_name=metadata.get("github_repo_name") if github_url else None,
                 github_url=github_url,
             )
-            private = dataset_private_for_run(
-                self._github_visibility_for_hf(metadata, github_url)
+            recorded = metadata.get("github_repo_private")
+            private, reason = resolve_dataset_visibility(
+                Path(work_dir),
+                lookup=self._github_lookup_for_hf(),
+                recorded_private=recorded if isinstance(recorded, bool) else None,
             )
+            print(f"   Dataset visibility: {'Private' if private else 'Public'} ({reason})")
             upload = manager.publish_run(
                 Path(work_dir),
                 repo_name=repo_name,
@@ -2172,10 +2169,16 @@ https://github.com/ChicagoHAI/neurico
                 github_url=github_url,
                 collection=getattr(self, "hf_collection", "") or None,
             )
+        except PartialUploadError as e:
+            print(f"\n⚠️  Failed to upload data to Hugging Face: {e.reason}")
+            print(f"   {e.summary()}")
+            print("   The research run is unaffected; rerun `hf-upload` to complete the dataset")
+            self.hf_dataset_upload = e.as_result()
+            return self.hf_dataset_upload
         except Exception as e:
             message = sanitize_text(str(e).strip() or e.__class__.__name__)
             print(f"\n⚠️  Failed to upload data to Hugging Face: {message}")
-            print("   The research run is unaffected; the data remains local")
+            print("   The research run is unaffected; no data files were uploaded")
             self.hf_dataset_upload = {"status": "failed", "message": message}
             return self.hf_dataset_upload
 
@@ -2627,6 +2630,12 @@ def main():
             collection = hf_upload.get("collection") or {}
             if collection.get("status") == "added":
                 print(f"Hugging Face collection: {collection['url']}")
+        elif hf_upload.get("url"):
+            print(
+                f"Hugging Face dataset (incomplete): {hf_upload['url']} "
+                f"({hf_upload.get('uploaded_files', 0)} of {hf_upload.get('files', 0)} "
+                "files uploaded)"
+            )
         print("=" * 80)
 
     except HitlRunStopRequested as stop:

@@ -17,6 +17,12 @@ the workspace:
 - **`datasets/`** — only the files the run *created*. Downloaded data is not
   re-uploaded.
 
+NeuriCo identifies downloads in `datasets/` **heuristically**, from the
+signals below. A downloaded file that matches none of them (for example, one
+saved under a new name and not mentioned in `datasets/README.md` or
+`resources.md`) is treated as run output and **can be uploaded**. Always run
+`--dry-run` first (see below) and review the file list before publishing.
+
 A `datasets/` entry is treated as downloaded, and skipped, when it:
 
 - contains a Hugging Face download cache (`.cache/huggingface` from
@@ -31,13 +37,35 @@ A `datasets/` entry is treated as downloaded, and skipped, when it:
   samples), `datasets/README.md`, or `datasets/local/` (staged
   `local_resources`).
 
-When NeuriCo cannot tell, it excludes the path and logs why. Everywhere,
-hidden files and directories, Python and Hugging Face caches, `.env`-style
-files, symlinks that leave the directory, non-data files (checkpoints, code,
-binaries) and files containing a configured credential are skipped.
-Every file is scanned for credentials; files over 50 MB are scanned in chunks.
+Everywhere, hidden files and directories, Python and Hugging Face caches,
+`.env`-style files, symlinks that leave the directory and non-data files
+(checkpoints, code, binaries) are skipped.
 
-Preview the selection without contacting the Hub:
+### Credential scanning
+
+Every candidate file is scanned for credentials, with the same patterns and
+configured `.env` values NeuriCo uses before pushing to GitHub; a file with a
+match is skipped. Large files are scanned in overlapping chunks.
+
+- **Compressed files are decompressed for scanning:** gzip, bzip2 and xz
+  (`.gz`, `.bz2`, `.xz`), and zip containers such as `.npz` and `.xlsx`,
+  detected from the file's content, not its name. Decompression is streamed
+  and capped at 1 GB per file. A file that exceeds the cap, is corrupt, is
+  encrypted, nests more than two compression layers (or a zip inside another
+  compressed file), or uses a format NeuriCo cannot decompress (such as
+  zstd) is **excluded**, because it cannot be verified.
+- **Binary formats are only scanned as raw bytes.** Data inside `.parquet`,
+  `.arrow`, `.feather`, `.npy` or `.h5` files that the format compresses
+  internally is not decoded, so a credential stored there may not be found.
+  Review such files before publishing.
+- **The dataset card is scanned too.** It quotes the idea title, hypothesis
+  and README summary; any credential in that text is replaced with a
+  `[REDACTED_...]` placeholder, and the upload stops if one survives
+  redaction.
+
+Preview the selection without contacting the Hub. It lists every file that
+would be uploaded and every skipped path with its reason, then prints the
+dataset card. Review it before publishing:
 
 | Docker | Local `uv` |
 | --- | --- |
@@ -112,7 +140,11 @@ printed and recorded in the idea's metadata as `hf_dataset_repo_id`,
 `hf_collection_url`.
 
 A failed upload prints a warning and never fails the research run. A stopped
-HITL run does not upload.
+HITL run does not upload. Large uploads are committed in batches of 500
+files. If a later batch fails, the earlier ones are already on the Hub: the
+warning gives the dataset URL, its visibility and how many files were
+confirmed uploaded (for example `500 of 1200 files`), and says the dataset
+may be incomplete. Rerun `hf-upload` to complete it.
 
 ## Upload a finished workspace
 
@@ -132,17 +164,27 @@ one, otherwise the idea id, adjusted to Hub naming rules (letters, digits,
 `-`, `_`, `.`; at most 96 characters; no `--` or `..`). If the repository
 already exists in the namespace, NeuriCo adds a new commit to it.
 
-| GitHub repository | Dataset visibility |
-| --- | --- |
-| Private | Private |
-| Public | Public |
-| None (`--no-github`) | Private |
-| Visibility unknown | Private |
+At upload time, NeuriCo asks GitHub for the **current** visibility of the
+workspace's own repository. The dataset is public only when GitHub confirms
+that the repository is public right now:
 
-The GitHub repository and its visibility come from the idea metadata, or for
-`hf-upload` from the workspace's `origin` remote (credentials embedded in the
-remote URL are stripped and never printed). `hf-upload --private` / `--public`
-overrides the rule.
+| GitHub repository, checked at upload time | Dataset visibility |
+| --- | --- |
+| Public | Public |
+| Private (even if it was public at submission) | Private |
+| None (`--no-github`, or no `origin` on GitHub) | Private |
+| Lookup failed or visibility unknown | Private |
+
+The repository is the `origin` remote of the workspace's **own** git
+repository: the workspace directory must be the top level of that repository.
+A local-only workspace nested inside another checkout (such as the NeuriCo
+repository) never uses the parent's remote, so its dataset is private.
+Credentials embedded in the remote URL are stripped and never printed. The
+visibility recorded in the idea metadata at submission is not used, because
+the repository may have changed since. The lookup uses the run's GitHub
+client, or `GITHUB_TOKEN` for `hf-upload` (needed to see private
+repositories). NeuriCo prints the chosen visibility and the reason.
+`hf-upload --private` / `--public` overrides the rule.
 
 NeuriCo never writes into an existing **public** dataset when the run calls
 for a private one; it refuses and asks you to fix the visibility on the Hub.
@@ -170,6 +212,11 @@ organization, confirm the token owner can create repositories there, or leave
 
 Make the dataset private on the Hub (Settings → Change visibility) or delete
 it, then rerun `hf-upload`.
+
+### Upload failed partway
+
+Rerun `hf-upload <idea_id>`. It reuses the dataset repository and uploads the
+files again in new commits.
 
 ### Collection could not be updated
 

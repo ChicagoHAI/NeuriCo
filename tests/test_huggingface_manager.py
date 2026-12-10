@@ -1,6 +1,12 @@
 """Hugging Face dataset publication with a fake Hub client (no network)."""
 
+import bz2
+import gzip
+import io
+import lzma
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -33,12 +39,14 @@ class FakeHfApi:
     """Records Hub calls; mirrors the HfApi methods NeuriCo uses."""
 
     def __init__(self, *, user="alice", orgs=("ChicagoHAI",), existing_private=None,
-                 collections=(), fail_commit=False, fail_collection=False):
+                 collections=(), fail_commit=False, fail_collection=False,
+                 fail_commit_at=None):
         self.user = user
         self.orgs = list(orgs)
         self.existing_private = existing_private
         self.collections = [SimpleNamespace(title=t, slug=f"{user}/{t}-123") for t in collections]
         self.fail_commit = fail_commit
+        self.fail_commit_at = fail_commit_at  # 1-based commit number that fails
         self.fail_collection = fail_collection
         self.created = []
         self.commits = []
@@ -61,7 +69,7 @@ class FakeHfApi:
         return SimpleNamespace(private=self.private[repo_id])
 
     def create_commit(self, *, repo_id, repo_type, operations, commit_message):
-        if self.fail_commit:
+        if self.fail_commit or self.fail_commit_at == len(self.commits) + 1:
             raise RuntimeError(f"upload failed with token {HF_TOKEN}")
         self.commits.append((repo_id, list(operations), commit_message))
 
@@ -98,11 +106,21 @@ def fake_operations(monkeypatch):
     # (path_in_repo, content) tuples instead of huggingface_hub objects.
     monkeypatch.setattr(hf, "_commit_operation", lambda path, content: (path, content))
     monkeypatch.setenv("HF_TOKEN", HF_TOKEN)
+    # Never reach GitHub: tests that need a visibility answer inject one.
+    monkeypatch.setattr(hf, "github_visibility", lambda owner, name: None, raising=False)
 
 
 def write(path: Path, text: str = "x") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    return path
+
+
+def init_repo(path: Path, remote: str) -> Path:
+    """Make ``path`` the top level of a git repository with ``origin``."""
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", remote], check=True)
     return path
 
 
@@ -457,18 +475,22 @@ def make_runner(tmp_path, *, api=None, metadata=None, use_github=False, collecti
 
 
 @pytest.mark.parametrize(
-    "metadata, github_url, expected_private, expected_name",
+    "metadata, github_url, github_private, expected_private, expected_name",
     [
         ({"github_repo_name": "study-claude", "github_repo_private": True},
-         "https://github.com/O/study-claude", True, "study-claude"),
+         "https://github.com/O/study-claude", True, True, "study-claude"),
         ({"github_repo_name": "study-claude", "github_repo_private": False},
-         "https://github.com/O/study-claude", False, "study-claude"),
-        ({}, None, True, "idea_1"),
+         "https://github.com/O/study-claude", False, False, "study-claude"),
+        ({}, None, None, True, "idea_1"),
     ],
 )
 def test_finalize_uploads_with_github_visibility_and_records_metadata(
-    tmp_path, workspace, metadata, github_url, expected_private, expected_name
+    tmp_path, workspace, monkeypatch,
+    metadata, github_url, github_private, expected_private, expected_name,
 ):
+    if github_url:
+        init_repo(workspace, github_url + ".git")
+    monkeypatch.setattr(hf, "github_visibility", lambda owner, name: github_private)
     api = FakeHfApi()
     runner = make_runner(tmp_path, api=api, metadata=metadata, collection="Runs")
     runner._finalize_research("idea_1", workspace, github_url, "My Study", "claude", True)
@@ -484,15 +506,81 @@ def test_finalize_uploads_with_github_visibility_and_records_metadata(
 
 
 def test_visibility_queried_from_github_when_not_recorded(tmp_path, workspace):
+    init_repo(workspace, "https://ghp_" + "t" * 36 + "@github.com/O/repo-x.git")
     api = FakeHfApi()
     runner = make_runner(tmp_path, api=api, use_github=True)
-    runner.github_manager.get_research_repo.return_value = {"private": False}
+    runner.github_manager.github.get_repo.return_value = SimpleNamespace(private=False)
     runner.github_manager.commit_and_push.return_value = False
     runner._finalize_research(
         "idea_1", workspace, "https://github.com/O/repo-x", "My Study", "claude", True
     )
-    runner.github_manager.get_research_repo.assert_called_once_with("repo-x")
+    runner.github_manager.github.get_repo.assert_called_once_with("O/repo-x")
     assert api.created == [("alice/repo-x", False)]
+
+
+def test_repo_made_private_since_submission_gives_private_dataset(
+    tmp_path, workspace, capsys
+):
+    init_repo(workspace, "https://github.com/O/repo-x.git")
+    api = FakeHfApi()
+    runner = make_runner(
+        tmp_path, api=api, use_github=True,
+        metadata={"github_repo_name": "repo-x", "github_repo_private": False},
+    )
+    runner.github_manager.github.get_repo.return_value = SimpleNamespace(private=True)
+    runner.github_manager.commit_and_push.return_value = False
+    runner._finalize_research(
+        "idea_1", workspace, "https://github.com/O/repo-x", "My Study", "claude", True
+    )
+    assert api.created == [("alice/repo-x", True)]
+    assert "GitHub reports O/repo-x is private" in capsys.readouterr().out
+
+
+def test_github_api_error_gives_private_dataset(tmp_path, workspace, capsys):
+    init_repo(workspace, "https://github.com/O/repo-x.git")
+    api = FakeHfApi()
+    runner = make_runner(
+        tmp_path, api=api, use_github=True,
+        metadata={"github_repo_name": "repo-x", "github_repo_private": False},
+    )
+    runner.github_manager.github.get_repo.side_effect = RuntimeError("API rate limit")
+    runner.github_manager.commit_and_push.return_value = False
+    runner._finalize_research(
+        "idea_1", workspace, "https://github.com/O/repo-x", "My Study", "claude", True
+    )
+    assert api.created == [("alice/repo-x", True)]
+    assert "could not check O/repo-x on GitHub" in capsys.readouterr().out
+
+
+def test_nested_workspace_does_not_inherit_parent_repo_visibility(tmp_path, monkeypatch):
+    parent = init_repo(tmp_path / "NeuriCo", "https://github.com/ChicagoHAI/NeuriCo.git")
+    workspace = parent / "workspaces" / "run-1"
+    write(workspace / "results" / "metrics.json", "{}")
+    lookup = Mock(return_value=False)
+    monkeypatch.setattr(hf, "github_visibility", lookup)
+    private, reason = hf.resolve_dataset_visibility(workspace)
+    assert private is True
+    assert "no GitHub repository of its own" in reason
+    lookup.assert_not_called()
+
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, metadata={"github_repo_private": False})
+    runner._finalize_research("idea_1", workspace, None, "My Study", "claude", True)
+    assert api.created == [("alice/idea_1", True)]
+    lookup.assert_not_called()
+
+
+def test_github_visibility_lookup_failure_is_unknown(monkeypatch):
+    class BrokenGithub:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_repo(self, full_name):
+            raise RuntimeError("boom")
+
+    fake = SimpleNamespace(Github=BrokenGithub, Auth=SimpleNamespace(Token=lambda t: t))
+    monkeypatch.setitem(sys.modules, "github", fake)
+    assert hf.github_visibility("O", "r") is None
 
 
 def test_upload_failure_does_not_fail_run_and_hides_token(tmp_path, workspace, capsys):
@@ -583,3 +671,155 @@ def test_large_files_are_scanned_for_secrets(tmp_path, monkeypatch):
     leaky.write_text(filler + "x" * split + key + "\n" + filler)
     assert not hfm._contains_secret(clean)
     assert hfm._contains_secret(leaky)
+
+
+# ---------------------------------------------------------------------------
+# Credentials in compressed files and in the card
+# ---------------------------------------------------------------------------
+
+FAKE_GITHUB_PAT = "ghp_" + "F" * 36  # matches a pattern; not a configured value
+
+
+def _zip_bytes(name: str, data: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+COMPRESSORS = {
+    "scores.csv.gz": gzip.compress,
+    "scores.csv.bz2": bz2.compress,
+    "scores.csv.xz": lzma.compress,
+    "arrays.npz": lambda data: _zip_bytes("a.npy", data),
+    "table.xlsx": lambda data: _zip_bytes("xl/sharedStrings.xml", data),
+}
+
+
+@pytest.mark.parametrize("name", sorted(COMPRESSORS))
+@pytest.mark.parametrize("token", [FAKE_GITHUB_PAT, HF_TOKEN])
+def test_compressed_file_with_credential_is_excluded(tmp_path, name, token):
+    compress = COMPRESSORS[name]
+    leaky = tmp_path / "results" / name
+    leaky.parent.mkdir(parents=True)
+    leaky.write_bytes(compress(f"id,key\n1,{token}\n".encode()))
+    clean = tmp_path / "results" / f"clean-{name}"
+    clean.write_bytes(compress(b"id,score\n1,0.5\n" * 100))
+
+    plan = plan_run_upload(tmp_path)
+    assert f"results/{name}" not in plan.repo_paths
+    assert (f"results/{name}", "contains a credential") in plan.skipped
+    assert f"results/clean-{name}" in plan.repo_paths
+
+
+def test_gz_csv_with_credential_is_not_uploaded(tmp_path):
+    write(tmp_path / "results" / "plain.csv", f"id,key\n1,{FAKE_GITHUB_PAT}\n")
+    (tmp_path / "datasets").mkdir()
+    (tmp_path / "datasets" / "gen.csv.gz").write_bytes(
+        gzip.compress(f"id,key\n1,{FAKE_GITHUB_PAT}\n".encode())
+    )
+    write(tmp_path / "results" / "ok.json", "{}")
+    api = FakeHfApi()
+    HuggingFaceManager(api=api).publish_run(tmp_path, "r", private=True)
+    assert sorted(api.uploaded_paths()) == ["README.md", "results/ok.json"]
+
+
+def test_nested_compression_is_scanned(tmp_path):
+    inner = gzip.compress(f"key={FAKE_GITHUB_PAT}".encode())
+    path = tmp_path / "results" / "nested.npz"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(_zip_bytes("inner.gz", inner))
+    assert hf._contains_secret(path) == "contains a credential"
+
+
+def test_decompression_bomb_is_excluded(tmp_path, monkeypatch):
+    monkeypatch.setattr(hf, "MAX_DECOMPRESSED_SCAN_BYTES", 1024)
+    monkeypatch.setattr(hf, "_SCAN_CHUNK_BYTES", 256)
+    path = tmp_path / "results" / "big.jsonl.gz"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(gzip.compress(b"0" * 100_000))
+    plan = plan_run_upload(tmp_path)
+    assert plan.repo_paths == []
+    (_, reason), = plan.skipped
+    assert "too large to scan" in reason and "could not verify" in reason
+
+
+@pytest.mark.parametrize("payload", [
+    gzip.compress(b"a,b\n1,2\n" * 100)[:-20],  # truncated stream
+    b"\x1f\x8b" + b"not really gzip",
+    b"PK\x03\x04" + b"not really zip",
+    b"\x28\xb5\x2f\xfd" + b"zstd frame",  # no zstd decompressor
+])
+def test_unreadable_compressed_files_fail_closed(tmp_path, payload):
+    path = tmp_path / "results" / "data.csv.gz"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    plan = plan_run_upload(tmp_path)
+    assert plan.repo_paths == []
+    assert plan.skipped and plan.skipped[0][0] == "results/data.csv.gz"
+
+
+@pytest.mark.parametrize("token", [FAKE_GITHUB_PAT, HF_TOKEN])
+def test_credential_in_run_summary_is_redacted_from_card(tmp_path, token, capsys):
+    write(tmp_path / "README.md", f"# Study\n\nWe called the API with {token} to fetch data.\n")
+    write(tmp_path / "results" / "metrics.json", "{}")
+    api = FakeHfApi()
+    HuggingFaceManager(api=api).publish_run(
+        tmp_path, "r", private=True, title=f"Study {token}", hypothesis=f"H {token}"
+    )
+    card = api.card()
+    assert token not in card
+    assert "[REDACTED_" in card
+    assert "We called the API with" in card
+    assert "Redacted a credential from the dataset card" in capsys.readouterr().out
+    assert token not in plan_run_upload(tmp_path, title="t").card
+
+
+def test_card_is_rechecked_before_upload(tmp_path):
+    write(tmp_path / "results" / "metrics.json", "{}")
+    plan = plan_run_upload(tmp_path)
+    plan.card += f"\n{FAKE_GITHUB_PAT}\n"
+    api = FakeHfApi()
+    HuggingFaceManager(api=api).upload_plan(plan, "r", private=True)
+    assert FAKE_GITHUB_PAT not in api.card()
+
+
+# ---------------------------------------------------------------------------
+# Partial uploads
+# ---------------------------------------------------------------------------
+
+def _five_result_files(root: Path) -> None:
+    for i in range(5):
+        write(root / "results" / f"{i}.json")
+
+
+def test_second_batch_failure_reports_partial_upload(tmp_path, monkeypatch):
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 2)
+    _five_result_files(tmp_path)
+    api = FakeHfApi(fail_commit_at=2)
+    with pytest.raises(hf.PartialUploadError) as raised:
+        HuggingFaceManager(api=api).publish_run(tmp_path, "r", private=True)
+    error = raised.value
+    assert error.uploaded == 2 and error.total == 5
+    assert error.url == "https://huggingface.co/datasets/alice/r"
+    assert "2 of 5 files" in error.summary()
+    assert HF_TOKEN not in str(error)
+
+
+def test_runner_reports_partial_upload_with_url(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 2)
+    ws = tmp_path / "ws"
+    _five_result_files(ws)
+    api = FakeHfApi(fail_commit_at=2)
+    runner = make_runner(tmp_path, api=api)
+    runner._finalize_research("idea_1", ws, None, "My Study", "claude", True)
+    out = capsys.readouterr().out
+    assert "https://huggingface.co/datasets/alice/idea_1" in out
+    assert "2 of 5 files" in out
+    assert "may be incomplete" in out
+    assert "private" in out
+    assert "remains local" not in out
+    assert HF_TOKEN not in out
+    assert runner.hf_dataset_upload["status"] == "partial"
+    assert runner.hf_dataset_upload["uploaded_files"] == 2
+    assert runner.idea_manager.statuses == ["completed"]

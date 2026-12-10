@@ -15,7 +15,12 @@ sys.path.insert(0, str(ROOT / "src"))
 from cli import hf_upload  # noqa: E402
 from core import huggingface_manager as hf  # noqa: E402
 from core import runner as runner_module  # noqa: E402
-from test_huggingface_manager import FakeHfApi, FakeIdeaManager, write  # noqa: E402
+from test_huggingface_manager import (  # noqa: E402
+    FakeHfApi,
+    FakeIdeaManager,
+    init_repo,
+    write,
+)
 
 HF_TOKEN = "hf_" + "b" * 34
 
@@ -75,6 +80,8 @@ def finished(tmp_path, monkeypatch):
     monkeypatch.setattr(hf_upload, "_load_env", lambda: None)
     monkeypatch.setattr(hf, "_commit_operation", lambda path, content: (path, content))
     monkeypatch.setenv("HF_TOKEN", HF_TOKEN)
+    # Never reach GitHub: tests that need a visibility answer inject one.
+    monkeypatch.setattr(hf, "github_visibility", lambda owner, name: None, raising=False)
     for name in ("HF_ORG", "HF_COLLECTION"):
         monkeypatch.delenv(name, raising=False)
     ws = tmp_path / "workspaces" / "study-ab12-claude"
@@ -94,20 +101,74 @@ def finished(tmp_path, monkeypatch):
     return ws, ideas
 
 
-def test_hf_upload_by_idea_id_follows_recorded_visibility(finished, capsys):
+def test_hf_upload_by_idea_id_checks_current_github_visibility(finished, capsys):
     ws, ideas = finished
+    init_repo(ws, "https://github.com/ChicagoHAI/study-ab12-claude.git")
+    lookup = Mock(return_value=False)
     api = FakeHfApi()
     code = hf_upload.main(
         ["idea_1", "--hf-org", "ChicagoHAI", "--hf-collection", "Runs"],
-        api=api, idea_manager=ideas, github_lookup=Mock(side_effect=AssertionError),
+        api=api, idea_manager=ideas, github_lookup=lookup,
     )
     assert code == 0
+    lookup.assert_called_once_with("ChicagoHAI", "study-ab12-claude")
     assert api.created == [("ChicagoHAI/study-ab12-claude", False)]
     assert api.collection_items[0][1] == "ChicagoHAI/study-ab12-claude"
     stored = yaml.safe_load((ideas.path).read_text())["idea"]["metadata"]
     assert stored["hf_dataset_url"] == "https://huggingface.co/datasets/ChicagoHAI/study-ab12-claude"
     assert stored["hf_collection_url"].startswith("https://huggingface.co/collections/")
-    assert HF_TOKEN not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert HF_TOKEN not in out
+    assert "Visibility: Public (GitHub reports ChicagoHAI/study-ab12-claude is public)" in out
+
+
+def test_hf_upload_repo_made_private_since_submission(finished, capsys):
+    """Recorded public at submission, private now: the dataset is private."""
+    ws, ideas = finished
+    init_repo(ws, "https://github.com/ChicagoHAI/study-ab12-claude.git")
+    api = FakeHfApi()
+    code = hf_upload.main(
+        ["idea_1"], api=api, idea_manager=ideas, github_lookup=Mock(return_value=True)
+    )
+    assert code == 0
+    assert api.created == [("alice/study-ab12-claude", True)]
+    assert "it was public at submission" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("lookup", [
+    Mock(side_effect=RuntimeError("API down")),
+    Mock(return_value=None),
+])
+def test_hf_upload_github_api_failure_gives_private(finished, lookup):
+    ws, ideas = finished
+    init_repo(ws, "https://github.com/ChicagoHAI/study-ab12-claude.git")
+    api = FakeHfApi()
+    assert hf_upload.main(["idea_1"], api=api, idea_manager=ideas, github_lookup=lookup) == 0
+    assert api.created == [("alice/study-ab12-claude", True)]
+
+
+def test_hf_upload_nested_workspace_without_own_repo_is_private(finished, capsys):
+    """A workspace inside another checkout must not use that checkout's origin."""
+    ws, ideas = finished
+    init_repo(ws.parents[1], "https://github.com/ChicagoHAI/NeuriCo.git")
+    lookup = Mock(return_value=False)
+    api = FakeHfApi()
+    assert hf_upload.main(["idea_1"], api=api, idea_manager=ideas, github_lookup=lookup) == 0
+    lookup.assert_not_called()
+    assert api.created == [("alice/study-ab12-claude", True)]
+    assert "no GitHub repository of its own" in capsys.readouterr().out
+
+
+def test_hf_upload_partial_failure_reports_url_and_count(finished, monkeypatch, capsys):
+    ws, ideas = finished
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 1)
+    write(ws / "results" / "more.json", "{}")
+    api = FakeHfApi(fail_commit_at=2)
+    assert hf_upload.main(["idea_1"], api=api, idea_manager=ideas) == 1
+    err = capsys.readouterr().err
+    assert "https://huggingface.co/datasets/alice/study-ab12-claude" in err
+    assert "1 of 2 files" in err
+    assert "may be incomplete" in err
 
 
 def test_hf_upload_by_path_uses_remote_without_leaking_token(finished, capsys):

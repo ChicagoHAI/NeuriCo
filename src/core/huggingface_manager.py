@@ -22,8 +22,15 @@ message that may echo an exception is passed through ``sanitize_text``.
 
 from __future__ import annotations
 
+import bz2
+import gzip
+import io
+import lzma
 import os
 import re
+import subprocess
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -186,6 +193,98 @@ def dataset_private_for_run(github_private: Optional[bool]) -> bool:
     return True
 
 
+def _git(work_dir: Path, *args: str) -> Optional[str]:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(work_dir), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip() or None
+
+
+def workspace_origin_remote(work_dir: Path) -> Optional[str]:
+    """The ``origin`` URL of the workspace's *own* git repository.
+
+    Returns None unless the workspace directory is the top level of a git
+    repository: a local-only workspace nested inside another checkout (for
+    example the NeuriCo repository itself) must not inherit that checkout's
+    remote. The URL may embed a token: never print it.
+    """
+    work_dir = Path(work_dir)
+    toplevel = _git(work_dir, "rev-parse", "--show-toplevel")
+    if not toplevel:
+        return None
+    try:
+        if os.path.realpath(toplevel) != os.path.realpath(work_dir):
+            return None
+    except OSError:
+        return None
+    return _git(work_dir, "remote", "get-url", "origin")
+
+
+def workspace_github_repo(work_dir: Path) -> Optional[Tuple[str, str]]:
+    """``(owner, name)`` of the workspace's own GitHub repository, if any."""
+    return github_repo_from_remote(workspace_origin_remote(work_dir))
+
+
+def github_visibility(owner: str, name: str) -> Optional[bool]:
+    """Ask GitHub now whether ``owner/name`` is private; None when it cannot tell.
+
+    Uses GITHUB_TOKEN when set (required to see private repositories), else
+    an anonymous request, which only succeeds for public repositories.
+    """
+    try:
+        from github import Auth, Github
+
+        token = os.getenv("GITHUB_TOKEN")
+        client = Github(auth=Auth.Token(token)) if token else Github()
+        private = client.get_repo(f"{owner}/{name}").private
+    except Exception:
+        return None
+    return private if isinstance(private, bool) else None
+
+
+def resolve_dataset_visibility(
+    work_dir: Path,
+    lookup=None,
+    recorded_private: Optional[bool] = None,
+) -> Tuple[bool, str]:
+    """Return ``(private, reason)`` for a run's dataset.
+
+    Public only when GitHub confirms, at upload time, that the workspace's
+    own repository is public. Everything else (no repository of its own, a
+    lookup error, an unknown answer) gives a private dataset. The visibility
+    recorded at submission is not trusted: the repository may have been made
+    private since. It only adds context to the printed reason.
+    """
+    lookup = lookup or github_visibility
+    repo = workspace_github_repo(work_dir)
+    if not repo:
+        return True, "the workspace has no GitHub repository of its own"
+    owner, name = repo
+    try:
+        private = lookup(owner, name)
+    except Exception as e:
+        return True, (
+            f"could not check {owner}/{name} on GitHub: "
+            f"{sanitize_text(str(e).strip() or e.__class__.__name__)}"
+        )
+    if private is False:
+        return False, f"GitHub reports {owner}/{name} is public"
+    if private is True:
+        reason = f"GitHub reports {owner}/{name} is private"
+        if recorded_private is False:
+            reason += " (it was public at submission)"
+        return True, reason
+    return True, f"could not confirm the visibility of {owner}/{name} on GitHub"
+
+
 def record_hf_publication(metadata: Dict[str, Any], result: Dict[str, Any]) -> None:
     """Persist where the run's data was published on the Hugging Face Hub."""
     metadata["hf_dataset_repo_id"] = result["repo_id"]
@@ -311,6 +410,152 @@ def _is_archive(name: str) -> bool:
 _SCAN_CHUNK_BYTES = 8 * 1024 * 1024
 _SCAN_OVERLAP_BYTES = 4096
 
+# Compressed data is decompressed for scanning, but never past this many
+# bytes per file (a guard against decompression bombs). A file that exceeds
+# it, or that cannot be decompressed, cannot be verified and is excluded.
+MAX_DECOMPRESSED_SCAN_BYTES = 1024 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 10_000
+# Compression layers unwrapped per file (e.g. a gzip member inside a zip).
+_MAX_COMPRESSION_DEPTH = 2
+
+_GZIP_MAGIC = b"\x1f\x8b"
+_BZIP2_MAGIC = b"BZh"
+_XZ_MAGIC = b"\xfd7zXZ\x00"
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06")
+_MAGIC_PEEK_BYTES = 6
+
+SECRET_REASON = "contains a credential"
+
+
+class _Unverifiable(Exception):
+    """A file whose content could not be fully inspected for credentials."""
+
+
+def _compression_kind(head: bytes) -> Optional[str]:
+    """Container format from a file's leading bytes (extensions can lie)."""
+    if head.startswith(_GZIP_MAGIC):
+        return "gzip"
+    if head.startswith(_BZIP2_MAGIC):
+        return "bzip2"
+    if head.startswith(_XZ_MAGIC):
+        return "xz"
+    if head.startswith(_ZSTD_MAGIC):
+        return "zstd"
+    if head.startswith(_ZIP_MAGICS):
+        return "zip"
+    return None
+
+
+class _PrefixedReader(io.RawIOBase):
+    """Re-attach bytes already read (the magic peek) to a non-seekable stream."""
+
+    def __init__(self, prefix: bytes, stream):
+        self._prefix = prefix
+        self._stream = stream
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if self._prefix:
+            n = min(len(buffer), len(self._prefix))
+            buffer[:n] = self._prefix[:n]
+            self._prefix = self._prefix[n:]
+            return n
+        data = self._stream.read(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+
+class _Budget:
+    """Decompressed bytes still allowed for one file."""
+
+    def __init__(self, limit: int):
+        self.remaining = limit
+
+    def spend(self, size: int) -> None:
+        self.remaining -= size
+        if self.remaining < 0:
+            raise _Unverifiable(
+                "compressed; decompresses to more than "
+                f"{_format_bytes(MAX_DECOMPRESSED_SCAN_BYTES)}, too large to scan"
+            )
+
+
+def _stream_contains_secret(read, budget: Optional[_Budget] = None) -> bool:
+    """Scan a byte stream in overlapping chunks with the shared pattern set.
+
+    Uses ``find_secrets`` (the same credential patterns and environment
+    values as GitHub publication and log sanitizing) on each window, plus a
+    raw-bytes check for configured credential values.
+    """
+    values = [value.encode("utf-8") for value in sensitive_env_values()]
+    tail = b""
+    while True:
+        chunk = read(_SCAN_CHUNK_BYTES)
+        if not chunk:
+            return False
+        if budget is not None:
+            budget.spend(len(chunk))
+        window = tail + chunk
+        if find_secrets(window.decode("utf-8", errors="ignore")):
+            return True
+        if any(value in window for value in values):
+            return True
+        tail = window[-_SCAN_OVERLAP_BYTES:]
+
+
+def _zip_contains_secret(source, budget: _Budget) -> bool:
+    with zipfile.ZipFile(source) as archive:
+        members = archive.infolist()
+        if len(members) > MAX_ARCHIVE_MEMBERS:
+            raise _Unverifiable(f"zip archive with more than {MAX_ARCHIVE_MEMBERS} members")
+        for info in members:
+            if info.is_dir():
+                continue
+            if info.flag_bits & 0x1:
+                raise _Unverifiable("zip archive with an encrypted member")
+            with archive.open(info) as member:
+                if _fileobj_contains_secret(member, budget, depth=1, seekable=False):
+                    return True
+    return False
+
+
+def _fileobj_contains_secret(
+    handle, budget: _Budget, *, depth: int, seekable: bool, path: Optional[Path] = None
+) -> bool:
+    """Scan one stream, decompressing gzip/bzip2/xz/zip content first.
+
+    ``depth`` counts compression layers already unwrapped.
+    """
+    head = handle.read(_MAGIC_PEEK_BYTES)
+    kind = _compression_kind(head)
+    if seekable:
+        handle.seek(0)
+        stream = handle
+    else:
+        stream = io.BufferedReader(_PrefixedReader(head, handle))
+    if kind is None:
+        # Plain content: already on disk (or inside a budgeted decompressor).
+        return _stream_contains_secret(stream.read, budget if depth else None)
+    if depth >= _MAX_COMPRESSION_DEPTH:
+        raise _Unverifiable("nested compressed content")
+    if kind == "zip":
+        if path is None:
+            raise _Unverifiable("zip archive nested inside compressed content")
+        return _zip_contains_secret(path, budget)
+    if kind == "gzip":
+        decompressed = gzip.GzipFile(fileobj=stream, mode="rb")
+    elif kind == "bzip2":
+        decompressed = bz2.BZ2File(stream, mode="rb")
+    elif kind == "xz":
+        decompressed = lzma.LZMAFile(stream, mode="rb")
+    else:
+        raise _Unverifiable("zstd-compressed; no decompressor available to scan it")
+    with decompressed:
+        return _fileobj_contains_secret(decompressed, budget, depth=depth + 1, seekable=False)
+
 
 def _large_file_contains_secret(path: Path) -> bool:
     """Scan a file above MAX_SCAN_BYTES in overlapping chunks.
@@ -318,36 +563,38 @@ def _large_file_contains_secret(path: Path) -> bool:
     Published datasets are often larger than the GitHub publish limit, so they
     are scanned piecewise instead of being let through unscanned.
     """
-    values = [value.encode("utf-8") for value in sensitive_env_values()]
-    tail = b""
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_SCAN_CHUNK_BYTES)
-            if not chunk:
-                return False
-            window = tail + chunk
-            if find_secrets(window.decode("utf-8", errors="ignore")):
-                return True
-            if any(value in window for value in values):
-                return True
-            tail = window[-_SCAN_OVERLAP_BYTES:]
+        return _stream_contains_secret(handle.read)
 
 
-def _contains_secret(path: Path) -> bool:
-    """Credential check for one candidate file; unreadable files count as secret."""
+def _contains_secret(path: Path) -> Optional[str]:
+    """Credential check for one candidate file.
+
+    Returns None when the file is clean, else the reason to exclude it.
+    Compressed files (gzip, bzip2, xz and zip containers such as ``.npz`` and
+    ``.xlsx``) are decompressed, within ``MAX_DECOMPRESSED_SCAN_BYTES``, and
+    their content scanned. Fails closed: unreadable files, and compressed
+    files that cannot be fully decompressed, are excluded.
+    """
     try:
-        if path.stat().st_size > MAX_SCAN_BYTES:
-            return _large_file_contains_secret(path)
         if is_core_dump(path):
-            return True
-        data = path.read_bytes()
-    except OSError:
-        return True
-    try:
-        return bool(find_secrets(data.decode("utf-8")))
-    except UnicodeDecodeError:
-        values = [value.encode("utf-8") for value in sensitive_env_values()]
-        return any(value in data for value in values)
+            return "core dump"
+        with path.open("rb") as handle:
+            found = _fileobj_contains_secret(
+                handle,
+                _Budget(MAX_DECOMPRESSED_SCAN_BYTES),
+                depth=0,
+                seekable=True,
+                path=path,
+            )
+    except _Unverifiable as e:
+        return f"{e}; could not verify it is free of credentials"
+    except (OSError, EOFError, ValueError, RuntimeError, NotImplementedError,
+            zipfile.BadZipFile, lzma.LZMAError, zlib.error) as e:
+        return (
+            f"could not be read in full to scan for credentials ({e.__class__.__name__})"
+        )
+    return SECRET_REASON if found else None
 
 
 def _has_hf_download_cache(directory: Path) -> bool:
@@ -399,6 +646,7 @@ class UploadPlan:
     sources: List[str] = field(default_factory=list)
     total_bytes: int = 0
     card: str = ""
+    card_redacted: bool = False
 
     @property
     def repo_paths(self) -> List[str]:
@@ -466,8 +714,9 @@ def _walk_data_files(
                     continue
             if not path.is_file():
                 continue
-            if _contains_secret(path):
-                plan.skipped.append((repo_path, "contains a credential"))
+            reason = _contains_secret(path)
+            if reason:
+                plan.skipped.append((repo_path, reason))
                 continue
             _add_file(plan, repo_path, path, sizes)
 
@@ -527,10 +776,12 @@ def _select_created_dataset_files(
             plan.skipped.append((repo_path, "documented as a download"))
         elif not _is_data_file(name):
             plan.skipped.append((repo_path, "not a data file"))
-        elif _contains_secret(entry):
-            plan.skipped.append((repo_path, "contains a credential"))
         else:
-            _add_file(plan, f"datasets/{name}", entry, sizes)
+            reason = _contains_secret(entry)
+            if reason:
+                plan.skipped.append((repo_path, reason))
+            else:
+                _add_file(plan, f"datasets/{name}", entry, sizes)
 
 
 def _format_bytes(size: int) -> str:
@@ -619,15 +870,34 @@ def plan_run_upload(
     if datasets_dir.is_dir() and not datasets_dir.is_symlink():
         _select_created_dataset_files(datasets_dir, plan, sizes, documentation)
 
-    plan.card = build_dataset_card(
+    plan.card, plan.card_redacted = redact_card(build_dataset_card(
         title=title,
         hypothesis=hypothesis,
         description=workspace_description(work_dir),
         github_url=github_url,
         sources=plan.sources,
         files=[(path, sizes.get(path, 0)) for path in plan.repo_paths],
-    )
+    ))
     return plan
+
+
+def redact_card(card: str) -> Tuple[str, bool]:
+    """Redact credentials from generated card text; returns ``(card, changed)``.
+
+    The card quotes the run's title, hypothesis and README summary, which may
+    echo a credential. Those are replaced with a ``[REDACTED_...]``
+    placeholder (``sanitize_text``: the same patterns and configured values
+    that ``find_secrets`` and the file scan use) rather than aborting, because
+    the card is NeuriCo's own prose and the data files are scanned separately.
+    Raises if anything ``find_secrets`` detects survives redaction.
+    """
+    redacted = sanitize_text(card)
+    if find_secrets(redacted):
+        raise RuntimeError(
+            "The generated dataset card still contains a credential after "
+            "redaction; refusing to upload it."
+        )
+    return redacted, redacted != card
 
 
 def add_dataset_link_to_readme(work_dir: Path, repo_id: str, url: str) -> bool:
@@ -664,6 +934,45 @@ def add_dataset_link_to_readme(work_dir: Path, repo_id: str, url: str) -> bool:
 # ---------------------------------------------------------------------------
 # Hub client
 # ---------------------------------------------------------------------------
+
+class PartialUploadError(RuntimeError):
+    """A commit failed after the dataset repository was created.
+
+    Earlier batches may already be on the Hub, so the dataset can be
+    incomplete. ``uploaded`` counts data files in batches the Hub confirmed.
+    """
+
+    def __init__(
+        self, message: str, *, repo_id: str, url: str, private: bool,
+        uploaded: int, total: int,
+    ):
+        super().__init__(message)
+        self.reason = message
+        self.repo_id = repo_id
+        self.url = url
+        self.private = private
+        self.uploaded = uploaded
+        self.total = total
+
+    def summary(self) -> str:
+        """Where the partial data is: URL, confirmed files and visibility."""
+        visibility = "private" if self.private else "public"
+        return (
+            f"The {visibility} dataset {self.url} may be incomplete: "
+            f"{self.uploaded} of {self.total} files confirmed uploaded."
+        )
+
+    def as_result(self) -> Dict[str, Any]:
+        return {
+            "status": "partial" if self.uploaded else "failed",
+            "message": self.reason,
+            "repo_id": self.repo_id,
+            "url": self.url,
+            "private": self.private,
+            "uploaded_files": self.uploaded,
+            "files": self.total,
+        }
+
 
 class HuggingFaceManager:
     """
@@ -755,6 +1064,8 @@ class HuggingFaceManager:
         )
         for repo_path, reason in plan.skipped:
             print(f"   Skipping {repo_path} ({reason})")
+        if plan.card_redacted:
+            print("   ⚠️  Redacted a credential from the dataset card (README.md)")
         if not plan.files:
             return {
                 "status": "skipped",
@@ -789,26 +1100,40 @@ class HuggingFaceManager:
             else f"{HF_ENDPOINT}/datasets/{repo_id}"
         )
 
+        # Checked again here: the card is the one file not scanned from disk.
+        card, _ = redact_card(plan.card)
         batches = [
             plan.files[i:i + UPLOAD_BATCH_SIZE]
             for i in range(0, len(plan.files), UPLOAD_BATCH_SIZE)
         ]
         total = len(batches)
+        uploaded = 0
         for index, batch in enumerate(batches, start=1):
             operations = [
                 _commit_operation(repo_path, str(path)) for repo_path, path in batch
             ]
             if index == total:
-                operations.append(_commit_operation(README_NAME, plan.card.encode("utf-8")))
+                operations.append(_commit_operation(README_NAME, card.encode("utf-8")))
             message = "Upload data from NeuriCo research run"
             if total > 1:
                 message += f" (part {index}/{total})"
-            self.api.create_commit(
-                repo_id=repo_id,
-                repo_type="dataset",
-                operations=operations,
-                commit_message=message,
-            )
+            try:
+                self.api.create_commit(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    operations=operations,
+                    commit_message=message,
+                )
+            except Exception as e:
+                raise PartialUploadError(
+                    sanitize_text(str(e).strip() or e.__class__.__name__),
+                    repo_id=repo_id,
+                    url=url,
+                    private=actual_private,
+                    uploaded=uploaded,
+                    total=len(plan.files),
+                ) from e
+            uploaded += len(batch)
 
         return {
             "status": "uploaded",

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -27,12 +26,14 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from core.huggingface_manager import (  # noqa: E402
     HuggingFaceManager,
-    dataset_private_for_run,
+    PartialUploadError,
     dataset_repo_name_for_run,
     github_repo_from_remote,
     plan_run_upload,
     record_hf_publication,
+    resolve_dataset_visibility,
     sanitize_dataset_repo_name,
+    workspace_github_repo,
 )
 from core.security import sanitize_text  # noqa: E402
 
@@ -112,49 +113,20 @@ def resolve_target(
     raise ValueError(f"No workspace found for idea '{idea_id}'")
 
 
-def origin_remote(work_dir: Path) -> Optional[str]:
-    """The workspace's origin URL (may embed a token: never print it)."""
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(work_dir), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout.strip() or None
-
-
-def github_visibility(owner: str, name: str) -> Optional[bool]:
-    """Ask GitHub whether ``owner/name`` is private; None when it cannot tell."""
-    try:
-        from github import Auth, Github
-
-        token = os.getenv("GITHUB_TOKEN")
-        client = Github(auth=Auth.Token(token)) if token else Github()
-        return bool(client.get_repo(f"{owner}/{name}").private)
-    except Exception:
-        return None
-
-
 def resolve_github(
-    metadata: Dict[str, Any], work_dir: Path, lookup=github_visibility
-) -> Tuple[Optional[str], Optional[str], Optional[bool]]:
-    """Return ``(clean_url, repo_name, private)`` for the run's GitHub repo."""
-    recorded = github_repo_from_remote(metadata.get("github_repo_url"))
-    remote = None if recorded else github_repo_from_remote(origin_remote(work_dir))
-    found = recorded or remote
+    metadata: Dict[str, Any], work_dir: Path
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(clean_url, repo_name)`` of the run's GitHub repo, for naming.
+
+    Visibility is decided separately, by ``resolve_dataset_visibility``.
+    """
+    found = github_repo_from_remote(metadata.get("github_repo_url")) or (
+        workspace_github_repo(work_dir)
+    )
     if not found:
-        return None, None, None
+        return None, None
     owner, name = found
-    url = f"https://github.com/{owner}/{name}"
-    private = metadata.get("github_repo_private") if recorded else None
-    if not isinstance(private, bool):
-        private = lookup(owner, name)
-    return url, name, private
+    return f"https://github.com/{owner}/{name}", name
 
 
 def _record(idea_manager, idea_id: Optional[str], result: Dict[str, Any]) -> None:
@@ -201,17 +173,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     visibility.add_argument(
         "--public", dest="private", action="store_const", const=False,
-        help="Force a public dataset",
+        help="Force a public dataset (default: public only if GitHub confirms the "
+        "workspace's own repository is public right now)",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show what would be uploaded and the dataset card; contact no Hub API",
+        help="List the files that would be uploaded (and every skipped path with its "
+        "reason) and print the dataset card; contacts no Hugging Face API. "
+        "Recommended before publishing: datasets/ downloads are identified "
+        "heuristically, so review the list",
     )
     return parser
 
 
-def main(argv=None, *, api=None, idea_manager=None, github_lookup=github_visibility) -> int:
+def main(argv=None, *, api=None, idea_manager=None, github_lookup=None) -> int:
     _load_env()
     args = build_parser().parse_args(argv)
 
@@ -224,27 +200,27 @@ def main(argv=None, *, api=None, idea_manager=None, github_lookup=github_visibil
 
     idea_spec = idea.get("idea") or {}
     metadata = idea_spec.get("metadata") or {}
-    github_url, github_name, github_private = resolve_github(
-        metadata, work_dir, lookup=github_lookup
-    )
+    github_url, github_name = resolve_github(metadata, work_dir)
     repo_name = (
         sanitize_dataset_repo_name(args.repo_name)
         if args.repo_name
         else dataset_repo_name_for_run(idea_id or work_dir.name, github_repo_name=github_name)
     )
-    private = (
-        args.private if args.private is not None else dataset_private_for_run(github_private)
-    )
+    if args.private is not None:
+        private, reason = args.private, "explicit flag"
+    else:
+        recorded = metadata.get("github_repo_private")
+        private, reason = resolve_dataset_visibility(
+            work_dir,
+            lookup=github_lookup,
+            recorded_private=recorded if isinstance(recorded, bool) else None,
+        )
     title = idea_spec.get("title")
     hypothesis = idea_spec.get("hypothesis")
 
     print(f"🤗 Workspace: {work_dir}")
     if github_url:
         print(f"   GitHub: {github_url}")
-    reason = "explicit flag" if args.private is not None else (
-        "matches GitHub repository" if isinstance(github_private, bool)
-        else "GitHub visibility unknown"
-    )
     print(f"   Visibility: {'Private' if private else 'Public'} ({reason})")
 
     if args.dry_run:
@@ -261,6 +237,8 @@ def main(argv=None, *, api=None, idea_manager=None, github_lookup=github_visibil
         print(f"\nWould skip {len(plan.skipped)} path(s):")
         for repo_path, why in plan.skipped:
             print(f"   - {repo_path} ({why})")
+        if plan.card_redacted:
+            print("\n⚠️  A credential was redacted from the dataset card")
         print("\nDataset card (README.md):\n")
         print(plan.card)
         return 0
@@ -279,6 +257,11 @@ def main(argv=None, *, api=None, idea_manager=None, github_lookup=github_visibil
             github_url=github_url,
             collection=args.hf_collection or None,
         )
+    except PartialUploadError as e:
+        print(f"❌ Upload failed: {e.reason}", file=sys.stderr)
+        print(f"   {e.summary()}", file=sys.stderr)
+        print("   Rerun this command to complete the dataset.", file=sys.stderr)
+        return 1
     except Exception as e:
         message = sanitize_text(str(e).strip() or e.__class__.__name__)
         print(f"❌ Upload failed: {message}", file=sys.stderr)
