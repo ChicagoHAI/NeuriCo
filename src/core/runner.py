@@ -72,6 +72,7 @@ from core.research_environment import (
     reject_ambiguous_root_venv,
     render_research_environment_placeholders,
 )
+from core.workspace_skills import install_managed_skill, remove_managed_skill
 from templates.prompt_generator import PromptGenerator
 from templates.research_agent_instructions import generate_instructions
 
@@ -1832,11 +1833,13 @@ https://github.com/ChicagoHAI/neurico
         """
         Copy helper scripts and resources to workspace.
 
+        Bundled skills are copied into each provider's skills directory. A
+        destination skill folder that NeuriCo did not create is left untouched
+        and reported as skipped (see core.workspace_skills).
+
         Args:
             work_dir: Working directory for research
         """
-        import shutil
-
         skills_src = self.project_root / "templates" / "skills"
         provider_skill_roots = [
             provider_workspace_root(provider)
@@ -1851,40 +1854,37 @@ https://github.com/ChicagoHAI/neurico
         selected_compute_skills = backend_skill_names[compute_backend]
         workspace_mode = read_workspace_mode(work_dir)
 
+        def render(text: str) -> str:
+            return render_research_environment_placeholders(text, workspace_mode)
+
         if skills_src.exists():
             for provider_root in provider_skill_roots:
                 skills_dst = work_dir / provider_root / "skills"
                 skills_dst.mkdir(parents=True, exist_ok=True)
                 copied = 0
-                for skill_dir in skills_src.iterdir():
+                skipped = []
+                for skill_dir in sorted(skills_src.iterdir()):
                     if not skill_dir.is_dir():
                         continue
+                    dst_skill_dir = skills_dst / skill_dir.name
                     is_compute_skill = skill_dir.name in compute_skill_names
                     if is_compute_skill and skill_dir.name not in selected_compute_skills:
-                        stale_skill_dir = skills_dst / skill_dir.name
-                        if stale_skill_dir.exists():
-                            shutil.rmtree(stale_skill_dir)
+                        # Only a copy NeuriCo made is removed; a user's
+                        # same-named skill stays untouched.
+                        remove_managed_skill(dst_skill_dir, skill_dir, render)
                         continue
 
-                    dst_skill_dir = skills_dst / skill_dir.name
-                    if dst_skill_dir.exists():
-                        shutil.rmtree(dst_skill_dir)
-                    shutil.copytree(skill_dir, dst_skill_dir)
-                    for copied_path in dst_skill_dir.rglob("*"):
-                        if not copied_path.is_file():
-                            continue
-                        try:
-                            source_text = copied_path.read_text(encoding="utf-8")
-                        except (OSError, UnicodeDecodeError):
-                            continue
-                        rendered_text = render_research_environment_placeholders(
-                            source_text,
-                            workspace_mode,
-                        )
-                        if rendered_text != source_text:
-                            copied_path.write_text(rendered_text, encoding="utf-8")
-                    copied += 1
+                    if install_managed_skill(skill_dir, dst_skill_dir, render):
+                        copied += 1
+                    else:
+                        skipped.append(skill_dir.name)
                 print(f"   Copied {copied} skills to {provider_root}/skills/")
+                if skipped:
+                    print(
+                        f"   Skipped {len(skipped)} existing skill folder(s) in "
+                        f"{provider_root}/skills/ not created by NeuriCo: "
+                        f"{', '.join(skipped)}"
+                    )
 
         # Add/merge .gitignore for research workspace
         self._setup_workspace_gitignore(work_dir)
