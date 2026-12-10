@@ -786,11 +786,11 @@ class ResearchRunner:
                     from git import Repo as GitRepo
 
                     repo = GitRepo(existing_workspace)
-                    github_url = list(repo.remote("origin").urls)[0].replace(".git", "")
-                    if "https://" in github_url and "@" in github_url:
-                        # Remove token from URL for display
-                        github_url = github_url.split("@")[1]
-                        github_url = f"https://{github_url}"
+                    from core.github_manager import strip_url_credentials
+
+                    github_url = strip_url_credentials(
+                        list(repo.remote("origin").urls)[0]
+                    ).replace(".git", "")
                     print(f"   URL: {github_url}\n")
                 except Exception as e:
                     print(f"   ⚠️  Could not get GitHub URL: {e}\n")
@@ -1833,6 +1833,15 @@ https://github.com/ChicagoHAI/neurico
             work_dir: Working directory for research
         """
         import shutil
+
+        from core.github_manager import scrub_remote_credentials
+
+        # Agents run in this workspace and can read .git/config. Older NeuriCo
+        # versions stored the GitHub token in the origin URL; remove it before
+        # any agent starts, also for --no-github runs of such a workspace.
+        scrubbed = scrub_remote_credentials(work_dir)
+        if scrubbed:
+            print(f"   Removed stored credentials from Git remote(s): {', '.join(scrubbed)}")
 
         skills_src = self.project_root / "templates" / "skills"
         provider_skill_roots = [

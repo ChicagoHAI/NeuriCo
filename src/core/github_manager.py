@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 import base64
 import os
+import re
 import subprocess
 import shlex
 from datetime import datetime
+from urllib.parse import urlsplit, urlunsplit
 
 from core.agent_cli import model_slug
 from core.security import (
@@ -40,6 +42,58 @@ except ImportError:
     print("Warning: GitPython not installed. Install with: pip install GitPython")
 
 from .config_loader import ConfigLoader
+
+
+def strip_url_credentials(url: str) -> str:
+    """Return ``url`` without any ``user[:password]@`` part.
+
+    Older NeuriCo versions cloned with ``https://<token>@github.com/...`` and
+    Git stored that URL in ``.git/config``, where research agents could read
+    the token. Only http(s) URLs carry credentials this way; others are
+    returned unchanged.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if parts.scheme not in ("http", "https") or "@" not in parts.netloc:
+        return url
+    host = parts.netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+
+
+def scrub_remote_credentials(repo_path: Path) -> list:
+    """Remove credentials embedded in any remote URL of the repo at ``repo_path``.
+
+    Returns the names of the remotes that were rewritten. Never raises: a
+    workspace that is not a Git repository is left alone.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_path), "config", "--get-regexp",
+             r"^remote\..*\.(url|pushurl)$"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    cleaned = []
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        clean = strip_url_credentials(value)
+        if clean == value:
+            continue
+        # --replace-all with an exact value regex keeps multi-URL remotes intact.
+        subprocess.run(
+            ["git", "-C", str(repo_path), "config", "--replace-all", key,
+             clean, "^" + re.escape(value) + "$"],
+            capture_output=True, text=True, check=False,
+        )
+        name = key.split(".", 1)[1].rsplit(".", 1)[0]
+        if name not in cleaned:
+            cleaned.append(name)
+    return cleaned
 
 # Largest file pushed to GitHub; the same boundary bounds the secret scanners.
 MAX_FILE_SIZE = MAX_PUBLISH_BYTES
@@ -250,12 +304,38 @@ class GitHubManager:
                 error_msg += f"  Message: {e.data if hasattr(e, 'data') else 'N/A'}"
                 raise RuntimeError(error_msg)
 
+    def _git_auth_environment(self, url: str) -> Dict[str, str]:
+        """Environment that authenticates one Git process to GitHub over HTTPS.
+
+        The token travels in an ``http.extraHeader`` set through
+        ``GIT_CONFIG_*`` variables, so it is never written to ``.git/config``
+        or to the remote URL, where a later research agent could read it.
+        """
+        environment = {"GIT_TERMINAL_PROMPT": "0"}
+        if url.startswith("https://") and self.token:
+            basic_auth = base64.b64encode(
+                f"x-access-token:{self.token}".encode("utf-8")
+            ).decode("ascii")
+            environment.update(
+                GIT_CONFIG_COUNT="1",
+                GIT_CONFIG_KEY_0="http.extraHeader",
+                GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic_auth}",
+            )
+        return environment
+
+    def _redact_token(self, text: str) -> str:
+        """Hide this manager's token in text that may be printed or raised."""
+        if self.token:
+            text = text.replace(self.token, "***")
+        return text
+
     def attach_remote(self, repo_path: Path, clone_url: str) -> None:
         """Attach a GitHub remote to an existing repository without fetching it."""
         if not GITPYTHON_AVAILABLE:
             raise ImportError("GitPython is required. Install with: pip install GitPython")
 
         repo = Repo(repo_path)
+        clone_url = strip_url_credentials(clone_url)
         try:
             origin = repo.remote("origin")
         except ValueError:
@@ -290,8 +370,7 @@ class GitHubManager:
         if not GITPYTHON_AVAILABLE:
             raise ImportError("GitPython is required. Install with: pip install GitPython")
 
-        # Inject token into clone URL for authentication
-        auth_url = clone_url.replace('https://', f'https://{self.token}@')
+        clone_url = strip_url_credentials(clone_url)
 
         print(f"\n📥 Cloning repository...")
         print(f"   Destination: {local_path}")
@@ -302,14 +381,19 @@ class GitHubManager:
                 import shutil
                 shutil.rmtree(local_path)
 
-            # Clone
-            repo = Repo.clone_from(auth_url, local_path)
+            # Clone with a per-process auth header so the stored origin URL
+            # stays credential-free.
+            repo = Repo.clone_from(
+                clone_url, local_path, env=self._git_auth_environment(clone_url)
+            )
             print(f"✅ Repository cloned successfully")
 
             return repo
 
         except GitCommandError as e:
-            raise RuntimeError(f"Failed to clone repository: {e}")
+            raise RuntimeError(
+                f"Failed to clone repository: {self._redact_token(str(e))}"
+            )
 
     def commit_and_push(self,
                        repo_path: Path,
@@ -391,22 +475,13 @@ class GitHubManager:
                 print(f"   ✓ Committed: {commit_message}")
 
             if has_changes or push_if_clean:
-                # Configure remote with authentication
+                # Authenticate only the Git process. Never persist a token in
+                # the workspace's remote URL where a later agent could read it,
+                # and remove one left there by older NeuriCo versions.
+                scrub_remote_credentials(Path(repo_path))
                 origin = repo.remote('origin')
                 origin_url = list(repo.remote('origin').urls)[0]
-
-                # Authenticate only the Git process. Never persist a token in
-                # the workspace's remote URL where a later agent could read it.
-                git_environment = {"GIT_TERMINAL_PROMPT": "0"}
-                if origin_url.startswith("https://"):
-                    basic_auth = base64.b64encode(
-                        f"x-access-token:{self.token}".encode("utf-8")
-                    ).decode("ascii")
-                    git_environment.update(
-                        GIT_CONFIG_COUNT="1",
-                        GIT_CONFIG_KEY_0="http.extraHeader",
-                        GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic_auth}",
-                    )
+                git_environment = self._git_auth_environment(origin_url)
 
                 # Push using refspec HEAD:refs/heads/{branch} so it works even if
                 # the local branch name differs (e.g., "master" vs "main" on older git)
@@ -566,23 +641,20 @@ class GitHubManager:
         try:
             repo = Repo(repo_path)
 
-            # Configure remote with authentication
+            # Remove a token an older NeuriCo version stored in the remote URL,
+            # then authenticate only this Git process.
+            scrub_remote_credentials(Path(repo_path))
             origin = repo.remote('origin')
             origin_url = list(origin.urls)[0]
 
-            # Inject token for pull
-            if 'https://' in origin_url and self.token not in origin_url:
-                auth_url = origin_url.replace('https://', f'https://{self.token}@')
-                origin.set_url(auth_url)
-
-            # Pull changes
-            origin.pull(branch)
+            with repo.git.custom_environment(**self._git_auth_environment(origin_url)):
+                origin.pull(branch)
             print(f"   ✓ Pulled latest changes from {branch}")
 
             return True
 
         except GitCommandError as e:
-            print(f"   ⚠️  Warning: Failed to pull changes: {e}")
+            print(f"   ⚠️  Warning: Failed to pull changes: {self._redact_token(str(e))}")
             print(f"   Continuing with local version...")
             return False
 
