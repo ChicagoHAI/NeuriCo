@@ -531,6 +531,21 @@ def main():
         help="Create private GitHub repository (default: public)"
     )
     parser.add_argument(
+        "--hf-dataset",
+        action="store_true",
+        help="With --run: upload the run's own data (results/, run-created datasets) to a Hugging Face dataset repository after the run"
+    )
+    parser.add_argument(
+        "--hf-org",
+        default=os.getenv('HF_ORG', ''),
+        help="Hugging Face organization for --hf-dataset (default: from HF_ORG env var, or the token owner's namespace if not set)"
+    )
+    parser.add_argument(
+        "--hf-collection",
+        default=os.getenv('HF_COLLECTION', ''),
+        help="With --hf-dataset: Hugging Face collection title to add the dataset to (default: HF_COLLECTION env var)"
+    )
+    parser.add_argument(
         "--provider",
         choices=["claude", "gemini", "codex"],
         default=None,
@@ -708,7 +723,10 @@ def main():
 
                 runner = ResearchRunner(
                     use_github=not args.no_github,
-                    github_org=args.github_org
+                    github_org=args.github_org,
+                    hf_dataset=args.hf_dataset,
+                    hf_org=args.hf_org,
+                    hf_collection=args.hf_collection,
                 )
 
                 provider = args.provider or "claude"

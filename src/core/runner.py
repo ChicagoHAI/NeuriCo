@@ -84,6 +84,14 @@ try:
 except ImportError:
     GITHUB_AVAILABLE = False
 
+from core.huggingface_manager import (
+    HuggingFaceManager,
+    add_dataset_link_to_readme,
+    dataset_private_for_run,
+    dataset_repo_name_for_run,
+    record_hf_publication,
+)
+
 
 def _recorded_github_repository(metadata: Dict[str, Any]) -> Optional[tuple[str, str]]:
     """Return the exact owner/name encoded by a recorded GitHub URL."""
@@ -291,6 +299,9 @@ class ResearchRunner:
         use_github: bool = True,
         github_org: str = "",
         github_required: bool = False,
+        hf_dataset: bool = False,
+        hf_org: str = "",
+        hf_collection: str = "",
     ):
         """
         Initialize research runner.
@@ -302,6 +313,12 @@ class ResearchRunner:
             github_org: GitHub organization name (empty string = personal account)
             github_required: Fail instead of falling back when requested GitHub
                 storage is unavailable. Used by detached HITL launches.
+            hf_dataset: Upload the run's own data (results/ and run-created
+                datasets/ files) to a Hugging Face dataset repository after
+                the run (opt-in, non-fatal).
+            hf_org: Hugging Face organization (empty string = token owner).
+            hf_collection: Title of a Hugging Face collection in the target
+                namespace to add the dataset to (empty string = none).
         """
         if github_required and not use_github:
             raise ValueError("github_required requires use_github=True.")
@@ -355,6 +372,35 @@ class ResearchRunner:
                         ) from e
                     print(f"⚠️  GitHub integration failed: {e}")
                     self.use_github = False
+
+        # Hugging Face dataset publication (opt-in)
+        self.hf_dataset = hf_dataset
+        self.hf_collection = (hf_collection or "").strip()
+        self.hf_manager = None
+        if hf_dataset:
+            if not os.getenv("HF_TOKEN"):
+                print("⚠️  Hugging Face dataset upload disabled: HF_TOKEN not set")
+                print("   Set HF_TOKEN in .env (./neurico config) to enable --hf-dataset")
+                self.hf_dataset = False
+            else:
+                try:
+                    self.hf_manager = HuggingFaceManager(org_name=hf_org or None)
+                    if self.hf_manager.use_personal_account:
+                        print(
+                            "✅ Hugging Face dataset upload enabled "
+                            f"(personal namespace: {self.hf_manager.namespace})"
+                        )
+                    else:
+                        print(
+                            "✅ Hugging Face dataset upload enabled "
+                            f"(org: {self.hf_manager.namespace})"
+                        )
+                except Exception as e:
+                    print(
+                        "⚠️  Hugging Face dataset upload disabled: "
+                        f"{sanitize_text(str(e))}"
+                    )
+                    self.hf_dataset = False
 
     def _hitl_workspace_for_run_ownership(self, idea_id: str, *, force_fresh: bool) -> Path:
         idea = self.idea_manager.get_idea(idea_id)
@@ -1451,6 +1497,8 @@ class ResearchRunner:
                 "success": success,
                 "pipeline_result": pipeline_result,
             }
+            if getattr(self, "hf_dataset_upload", None) is not None:
+                result["hf_dataset"] = self.hf_dataset_upload
             if hitl:
                 result["github_publication"] = github_publication
             if "autoresearch_initial_node" in pipeline_result:
@@ -1580,6 +1628,8 @@ class ResearchRunner:
             raise
 
         finally:
+            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+
             # Commit and push to GitHub if enabled
             if self.use_github and self.github_manager:
                 try:
@@ -1622,7 +1672,10 @@ https://github.com/ChicagoHAI/neurico
                 print(f"   GitHub: {github_url}")
 
         # Return result info
-        return {"work_dir": work_dir, "github_url": github_url, "success": success}
+        result = {"work_dir": work_dir, "github_url": github_url, "success": success}
+        if getattr(self, "hf_dataset_upload", None) is not None:
+            result["hf_dataset"] = self.hf_dataset_upload
+        return result
 
     def run_comment_mode(
         self,
@@ -1982,6 +2035,13 @@ https://github.com/ChicagoHAI/neurico
         """
         publication: Optional[Dict[str, Any]] = None
 
+        # Publish datasets/ before the GitHub push so the README link to the
+        # Hub dataset is part of the pushed checkpoint. A stopped HITL run
+        # awaiting rollback publishes nothing.
+        self.hf_dataset_upload = None
+        if publish_github:
+            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+
         # Commit and push to GitHub if enabled
         if publish_github and self.use_github and self.github_manager:
             publication = {"requested": True, "status": "pending"}
@@ -2041,8 +2101,119 @@ https://github.com/ChicagoHAI/neurico
         print(f"   Location: {work_dir}")
         if github_url:
             print(f"   GitHub: {github_url}")
+        upload = getattr(self, "hf_dataset_upload", None)
+        if upload and upload.get("status") == "uploaded":
+            print(f"   Hugging Face dataset: {upload['url']}")
 
         return publication
+
+    def _github_visibility_for_hf(
+        self, metadata: Dict[str, Any], github_url: Optional[str]
+    ) -> Optional[bool]:
+        """Return the run's GitHub repository visibility, or None when unknown."""
+        if not github_url:
+            return None
+        recorded = metadata.get("github_repo_private")
+        if isinstance(recorded, bool):
+            return recorded
+        manager = getattr(self, "github_manager", None)
+        if not (getattr(self, "use_github", False) and manager):
+            return None
+        repo_name = str(metadata.get("github_repo_name") or "").strip()
+        if not repo_name:
+            repo_name = github_url.rstrip("/").rsplit("/", 1)[-1]
+        try:
+            return _github_repository_private(manager.get_research_repo(repo_name))
+        except Exception as e:
+            print(
+                "   ⚠️  Could not determine the GitHub repository visibility "
+                f"({sanitize_text(str(e))}); the dataset will be private"
+            )
+            return None
+
+    def _publish_hf_dataset(
+        self,
+        idea_id: str,
+        work_dir: Path,
+        github_url: Optional[str],
+        title: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Upload the run's own data to the Hugging Face Hub when --hf-dataset is set.
+
+        Never raises: a failed upload is reported and the run continues.
+        Records the dataset in the idea metadata and, when the run publishes
+        to GitHub, links it from the workspace README.md.
+        """
+        self.hf_dataset_upload = None
+        manager = getattr(self, "hf_manager", None)
+        if not (getattr(self, "hf_dataset", False) and manager):
+            return None
+
+        print()
+        print("🤗 Uploading run data to Hugging Face...")
+        try:
+            idea = self.idea_manager.get_idea(idea_id) or {}
+            idea_spec = idea.get("idea", {}) if isinstance(idea, dict) else {}
+            metadata = dict(idea_spec.get("metadata") or {})
+            repo_name = dataset_repo_name_for_run(
+                idea_id,
+                github_repo_name=metadata.get("github_repo_name") if github_url else None,
+                github_url=github_url,
+            )
+            private = dataset_private_for_run(
+                self._github_visibility_for_hf(metadata, github_url)
+            )
+            upload = manager.publish_run(
+                Path(work_dir),
+                repo_name=repo_name,
+                private=private,
+                title=title,
+                hypothesis=idea_spec.get("hypothesis"),
+                github_url=github_url,
+                collection=getattr(self, "hf_collection", "") or None,
+            )
+        except Exception as e:
+            message = sanitize_text(str(e).strip() or e.__class__.__name__)
+            print(f"\n⚠️  Failed to upload data to Hugging Face: {message}")
+            print("   The research run is unaffected; the data remains local")
+            self.hf_dataset_upload = {"status": "failed", "message": message}
+            return self.hf_dataset_upload
+
+        self.hf_dataset_upload = upload
+        if upload.get("status") != "uploaded":
+            print(f"   Skipped: {upload.get('reason', 'nothing to upload')}")
+            return upload
+
+        print("\n🎉 Run data published to Hugging Face!")
+        print(f"   {upload['url']}")
+        try:
+            idea_path = self.idea_manager.get_idea_path(idea_id)
+            with open(idea_path, "r", encoding="utf-8") as f:
+                stored = yaml.safe_load(f) or {}
+            stored.setdefault("idea", {})
+            stored["idea"].setdefault("metadata", {})
+            record_hf_publication(stored["idea"]["metadata"], upload)
+            with open(idea_path, "w", encoding="utf-8") as f:
+                yaml.dump(
+                    without_runtime_compute_backend(stored),
+                    f,
+                    default_flow_style=False,
+                    sort_keys=False,
+                )
+        except Exception as e:
+            print(
+                "   ⚠️  Could not record the dataset in the idea metadata: "
+                f"{sanitize_text(str(e))}"
+            )
+        if github_url and getattr(self, "use_github", False) and getattr(
+            self, "github_manager", None
+        ):
+            try:
+                if add_dataset_link_to_readme(Path(work_dir), upload["repo_id"], upload["url"]):
+                    print("   Linked the dataset from README.md")
+            except Exception as e:
+                print(f"   ⚠️  Could not link the dataset from README.md: {e}")
+        return upload
 
 
 def main():
@@ -2107,6 +2278,25 @@ def main():
     )
     parser.add_argument(
         "--private", action="store_true", help="Create private GitHub repository (default: public)"
+    )
+    parser.add_argument(
+        "--hf-dataset",
+        action="store_true",
+        help="After the run, upload its own data (results/ and datasets the run created, "
+        "not downloaded ones) to a Hugging Face dataset repository (requires HF_TOKEN; "
+        "private unless the GitHub repo is public)",
+    )
+    parser.add_argument(
+        "--hf-org",
+        default=os.getenv("HF_ORG", ""),
+        help="Hugging Face organization for --hf-dataset (default: from HF_ORG env var, "
+        "or the token owner's namespace if not set)",
+    )
+    parser.add_argument(
+        "--hf-collection",
+        default=os.getenv("HF_COLLECTION", ""),
+        help="With --hf-dataset: add the dataset to this Hugging Face collection (by title) "
+        "in the target namespace, creating it if missing (default: HF_COLLECTION env var)",
     )
     parser.add_argument(
         "--full-permissions",
@@ -2341,7 +2531,13 @@ def main():
         # Every stage builds its provider command from this run-wide override.
         os.environ[MODEL_ENV_VAR] = args.model
         print(f"   Model: {args.model}")
-    runner = ResearchRunner(use_github=not args.no_github, github_org=args.github_org)
+    runner = ResearchRunner(
+        use_github=not args.no_github,
+        github_org=args.github_org,
+        hf_dataset=args.hf_dataset,
+        hf_org=args.hf_org,
+        hf_collection=args.hf_collection,
+    )
 
     # Handle comment mode separately
     if args.comment_mode:
@@ -2425,6 +2621,12 @@ def main():
         print(f"Location: {result['work_dir']}")
         if result.get("github_url"):
             print(f"GitHub: {result['github_url']}")
+        hf_upload = result.get("hf_dataset") or {}
+        if hf_upload.get("status") == "uploaded":
+            print(f"Hugging Face dataset: {hf_upload['url']}")
+            collection = hf_upload.get("collection") or {}
+            if collection.get("status") == "added":
+                print(f"Hugging Face collection: {collection['url']}")
         print("=" * 80)
 
     except HitlRunStopRequested as stop:

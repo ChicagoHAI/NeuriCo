@@ -1,0 +1,861 @@
+"""
+Hugging Face Manager - Publishes a run's own data to the Hugging Face Hub
+
+This module manages the optional ``--hf-dataset`` publication step (and the
+standalone ``src/cli/hf_upload.py`` command):
+1. Resolving the target namespace (an organization or the token owner)
+2. Deriving a valid dataset repository name for the run
+3. Selecting the data the run produced: data files under ``results/`` and
+   files in ``datasets/`` that the run created rather than downloaded
+4. Writing a dataset card that credits every detected source dataset
+5. Creating (or reusing) the dataset repository and uploading the files
+6. Optionally adding the dataset to a Hub collection
+
+Workspaces' ``datasets/`` directories are mostly subsets of other
+organizations' public Hub datasets. Those are never re-uploaded: they are
+linked from the card's "Source datasets" section instead. When it is unclear
+whether a file was downloaded, it is excluded and the reason is logged.
+
+Requires the HF_TOKEN environment variable. The token is never printed: every
+message that may echo an exception is passed through ``sanitize_text``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import yaml
+
+from core.security import (
+    MAX_SCAN_BYTES,
+    find_secrets,
+    is_core_dump,
+    sanitize_text,
+    sensitive_env_values,
+)
+
+HF_ENDPOINT = "https://huggingface.co"
+
+# Files per Hub commit. Very large commits are slow to validate and fail as a
+# whole, so big uploads are published as a series of commits.
+UPLOAD_BATCH_SIZE = 500
+
+# Hub repository names: letters, digits, '-', '_' and '.', at most 96
+# characters, no leading/trailing '-' or '.', and no '--' or '..'.
+MAX_REPO_NAME_LENGTH = 96
+FALLBACK_REPO_NAME = "neurico-dataset"
+
+# Only data-like files are published; checkpoints, code and binaries are not.
+DATA_EXTENSIONS = frozenset({
+    ".json", ".jsonl", ".ndjson", ".parquet", ".csv", ".tsv", ".md", ".txt",
+    ".yaml", ".yml", ".arrow", ".feather", ".npy", ".npz", ".h5", ".hdf5",
+    ".xlsx",
+})
+_COMPRESSION_SUFFIXES = frozenset({".gz", ".bz2", ".xz", ".zst"})
+_ARCHIVE_SUFFIXES = (".zip", ".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz", ".7z", ".rar")
+
+# Directory names that are caches or tool state, never research data.
+_SKIPPED_DIR_NAMES = frozenset({"__pycache__", "node_modules", "wandb", "mlruns"})
+# Hugging Face hub cache entries (``cache_dir=...``) are named
+# ``models--org--name`` / ``datasets--org--name`` / ``spaces--org--name``.
+_HUB_CACHE_DIR = re.compile(r"^(models|datasets|spaces)--")
+# Third-party sample files the resource finder saves next to downloads.
+_SAMPLE_NAME = re.compile(r"^(samples?|examples?)([._-].*)?$", re.IGNORECASE)
+_SAMPLE_DIR_NAMES = frozenset({"sample", "samples", "examples"})
+# datasets/local holds the user's staged local resources, not run output.
+_LOCAL_RESOURCES_DIR = "local"
+
+README_NAME = "README.md"
+CARD_FILE_LISTING_LIMIT = 50
+
+README_LINK_START = "<!-- neurico:hf-dataset:start -->"
+README_LINK_END = "<!-- neurico:hf-dataset:end -->"
+
+# Source dataset references in datasets/README.md and resources.md.
+_REPO_ID = r"([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)"
+_SOURCE_PATTERNS = [
+    re.compile(r"huggingface:\s*" + _REPO_ID),
+    re.compile(
+        r"(?:hf_hub_download|snapshot_download|load_dataset)\(\s*(?:repo_id\s*=\s*)?"
+        r"[\"']" + _REPO_ID + r"[\"']"
+    ),
+    re.compile(r"huggingface\.co/datasets/" + _REPO_ID),
+]
+
+
+def _make_api(token: str):
+    """Build the Hub client lazily so NeuriCo imports without huggingface_hub."""
+    try:
+        from huggingface_hub import HfApi
+    except ImportError as e:  # pragma: no cover - exercised only without the dependency
+        raise ImportError(
+            "huggingface_hub is required for --hf-dataset. Run `uv sync` "
+            "(or pip install huggingface_hub)."
+        ) from e
+    return HfApi(token=token)
+
+
+def _commit_operation(path_in_repo: str, content):
+    from huggingface_hub import CommitOperationAdd
+
+    return CommitOperationAdd(path_in_repo=path_in_repo, path_or_fileobj=content)
+
+
+# ---------------------------------------------------------------------------
+# Naming and visibility
+# ---------------------------------------------------------------------------
+
+def sanitize_dataset_repo_name(name: Optional[str]) -> str:
+    """Return a valid Hub repository name derived from ``name``."""
+    text = str(name or "").strip()
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", text)
+    # The Hub rejects '--' and '..'; collapse any run of separators to one hyphen.
+    text = re.sub(r"[-.]{2,}", "-", text)
+    text = text.strip("-._")
+    if len(text) > MAX_REPO_NAME_LENGTH:
+        text = text[:MAX_REPO_NAME_LENGTH].rstrip("-._")
+    return text or FALLBACK_REPO_NAME
+
+
+def github_repo_from_remote(remote_url: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Return ``(owner, name)`` for a GitHub remote, ignoring embedded credentials.
+
+    Handles ``https://<token>@github.com/o/n.git``, ``git@github.com:o/n.git``
+    and ``ssh://git@github.com/o/n``. The credential-bearing URL itself is
+    never returned, so callers can print the result safely.
+    """
+    url = str(remote_url or "").strip()
+    if not url:
+        return None
+    scp = re.match(r"^[^@/\s]+@([^:/\s]+):(.+)$", url)
+    if scp and "://" not in url:
+        host, path = scp.group(1), scp.group(2)
+    else:
+        parsed = urlparse(url)
+        host, path = parsed.hostname or "", parsed.path
+    if host.casefold() not in {"github.com", "www.github.com"}:
+        return None
+    parts = [part for part in path.strip("/").split("/") if part]
+    if len(parts) != 2:
+        return None
+    owner, name = parts
+    if name.endswith(".git"):
+        name = name[:-4]
+    if not owner or not name:
+        return None
+    return owner, name
+
+
+def github_repo_name_from_url(github_url: Optional[str]) -> Optional[str]:
+    """Return the repository name at the end of a GitHub URL, if any."""
+    parsed = github_repo_from_remote(github_url)
+    if parsed:
+        return parsed[1]
+    url = str(github_url or "").strip().rstrip("/")
+    if not url:
+        return None
+    name = url.rsplit("/", 1)[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    return name or None
+
+
+def dataset_repo_name_for_run(
+    idea_id: str,
+    github_repo_name: Optional[str] = None,
+    github_url: Optional[str] = None,
+) -> str:
+    """Use the run's GitHub repository name, else the idea id, as the Hub name."""
+    candidate = (
+        str(github_repo_name or "").strip()
+        or github_repo_name_from_url(github_url)
+        or str(idea_id or "").strip()
+    )
+    return sanitize_dataset_repo_name(candidate)
+
+
+def dataset_private_for_run(github_private: Optional[bool]) -> bool:
+    """Match the GitHub repository's visibility; private when it is unknown."""
+    if isinstance(github_private, bool):
+        return github_private
+    return True
+
+
+def record_hf_publication(metadata: Dict[str, Any], result: Dict[str, Any]) -> None:
+    """Persist where the run's data was published on the Hugging Face Hub."""
+    metadata["hf_dataset_repo_id"] = result["repo_id"]
+    metadata["hf_dataset_url"] = result["url"]
+    metadata["hf_dataset_private"] = bool(result["private"])
+    collection = result.get("collection") or {}
+    if collection.get("status") == "added":
+        metadata["hf_collection_url"] = collection["url"]
+
+
+# ---------------------------------------------------------------------------
+# Source datasets and descriptions
+# ---------------------------------------------------------------------------
+
+def _read_text(path: Path) -> str:
+    try:
+        if path.is_file() and path.stat().st_size <= MAX_SCAN_BYTES:
+            return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    return ""
+
+
+def find_source_datasets(*texts: str) -> List[str]:
+    """Hub dataset ids referenced as sources, in first-seen order."""
+    found: List[str] = []
+    seen = set()
+    for text in texts:
+        matches = sorted(
+            (match.start(), match.group(1))
+            for pattern in _SOURCE_PATTERNS
+            for match in pattern.finditer(text or "")
+        )
+        for _, repo_id in matches:
+            repo_id = repo_id.rstrip(".,;:)")
+            if repo_id.endswith(".git"):
+                repo_id = repo_id[:-4]
+            key = repo_id.casefold()
+            if key not in seen:
+                seen.add(key)
+                found.append(repo_id)
+    return found
+
+
+def _strip_front_matter(text: str) -> str:
+    lines = text.lstrip("﻿").splitlines()
+    if lines and lines[0].strip() == "---":
+        for index, line in enumerate(lines[1:], start=1):
+            if line.strip() == "---":
+                return "\n".join(lines[index + 1:])
+    return text
+
+
+def _paragraphs(text: str) -> List[str]:
+    text = re.sub(
+        re.escape(README_LINK_START) + r".*?" + re.escape(README_LINK_END),
+        "",
+        _strip_front_matter(text),
+        flags=re.DOTALL,
+    )
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    return [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+
+
+def _is_prose(block: str) -> bool:
+    first = block.lstrip()
+    return not (
+        first.startswith(("#", "|", "-", "*", "+", ">", "!", "<", "[!", "==="))
+        or re.match(r"^\d+[.)]\s", first)
+    )
+
+
+def summarize_markdown(text: str, limit: int = 1200) -> str:
+    """First abstract/summary paragraph of a Markdown document, else first prose."""
+    blocks = _paragraphs(text)
+    summary = ""
+    for index, block in enumerate(blocks):
+        heading = block.splitlines()[0]
+        if re.match(r"^#{1,6}\s*(abstract|summary|executive summary|overview|tl;?dr)\b",
+                    heading, re.IGNORECASE):
+            rest = "\n".join(block.splitlines()[1:]).strip()
+            candidates = ([rest] if rest else []) + blocks[index + 1:]
+            summary = next((c for c in candidates if _is_prose(c)), "")
+            break
+    if not summary:
+        summary = next((block for block in blocks if _is_prose(block)), "")
+    summary = " ".join(summary.split())
+    if len(summary) > limit:
+        summary = summary[:limit].rsplit(" ", 1)[0] + " ..."
+    return summary
+
+
+def workspace_description(work_dir: Path) -> str:
+    """Short description from the workspace README.md, else REPORT.md."""
+    for name in ("README.md", "REPORT.md"):
+        summary = summarize_markdown(_read_text(Path(work_dir) / name))
+        if summary:
+            return summary
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# File selection
+# ---------------------------------------------------------------------------
+
+def _is_secret_file_name(name: str) -> bool:
+    lowered = name.lower()
+    return lowered.startswith(".env") or lowered.endswith(".env")
+
+
+def _is_data_file(name: str) -> bool:
+    suffixes = [s.lower() for s in Path(name).suffixes]
+    if suffixes and suffixes[-1] in _COMPRESSION_SUFFIXES:
+        suffixes = suffixes[:-1]
+    return bool(suffixes) and suffixes[-1] in DATA_EXTENSIONS
+
+
+def _is_archive(name: str) -> bool:
+    return name.lower().endswith(_ARCHIVE_SUFFIXES)
+
+
+def _contains_secret(path: Path) -> bool:
+    """Credential check for one candidate file (files above the scan limit pass)."""
+    try:
+        if path.stat().st_size > MAX_SCAN_BYTES:
+            return False
+        if is_core_dump(path):
+            return True
+        data = path.read_bytes()
+    except OSError:
+        return True
+    try:
+        return bool(find_secrets(data.decode("utf-8")))
+    except UnicodeDecodeError:
+        values = [value.encode("utf-8") for value in sensitive_env_values()]
+        return any(value in data for value in values)
+
+
+def _has_hf_download_cache(directory: Path) -> bool:
+    """True when a directory holds a Hub download cache at any depth."""
+    for _, dirnames, _ in os.walk(directory, followlinks=False):
+        if ".cache" in dirnames or any(_HUB_CACHE_DIR.match(name) for name in dirnames):
+            return True
+    return False
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.casefold())
+
+
+def _matches_source(name: str, sources: Iterable[str]) -> Optional[str]:
+    target = _normalized(name)
+    if not target:
+        return None
+    for source in sources:
+        owner, _, dataset = source.partition("/")
+        candidates = {_normalized(dataset), _normalized(owner + dataset)}
+        if target in candidates:
+            return source
+        short = _normalized(dataset)
+        if len(short) >= 4 and (short in target or (len(target) >= 4 and target in short)):
+            return source
+    return None
+
+
+def _mentioned_in(name: str, text: str) -> bool:
+    """True when documentation refers to ``name`` as a datasets/ path."""
+    if not text:
+        return False
+    escaped = re.escape(name)
+    patterns = (
+        rf"datasets/{escaped}(?![A-Za-z0-9_.-])",
+        rf"`{escaped}/?`",
+        rf"(?<![A-Za-z0-9_.-]){escaped}/",
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+
+@dataclass
+class UploadPlan:
+    """What a publication would upload, computed without touching the Hub."""
+
+    files: List[Tuple[str, Path]] = field(default_factory=list)
+    skipped: List[Tuple[str, str]] = field(default_factory=list)
+    sources: List[str] = field(default_factory=list)
+    total_bytes: int = 0
+    card: str = ""
+
+    @property
+    def repo_paths(self) -> List[str]:
+        return [path for path, _ in self.files]
+
+
+def _add_file(plan: UploadPlan, repo_path: str, path: Path, sizes: Dict[str, int]) -> None:
+    plan.files.append((repo_path, path))
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    sizes[repo_path] = size
+    plan.total_bytes += size
+
+
+def _walk_data_files(
+    root: Path,
+    prefix: str,
+    plan: UploadPlan,
+    sizes: Dict[str, int],
+    *,
+    skip_samples: bool,
+) -> None:
+    """Add publishable data files under ``root``, recording every skip."""
+    root = Path(root)
+    root_resolved = root.resolve()
+    for current, dirnames, filenames in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        kept_dirs = []
+        for name in sorted(dirnames):
+            path = current_path / name
+            repo_path = f"{prefix}/{path.relative_to(root).as_posix()}/"
+            if name.startswith(".") or name in _SKIPPED_DIR_NAMES:
+                plan.skipped.append((repo_path, "hidden or cache directory"))
+            elif _HUB_CACHE_DIR.match(name):
+                plan.skipped.append((repo_path, "Hugging Face cache directory"))
+            elif skip_samples and name.casefold() in _SAMPLE_DIR_NAMES:
+                plan.skipped.append((repo_path, "third-party samples"))
+            elif path.is_symlink():
+                plan.skipped.append((repo_path, "symlinked directory"))
+            else:
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            path = current_path / name
+            repo_path = f"{prefix}/{path.relative_to(root).as_posix()}"
+            if _is_secret_file_name(name):
+                plan.skipped.append((repo_path, "environment/secrets file"))
+                continue
+            if name.startswith("."):
+                plan.skipped.append((repo_path, "hidden file"))
+                continue
+            if skip_samples and _SAMPLE_NAME.match(name):
+                plan.skipped.append((repo_path, "third-party samples"))
+                continue
+            if not _is_data_file(name):
+                plan.skipped.append((repo_path, "not a data file"))
+                continue
+            if path.is_symlink():
+                try:
+                    path.resolve(strict=True).relative_to(root_resolved)
+                except (OSError, ValueError):
+                    plan.skipped.append((repo_path, "symlink outside the directory"))
+                    continue
+            if not path.is_file():
+                continue
+            if _contains_secret(path):
+                plan.skipped.append((repo_path, "contains a credential"))
+                continue
+            _add_file(plan, repo_path, path, sizes)
+
+
+def _select_created_dataset_files(
+    datasets_dir: Path,
+    plan: UploadPlan,
+    sizes: Dict[str, int],
+    documentation: str,
+) -> None:
+    """Add files in datasets/ that the run created rather than downloaded."""
+    if (datasets_dir / ".cache").exists():
+        plan.skipped.append((
+            "datasets/",
+            "holds a Hugging Face download cache at its root; cannot tell "
+            "downloads from run output",
+        ))
+        return
+    for entry in sorted(datasets_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        repo_path = f"datasets/{name}" + ("/" if entry.is_dir() else "")
+        if name.startswith(".") or _is_secret_file_name(name):
+            plan.skipped.append((repo_path, "hidden file or directory"))
+            continue
+        if entry.is_symlink():
+            plan.skipped.append((repo_path, "symlink"))
+            continue
+        if entry.is_dir():
+            if name == _LOCAL_RESOURCES_DIR:
+                reason = "user-provided local resources"
+            elif _HUB_CACHE_DIR.match(name) or name in _SKIPPED_DIR_NAMES:
+                reason = "Hugging Face or tool cache directory"
+            elif _has_hf_download_cache(entry):
+                reason = "downloaded (contains a Hugging Face download cache)"
+            elif find_source_datasets(
+                *(_read_text(path) for path in entry.glob("**/README.md"))
+            ):
+                reason = "downloaded (its README names a Hugging Face source)"
+            elif _matches_source(name, plan.sources):
+                reason = f"downloaded (matches source {_matches_source(name, plan.sources)})"
+            elif _mentioned_in(name, documentation):
+                reason = "documented as a download in datasets/README.md or resources.md"
+            elif name.casefold() in _SAMPLE_DIR_NAMES:
+                reason = "third-party samples"
+            else:
+                _walk_data_files(entry, f"datasets/{name}", plan, sizes, skip_samples=True)
+                continue
+            plan.skipped.append((repo_path, reason))
+            continue
+        if name == README_NAME:
+            plan.skipped.append((repo_path, "download notes (sources go in the card)"))
+        elif _is_archive(name):
+            plan.skipped.append((repo_path, "archive, likely a download"))
+        elif _SAMPLE_NAME.match(name):
+            plan.skipped.append((repo_path, "third-party samples"))
+        elif _matches_source(Path(name).stem, plan.sources) or _mentioned_in(name, documentation):
+            plan.skipped.append((repo_path, "documented as a download"))
+        elif not _is_data_file(name):
+            plan.skipped.append((repo_path, "not a data file"))
+        elif _contains_secret(entry):
+            plan.skipped.append((repo_path, "contains a credential"))
+        else:
+            _add_file(plan, f"datasets/{name}", entry, sizes)
+
+
+def _format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"  # pragma: no cover
+
+
+def build_dataset_card(
+    *,
+    title: Optional[str],
+    hypothesis: Optional[str] = None,
+    description: Optional[str] = None,
+    github_url: Optional[str] = None,
+    sources: Iterable[str] = (),
+    files: Iterable[Tuple[str, int]] = (),
+) -> str:
+    """Dataset card (README.md) for the root of the Hub repository."""
+    sources = list(sources)
+    files = list(files)
+    metadata: Dict[str, Any] = {"license": "other"}
+    if title:
+        metadata["pretty_name"] = " ".join(str(title).split())[:200]
+    metadata["tags"] = ["neurico", "research", "ai-generated-research"]
+    if sources:
+        metadata["source_datasets"] = sources
+    front = yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
+
+    heading = " ".join(str(title or "").split()) or "NeuriCo research data"
+    lines = [f"---\n{front}---", "", f"# {heading}", ""]
+    lines.append(
+        "Data produced by an automated [NeuriCo](https://github.com/ChicagoHAI/NeuriCo) "
+        "research run: result files and datasets the run created. Datasets the run "
+        "downloaded are not re-uploaded; see **Source datasets** below."
+    )
+    lines.append("")
+    if description:
+        lines.extend([description, ""])
+    if hypothesis:
+        lines.extend([f"**Hypothesis:** {' '.join(str(hypothesis).split())}", ""])
+
+    lines.extend(["## Research repository", ""])
+    lines.append(github_url if github_url else "This run was not published to GitHub.")
+    lines.append("")
+
+    lines.extend(["## Source datasets", ""])
+    if sources:
+        for source in sources:
+            lines.append(f"- [{source}]({HF_ENDPOINT}/datasets/{source})")
+    else:
+        lines.append("No Hugging Face source datasets were detected.")
+    lines.append("")
+
+    lines.extend(["## Files", ""])
+    for repo_path, size in files[:CARD_FILE_LISTING_LIMIT]:
+        lines.append(f"- `{repo_path}` ({_format_bytes(size)})")
+    if len(files) > CARD_FILE_LISTING_LIMIT:
+        lines.append(f"- ... and {len(files) - CARD_FILE_LISTING_LIMIT} more files")
+    lines.extend(["", "Generated by NeuriCo.", ""])
+    return "\n".join(lines)
+
+
+def plan_run_upload(
+    work_dir: Path,
+    *,
+    title: Optional[str] = None,
+    hypothesis: Optional[str] = None,
+    github_url: Optional[str] = None,
+) -> UploadPlan:
+    """Select the run's own data under ``work_dir`` and build its card."""
+    work_dir = Path(work_dir)
+    plan = UploadPlan()
+    sizes: Dict[str, int] = {}
+    datasets_dir = work_dir / "datasets"
+    documentation = "\n".join(
+        _read_text(path) for path in (datasets_dir / README_NAME, work_dir / "resources.md")
+    )
+    plan.sources = find_source_datasets(documentation)
+
+    results_dir = work_dir / "results"
+    if results_dir.is_dir() and not results_dir.is_symlink():
+        _walk_data_files(results_dir, "results", plan, sizes, skip_samples=False)
+    if datasets_dir.is_dir() and not datasets_dir.is_symlink():
+        _select_created_dataset_files(datasets_dir, plan, sizes, documentation)
+
+    plan.card = build_dataset_card(
+        title=title,
+        hypothesis=hypothesis,
+        description=workspace_description(work_dir),
+        github_url=github_url,
+        sources=plan.sources,
+        files=[(path, sizes.get(path, 0)) for path in plan.repo_paths],
+    )
+    return plan
+
+
+def add_dataset_link_to_readme(work_dir: Path, repo_id: str, url: str) -> bool:
+    """Add (or refresh) a link to the Hub dataset in the workspace README.md.
+
+    Only an existing README.md is edited: the research agents write it, and
+    creating a placeholder here would pre-empt theirs. Returns True when the
+    file changed.
+    """
+    readme = Path(work_dir) / README_NAME
+    if not readme.is_file():
+        return False
+    text = readme.read_text(encoding="utf-8")
+    block = (
+        f"{README_LINK_START}\n"
+        "## Data on Hugging Face\n\n"
+        "Data produced by this research is published on Hugging Face: "
+        f"[{repo_id}]({url})\n"
+        f"{README_LINK_END}"
+    )
+    pattern = re.compile(
+        re.escape(README_LINK_START) + r".*?" + re.escape(README_LINK_END), re.DOTALL
+    )
+    if pattern.search(text):
+        updated = pattern.sub(lambda _: block, text, count=1)
+    else:
+        updated = text.rstrip("\n") + "\n\n" + block + "\n"
+    if updated == text:
+        return False
+    readme.write_text(updated, encoding="utf-8")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Hub client
+# ---------------------------------------------------------------------------
+
+class HuggingFaceManager:
+    """
+    Manages Hugging Face Hub dataset publication for research runs.
+
+    Requires HF_TOKEN environment variable to be set.
+    """
+
+    def __init__(
+        self,
+        org_name: Optional[str] = None,
+        token: Optional[str] = None,
+        api: Any = None,
+    ):
+        """
+        Initialize Hugging Face manager.
+
+        Args:
+            org_name: Hub organization. If None/empty, uses the token owner's
+                personal namespace.
+            token: Hub access token. If None, reads from HF_TOKEN env var.
+            api: Prebuilt ``HfApi``-compatible client (tests inject a fake).
+        """
+        self.org_name = (org_name or "").strip() or None
+        token = token or os.getenv("HF_TOKEN")
+        if not token:
+            raise ValueError(
+                "Hugging Face token not provided. Set the HF_TOKEN environment variable."
+            )
+        self.api = api if api is not None else _make_api(token)
+
+        try:
+            identity = self.api.whoami()
+        except Exception as e:
+            raise ValueError(
+                f"Failed to authenticate with Hugging Face: {sanitize_text(str(e))}"
+            ) from e
+        self.user_name = str(identity.get("name") or "").strip()
+        if not self.user_name:
+            raise ValueError("Hugging Face did not report the token owner's name.")
+        orgs = {
+            str(org.get("name") or "").casefold()
+            for org in identity.get("orgs") or []
+            if isinstance(org, dict)
+        }
+
+        self.use_personal_account = True
+        self.namespace = self.user_name
+        if self.org_name:
+            if self.org_name.casefold() in orgs:
+                self.namespace = self.org_name
+                self.use_personal_account = False
+                print(f"✓ Connected to Hugging Face organization: {self.org_name}")
+            else:
+                print(
+                    f"⚠️  Hugging Face token owner '{self.user_name}' is not a member of "
+                    f"organization '{self.org_name}'"
+                )
+                print("   Falling back to your personal Hugging Face namespace...")
+        if self.use_personal_account:
+            print(f"✓ Using personal Hugging Face namespace: {self.user_name}")
+
+    def repo_id_for(self, repo_name: str) -> str:
+        return f"{self.namespace}/{sanitize_dataset_repo_name(repo_name)}"
+
+    def publish_run(
+        self,
+        work_dir: Path,
+        repo_name: str,
+        private: bool,
+        *,
+        title: Optional[str] = None,
+        hypothesis: Optional[str] = None,
+        github_url: Optional[str] = None,
+        collection: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Publish the run's own data as a Hub dataset repository.
+
+        Returns a dictionary with ``status`` (``uploaded`` or ``skipped``) and,
+        for uploads, ``repo_id``, ``url``, ``private``, ``files`` and
+        ``collection``. Raises on dataset upload failures; callers decide
+        whether a failure is fatal. Collection failures never raise.
+        """
+        plan = plan_run_upload(
+            work_dir, title=title, hypothesis=hypothesis, github_url=github_url
+        )
+        for repo_path, reason in plan.skipped:
+            print(f"   Skipping {repo_path} ({reason})")
+        if not plan.files:
+            return {
+                "status": "skipped",
+                "reason": "no publishable data in results/ or run-created datasets/",
+            }
+
+        result = self.upload_plan(plan, repo_name, private)
+        if collection:
+            result["collection"] = self.add_to_collection(
+                result["repo_id"], collection, result["private"]
+            )
+        return result
+
+    def upload_plan(self, plan: UploadPlan, repo_name: str, private: bool) -> Dict[str, Any]:
+        repo_id = self.repo_id_for(repo_name)
+        print(f"   Repository: {repo_id} (dataset)")
+        print(f"   Visibility: {'Private' if private else 'Public'}")
+        print(f"   Files: {len(plan.files)} ({_format_bytes(plan.total_bytes)})")
+        if plan.sources:
+            print(f"   Source datasets credited: {', '.join(plan.sources)}")
+
+        repo_url = self.api.create_repo(
+            repo_id=repo_id,
+            repo_type="dataset",
+            private=private,
+            exist_ok=True,
+        )
+        actual_private = self._verify_visibility(repo_id, private)
+        url = (
+            str(repo_url)
+            if repo_url and str(repo_url).startswith("http")
+            else f"{HF_ENDPOINT}/datasets/{repo_id}"
+        )
+
+        batches = [
+            plan.files[i:i + UPLOAD_BATCH_SIZE]
+            for i in range(0, len(plan.files), UPLOAD_BATCH_SIZE)
+        ]
+        total = len(batches)
+        for index, batch in enumerate(batches, start=1):
+            operations = [
+                _commit_operation(repo_path, str(path)) for repo_path, path in batch
+            ]
+            if index == total:
+                operations.append(_commit_operation(README_NAME, plan.card.encode("utf-8")))
+            message = "Upload data from NeuriCo research run"
+            if total > 1:
+                message += f" (part {index}/{total})"
+            self.api.create_commit(
+                repo_id=repo_id,
+                repo_type="dataset",
+                operations=operations,
+                commit_message=message,
+            )
+
+        return {
+            "status": "uploaded",
+            "repo_id": repo_id,
+            "url": url,
+            "private": actual_private,
+            "files": len(plan.files),
+            "bytes": plan.total_bytes,
+            "sources": list(plan.sources),
+        }
+
+    def add_to_collection(self, repo_id: str, title: str, private: bool) -> Dict[str, Any]:
+        """Add the dataset to the namespace's collection titled ``title``.
+
+        The collection is created (with the dataset's visibility) when the
+        namespace has none with that title. Never raises.
+        """
+        title = str(title).strip()
+        try:
+            found = None
+            for candidate in self.api.list_collections(owner=self.namespace, limit=100):
+                if str(getattr(candidate, "title", "")).strip().casefold() == title.casefold():
+                    found = candidate
+                    break
+            if found is None:
+                found = self.api.create_collection(
+                    title=title,
+                    namespace=self.namespace,
+                    private=private,
+                    exists_ok=True,
+                )
+                print(f"   Created Hugging Face collection: {title}")
+            slug = found.slug
+            self.api.add_collection_item(
+                slug, item_id=repo_id, item_type="dataset", exists_ok=True
+            )
+        except Exception as e:
+            message = sanitize_text(str(e).strip() or e.__class__.__name__)
+            print(f"   ⚠️  Could not add the dataset to collection '{title}': {message}")
+            return {"status": "failed", "title": title, "message": message}
+        url = f"{HF_ENDPOINT}/collections/{slug}"
+        print(f"   Added to collection: {url}")
+        return {"status": "added", "title": title, "slug": slug, "url": url}
+
+    def _verify_visibility(self, repo_id: str, private: bool) -> bool:
+        """Confirm the repository's visibility before data is written to it.
+
+        ``create_repo(exist_ok=True)`` leaves an existing repository untouched,
+        so a run that should be private must not write into a public one.
+        """
+        try:
+            info = self.api.repo_info(repo_id, repo_type="dataset")
+            actual = getattr(info, "private", None)
+        except Exception as e:
+            if private:
+                raise RuntimeError(
+                    "Could not confirm that the Hugging Face dataset repository is "
+                    f"private: {sanitize_text(str(e))}"
+                ) from e
+            return private
+        if not isinstance(actual, bool):
+            if private:
+                raise RuntimeError(
+                    "Hugging Face did not report the dataset repository's visibility."
+                )
+            return private
+        if private and not actual:
+            raise RuntimeError(
+                f"The existing Hugging Face dataset {repo_id} is public, but this run "
+                "requires a private dataset; refusing to upload. Make the dataset "
+                "private on the Hub or remove it, then rerun."
+            )
+        if actual and not private:
+            print(
+                f"   ⚠️  Existing dataset {repo_id} is private; leaving it private "
+                "(change visibility on the Hub to publish it)"
+            )
+        return actual

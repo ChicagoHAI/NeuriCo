@@ -193,6 +193,16 @@ GitHub; `GITHUB_ORG` is optional (uses the personal account if empty)
 | `GITHUB_TOKEN` | Yes | GitHub Classic Personal Access Token ([create here](https://github.com/settings/tokens/new), select `repo` scope) |
 | `GITHUB_ORG` | No | GitHub org name (default: personal account) |
 
+**Hugging Face data upload** — optional; used by `--hf-dataset` and
+`hf-upload` to publish a run's own data
+([Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md))
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `HF_TOKEN` | For upload | Hugging Face token with write access ([create here](https://huggingface.co/settings/tokens)) |
+| `HF_ORG` | No | Hugging Face org name (default: the token owner's namespace) |
+| `HF_COLLECTION` | No | Collection title to add uploaded datasets to (created if missing) |
+
 <details>
 <summary>Paper Finder, scoring verifier, and agent API keys</summary>
 
@@ -228,7 +238,7 @@ experiments
 | `ANTHROPIC_API_KEY` | Claude API access |
 | `GOOGLE_API_KEY` | Google AI / Gemini API access |
 | `OPENROUTER_KEY` | OpenRouter multi-model access |
-| `HF_TOKEN` | Hugging Face model/dataset access |
+| `HF_TOKEN` | Hugging Face model/dataset access (also used by `--hf-dataset`) |
 | `WANDB_API_KEY` | Weights & Biases experiment tracking |
 
 </details>
@@ -286,6 +296,7 @@ when you want one complete pass without iterative improvement.
 | `--no-write-paper` | paper enabled | Skip paper generation |
 | `--paper-style neurips\|icml\|acl\|ams` | domain default | Select the paper template |
 | `--no-github` | GitHub when configured | Keep the run local |
+| `--hf-dataset` | off | Upload the run's own data to a Hugging Face dataset ([details](docs/HUGGINGFACE_INTEGRATION.md)) |
 | `--force-fresh` | reuse workspace | Ignore an existing workspace and start again |
 
 <details>
@@ -533,6 +544,7 @@ image.
 | [HITL AutoResearch](docs/HITL_AUTORESEARCH.md) | Web and terminal interfaces, human review, and recovery |
 | [Architecture and roadmap](docs/ARCHITECTURE_AND_ROADMAP.md) | System architecture, template design, and planned directions |
 | [GitHub integration](docs/GITHUB_INTEGRATION.md) | Optional repository creation and publishing |
+| [Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md) | Optional upload of a run's data to a Hugging Face dataset |
 | [ClawHub skill](clawskill/SKILL.md) | ClawHub discovery and onboarding package |
 
 ClawHub provides installation and onboarding metadata. Run NeuriCo with Docker

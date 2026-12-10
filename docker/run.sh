@@ -623,9 +623,11 @@ cmd_submit_local() {
                 provider="$2"; submit_args+=("$1" "$2"); shift ;;
             --provider=*)
                 provider="${1#*=}"; submit_args+=("$1") ;;
-            --full-permissions|--no-full-permissions|--write-paper|--no-write-paper)
+            --full-permissions|--no-full-permissions|--write-paper|--no-write-paper|--hf-dataset)
                 run_flags+=("$1"); submit_args+=("$1") ;;
-            --paper-style|--paper-timeout)
+            --hf-org=*|--hf-collection=*)
+                run_flags+=("$1"); submit_args+=("$1") ;;
+            --paper-style|--paper-timeout|--hf-org|--hf-collection)
                 if [ -z "${2:-}" ]; then
                     echo -e "${RED}Error: $1 requires a value${NC}"
                     exit 1
@@ -749,6 +751,9 @@ cmd_submit() {
     local model=""
     local full_permissions=false
     local submit_args=()
+    # Hugging Face dataset upload happens after the run, so its flags are
+    # forwarded to the runner and never reach submit.py.
+    local hf_run_flags=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --run) do_run=true ;;
@@ -757,6 +762,14 @@ cmd_submit() {
             --model) model="$2"; shift ;;
             --model=*) model="${1#*=}" ;;
             --full-permissions) full_permissions=true ;;
+            --hf-dataset) hf_run_flags+=("$1") ;;
+            --hf-org|--hf-collection)
+                if [ -z "${2:-}" ]; then
+                    echo -e "${RED}Error: $1 requires a value${NC}"
+                    exit 1
+                fi
+                hf_run_flags+=("$1" "$2"); shift ;;
+            --hf-org=*|--hf-collection=*) hf_run_flags+=("$1") ;;
             *) submit_args+=("$1") ;;
         esac
         shift
@@ -832,6 +845,7 @@ cmd_submit() {
             local run_flags=()
             [ "$full_permissions" = true ] && run_flags+=( --full-permissions )
             [ -n "$model" ] && run_flags+=( --model "$model" )
+            run_flags+=( ${hf_run_flags[@]+"${hf_run_flags[@]}"} )
             cmd_run "$idea_id" --provider "$provider" "${run_flags[@]}"
         else
             echo -e "${RED}[ERROR]${NC} Could not extract idea ID from submit output — run manually with: ./neurico run <idea_id>"
@@ -1901,6 +1915,12 @@ cmd_config() {
         echo -e "    ${BOLD}[11]${NC} Workspace Directory .... ${GREEN}[SET: $ws_val]${NC}"
         echo ""
 
+        # Hugging Face dataset upload (--hf-dataset / hf-upload); token is [9]
+        echo -e "  ${BOLD}Hugging Face Datasets${NC}  ${DIM}— optional; org/collection for --hf-dataset and hf-upload (token: [9])${NC}"
+        echo -e "    ${BOLD}[12]${NC} Hugging Face Org ....... $(format_status HF_ORG false)"
+        echo -e "    ${BOLD}[13]${NC} HF Collection .......... $(format_status HF_COLLECTION false)"
+        echo ""
+
         echo -e "    ${BOLD}[q]${NC}  Save & exit"
         echo ""
         echo -ne "  > "
@@ -1980,6 +2000,28 @@ cmd_config() {
                     echo -e "    ${DIM}[SKIP]${NC} No change"
                 fi
                 ;;
+            12)
+                echo ""
+                prompt_text "Hugging Face Organization" \
+                    "Run data datasets are created under this org. Leave empty to use the token owner's namespace."
+                if [ -n "$REPLY" ]; then
+                    config_set_env "HF_ORG" "$REPLY"
+                    echo -e "    ${GREEN}[OK]${NC} HF_ORG set to $REPLY"
+                else
+                    echo -e "    ${DIM}[SKIP]${NC} No change"
+                fi
+                ;;
+            13)
+                echo ""
+                prompt_text "Hugging Face Collection" \
+                    "Uploaded datasets are added to this collection (created if missing). Leave empty for none."
+                if [ -n "$REPLY" ]; then
+                    config_set_env "HF_COLLECTION" "$REPLY"
+                    echo -e "    ${GREEN}[OK]${NC} HF_COLLECTION set to $REPLY"
+                else
+                    echo -e "    ${DIM}[SKIP]${NC} No change"
+                fi
+                ;;
             q|Q|"")
                 echo ""
                 echo -e "  ${GREEN}Configuration saved to .env${NC}"
@@ -1987,7 +2029,7 @@ cmd_config() {
                 return
                 ;;
             *)
-                echo -e "  ${YELLOW}Invalid choice. Enter 1-11 or q to exit.${NC}"
+                echo -e "  ${YELLOW}Invalid choice. Enter 1-13 or q to exit.${NC}"
                 ;;
         esac
 
@@ -2431,6 +2473,64 @@ cmd_hitl_stop() {
         python /app/src/cli/hitl_stop.py "$@"
 }
 
+# -----------------------------------------------------------------------------
+# Upload a finished workspace's own data to a Hugging Face dataset repository
+# -----------------------------------------------------------------------------
+# Translate a host workspace path into the container. Paths under the
+# configured workspace directory map to /workspaces/...; any other directory
+# is mounted read-only at its identical path. Idea ids pass through unchanged.
+hf_upload_container_target() {
+    local target="$1"
+    local workspace_dir="$2"
+    if [ ! -d "$target" ]; then
+        printf '%s\n' "$target"
+        return 0
+    fi
+    local abs
+    abs=$(cd "$target" && pwd)
+    case "$abs" in
+        "$workspace_dir") printf '%s\n' "/workspaces" ;;
+        "$workspace_dir"/*) printf '%s\n' "/workspaces/${abs#"$workspace_dir"/}" ;;
+        *) printf '%s\n' "$abs" ;;
+    esac
+}
+
+cmd_hf_upload() {
+    if [ -z "$1" ]; then
+        echo -e "${RED}Usage: $0 hf-upload <idea_id|workspace_path> [--hf-org ORG] [--hf-collection NAME] [--private|--public] [--dry-run]${NC}"
+        exit 1
+    fi
+
+    ensure_directories
+    check_env_file
+
+    local workspace_dir
+    workspace_dir=$(get_workspace_dir)
+    local user_flags=$(get_user_flags)
+    local tty_flag=$(get_tty_flag)
+    local target="$1"
+    shift
+    local container_target
+    container_target=$(hf_upload_container_target "$target" "$workspace_dir")
+
+    local docker_args=( run $tty_flag --rm )
+    local helper_args=()
+    eval "helper_args=( $user_flags )"
+    docker_args+=(
+        "${helper_args[@]}"
+        --env-file "$PROJECT_ROOT/.env"
+        -e NEURICO_WORKSPACE=/workspaces
+        -v "$workspace_dir:/workspaces"
+        -v "$PROJECT_ROOT/ideas:/app/ideas"
+        -v "$PROJECT_ROOT/config:/app/config:ro"
+    )
+    if [ -d "$target" ] && [ "${container_target#/workspaces}" = "$container_target" ]; then
+        docker_args+=( -v "$container_target:$container_target:ro" )
+    fi
+    docker_args+=( -w /app "$IMAGE_NAME" python /app/src/cli/hf_upload.py "$container_target" "$@" )
+    docker "${docker_args[@]}"
+}
+
 cmd_help() {
     show_banner
     show_status
@@ -2453,6 +2553,7 @@ cmd_help() {
     echo "  hitl-web [id]             Open the containerized HITL idea portal"
     echo "  hitl-cli <id>             Open the containerized HITL terminal client"
     echo "  hitl-stop <id> [--yes]    Stop HITL research and preserve saved progress"
+    echo "  hf-upload <id|path>       Upload a finished run's data to Hugging Face"
     echo "  update-tools              Update Claude/Codex/Gemini to latest versions"
     echo "  bump-version <version>    Bump version across all files (e.g., 0.3.0)"
     echo "  up                        Start container in background (compose)"
@@ -2539,6 +2640,9 @@ case "$ACTION" in
         ;;
     hitl-cli)
         cmd_hitl_cli "$@"
+        ;;
+    hf-upload)
+        cmd_hf_upload "$@"
         ;;
     hitl-stop)
         cmd_hitl_stop "$@"

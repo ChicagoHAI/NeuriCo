@@ -12,6 +12,7 @@
 #   ./neurico run <id> [options]       # Run research
 #   ./neurico hitl-web <id>            # Open the HITL web client
 #   ./neurico hitl-cli <id>            # Open the HITL terminal client
+#   ./neurico hf-upload <id>           # Upload a run's data to Hugging Face
 #   ./neurico shell                    # Interactive shell
 #   ./neurico build                    # Build container
 #   ./neurico bump-version 0.3.0      # Bump version everywhere

@@ -42,6 +42,8 @@ dependencies = [
     "pandas>=2.3.3",
     "matplotlib>=3.10.9",
     "wcwidth>=0.2.13",
+    # Optional `--hf-dataset` upload of a run's datasets/ to the Hugging Face Hub.
+    "huggingface_hub>=0.26",
     "backports.tarfile>=1.2.0; python_version < '3.12'",
 ]
 

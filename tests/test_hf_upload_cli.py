@@ -1,0 +1,228 @@
+"""CLI wiring for Hugging Face uploads: runner flags, hf_upload.py, docker/run.sh."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from cli import hf_upload  # noqa: E402
+from core import huggingface_manager as hf  # noqa: E402
+from core import runner as runner_module  # noqa: E402
+from test_huggingface_manager import FakeHfApi, FakeIdeaManager, write  # noqa: E402
+
+HF_TOKEN = "hf_" + "b" * 34
+
+
+@pytest.fixture
+def research_cli(monkeypatch, tmp_path):
+    research = Mock(spec=runner_module.ResearchRunner)
+    research.run_research.return_value = {"success": True, "work_dir": str(tmp_path)}
+    constructor = Mock(return_value=research)
+    monkeypatch.setattr(runner_module, "ResearchRunner", constructor)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    for name in ("HF_ORG", "HF_COLLECTION"):
+        monkeypatch.delenv(name, raising=False)
+
+    def invoke(*arguments):
+        monkeypatch.setattr(sys, "argv", ["runner.py", "smoke", "--no-github", *arguments])
+        runner_module.main()
+
+    return invoke, constructor, research
+
+
+def test_runner_hf_flags_default_off(research_cli):
+    invoke, constructor, _ = research_cli
+    invoke()
+    kwargs = constructor.call_args.kwargs
+    assert kwargs["hf_dataset"] is False
+    assert kwargs["hf_org"] == ""
+    assert kwargs["hf_collection"] == ""
+
+
+def test_runner_hf_flags_forwarded(research_cli):
+    invoke, constructor, _ = research_cli
+    invoke("--hf-dataset", "--hf-org", "ChicagoHAI", "--hf-collection", "NeuriCo runs",
+           "--autoresearch")
+    kwargs = constructor.call_args.kwargs
+    assert kwargs["hf_dataset"] is True
+    assert kwargs["hf_org"] == "ChicagoHAI"
+    assert kwargs["hf_collection"] == "NeuriCo runs"
+
+
+def test_runner_hf_env_defaults(research_cli, monkeypatch):
+    monkeypatch.setenv("HF_ORG", "EnvOrg")
+    monkeypatch.setenv("HF_COLLECTION", "EnvCollection")
+    invoke, constructor, _ = research_cli
+    invoke("--hf-dataset")
+    kwargs = constructor.call_args.kwargs
+    assert kwargs["hf_org"] == "EnvOrg"
+    assert kwargs["hf_collection"] == "EnvCollection"
+
+
+# ---------------------------------------------------------------------------
+# src/cli/hf_upload.py
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def finished(tmp_path, monkeypatch):
+    monkeypatch.setattr(hf_upload, "_load_env", lambda: None)
+    monkeypatch.setattr(hf, "_commit_operation", lambda path, content: (path, content))
+    monkeypatch.setenv("HF_TOKEN", HF_TOKEN)
+    for name in ("HF_ORG", "HF_COLLECTION"):
+        monkeypatch.delenv(name, raising=False)
+    ws = tmp_path / "workspaces" / "study-ab12-claude"
+    write(ws / "results" / "metrics.json", "{}")
+    write(ws / ".neurico" / "idea.yaml",
+          yaml.safe_dump({"idea": {"title": "Study", "metadata": {"idea_id": "idea_1"}}}))
+    ideas = FakeIdeaManager(
+        tmp_path / "idea.yaml",
+        {"idea": {"title": "Study", "hypothesis": "H", "metadata": {
+            "idea_id": "idea_1",
+            "github_repo_name": "study-ab12-claude",
+            "github_repo_url": "https://github.com/ChicagoHAI/study-ab12-claude",
+            "github_repo_private": False,
+            "local_workspace": str(ws),
+        }}},
+    )
+    return ws, ideas
+
+
+def test_hf_upload_by_idea_id_follows_recorded_visibility(finished, capsys):
+    ws, ideas = finished
+    api = FakeHfApi()
+    code = hf_upload.main(
+        ["idea_1", "--hf-org", "ChicagoHAI", "--hf-collection", "Runs"],
+        api=api, idea_manager=ideas, github_lookup=Mock(side_effect=AssertionError),
+    )
+    assert code == 0
+    assert api.created == [("ChicagoHAI/study-ab12-claude", False)]
+    assert api.collection_items[0][1] == "ChicagoHAI/study-ab12-claude"
+    stored = yaml.safe_load((ideas.path).read_text())["idea"]["metadata"]
+    assert stored["hf_dataset_url"] == "https://huggingface.co/datasets/ChicagoHAI/study-ab12-claude"
+    assert stored["hf_collection_url"].startswith("https://huggingface.co/collections/")
+    assert HF_TOKEN not in capsys.readouterr().out
+
+
+def test_hf_upload_by_path_uses_remote_without_leaking_token(finished, capsys):
+    ws, _ = finished
+    ideas = FakeIdeaManager(ws.parent / "other.yaml", {"idea": {}})
+    ideas.get_idea = lambda idea_id: None
+    remote_token = "ghp_" + "c" * 36
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    subprocess.run(
+        ["git", "-C", str(ws), "remote", "add", "origin",
+         f"https://{remote_token}@github.com/Org/remote-name.git"],
+        check=True,
+    )
+    lookup = Mock(return_value=None)
+    api = FakeHfApi()
+    code = hf_upload.main([str(ws)], api=api, idea_manager=ideas, github_lookup=lookup)
+    assert code == 0
+    lookup.assert_called_once_with("Org", "remote-name")
+    assert api.created == [("alice/remote-name", True)]  # unknown visibility -> private
+    out = capsys.readouterr().out
+    assert remote_token not in out
+    assert "https://github.com/Org/remote-name" in out
+
+
+@pytest.mark.parametrize("flag, expected", [("--private", True), ("--public", False)])
+def test_hf_upload_visibility_override(finished, flag, expected):
+    _, ideas = finished
+    api = FakeHfApi()
+    assert hf_upload.main(["idea_1", flag], api=api, idea_manager=ideas) == 0
+    assert api.created[0][1] is expected
+
+
+def test_hf_upload_dry_run_needs_no_token_or_hub(finished, monkeypatch, capsys):
+    _, ideas = finished
+    monkeypatch.delenv("HF_TOKEN")
+    api = FakeHfApi()
+    code = hf_upload.main(["idea_1", "--dry-run"], api=api, idea_manager=ideas)
+    assert code == 0
+    assert api.created == []
+    out = capsys.readouterr().out
+    assert "+ results/metrics.json" in out
+    assert "## Source datasets" in out
+
+
+def test_hf_upload_requires_token(finished, monkeypatch):
+    _, ideas = finished
+    monkeypatch.delenv("HF_TOKEN")
+    assert hf_upload.main(["idea_1"], api=FakeHfApi(), idea_manager=ideas) == 1
+
+
+def test_hf_upload_failure_exits_nonzero_without_token(finished, capsys):
+    _, ideas = finished
+    api = FakeHfApi(fail_commit=True)
+    assert hf_upload.main(["idea_1"], api=api, idea_manager=ideas) == 1
+    captured = capsys.readouterr()
+    assert "hf_" + "a" * 34 not in captured.err + captured.out
+
+
+def test_hf_upload_unknown_target(finished):
+    _, ideas = finished
+    ideas.get_idea = lambda idea_id: None
+    assert hf_upload.main(["missing"], api=FakeHfApi(), idea_manager=ideas) == 1
+
+
+# ---------------------------------------------------------------------------
+# docker/run.sh
+# ---------------------------------------------------------------------------
+
+RUN_SH = ROOT / "docker" / "run.sh"
+
+
+def _bash(script: str, tmp_path: Path) -> str:
+    env = {**os.environ, "HOME": str(tmp_path)}
+    completed = subprocess.run(
+        ["bash", "-c", f'source "{RUN_SH}"\n{script}'],
+        capture_output=True, text=True, env=env, cwd=tmp_path, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
+def test_run_sh_syntax():
+    subprocess.run(["bash", "-n", str(RUN_SH)], check=True)
+
+
+def test_hf_upload_container_target(tmp_path):
+    ws_root = tmp_path / "workspaces"
+    (ws_root / "run-a").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    out = _bash(
+        f'hf_upload_container_target "{ws_root}/run-a" "{ws_root}"\n'
+        f'hf_upload_container_target "{elsewhere}" "{ws_root}"\n'
+        f'hf_upload_container_target idea_1 "{ws_root}"\n',
+        tmp_path,
+    )
+    assert out.splitlines() == ["/workspaces/run-a", str(elsewhere), "idea_1"]
+
+
+def test_submit_run_forwards_hf_flags_to_runner(tmp_path):
+    idea = write(tmp_path / "idea.yaml", "idea: {}\n")
+    out = _bash(
+        "ensure_directories() { :; }; check_env_file() { :; }; warn_if_outdated() { :; }\n"
+        "get_gpu_flags() { :; }; get_user_flags() { :; }; get_cli_credential_mounts() { :; }\n"
+        "get_workspace_dir() { echo /tmp/ws; }; get_tty_flag() { :; }\n"
+        'docker() { echo "SUBMIT_ARGS: ${*: -3}"; echo "Idea ID: idea_9"; }\n'
+        'cmd_run() { printf "RUN:"; printf " [%s]" "$@"; echo; }\n'
+        f'cmd_submit "{idea}" --run --hf-dataset --hf-org MyOrg '
+        '--hf-collection "NeuriCo runs" --no-hash\n',
+        tmp_path,
+    )
+    run_line = next(line for line in out.splitlines() if line.startswith("RUN:"))
+    assert run_line == (
+        "RUN: [idea_9] [--provider] [claude] [--hf-dataset] [--hf-org] [MyOrg] "
+        "[--hf-collection] [NeuriCo runs]"
+    )
+    submit_line = next(line for line in out.splitlines() if line.startswith("SUBMIT_ARGS"))
+    assert "--hf" not in submit_line and "--no-hash" in submit_line
