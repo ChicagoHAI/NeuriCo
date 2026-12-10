@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "figure.schema.json",
+  "title": "Scientific Figure Data Specification",
+  "description": "Structured JSON input schema for reproducible scientific figures (line, bar, loglog, confidence_interval).",
+  "type": "object",
+  "required": ["plot_type", "x_label", "y_label", "series"],
+  "properties": {
+    "plot_type": {
+      "type": "string",
+      "enum": ["line", "bar", "loglog", "confidence_interval"],
+      "description": "Type of plot to render."
+    },
+    "x_label": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Readable x-axis label, including units where applicable."
+    },
+    "y_label": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Readable y-axis label, including units where applicable."
+    },
+    "title": {
+      "type": ["string", "null"],
+      "default": null,
+      "description": "Optional plain title. Leave null in most cases; never include AI-style subtitles."
+    },
+    "figsize": {
+      "type": "array",
+      "items": { "type": "number", "exclusiveMinimum": 0 },
+      "minItems": 2,
+      "maxItems": 2,
+      "default": [6.8, 4.8],
+      "description": "Figure width and height in inches."
+    },
+    "x_scale": {
+      "type": "string",
+      "enum": ["linear", "log", "log2"],
+      "default": "linear",
+      "description": "Scale for x-axis (forced to log for loglog plots)."
+    },
+    "y_scale": {
+      "type": "string",
+      "enum": ["linear", "log", "log2"],
+      "default": "linear",
+      "description": "Scale for y-axis (forced to log for loglog plots)."
+    },
+    "x_lim": {
+      "type": "array",
+      "items": { "type": ["number", "null"] },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Optional [min, max] bounds for the x-axis."
+    },
+    "y_lim": {
+      "type": "array",
+      "items": { "type": ["number", "null"] },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Optional [min, max] bounds for the y-axis."
+    },
+    "x_ticks": {
+      "type": "array",
+      "items": { "type": "number" },
+      "description": "Optional explicit x-axis tick locations."
+    },
+    "x_tick_labels": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Optional explicit x-axis tick labels matching x_ticks."
+    },
+    "y_ticks": {
+      "type": "array",
+      "items": { "type": "number" },
+      "description": "Optional explicit y-axis tick locations."
+    },
+    "grid": {
+      "type": "string",
+      "enum": ["both", "y", "x", "none"],
+      "description": "Gridlines to display. Defaults to 'y' for bar plots and 'both' for others."
+    },
+    "markers": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "string", "enum": ["auto"] }
+      ],
+      "default": "auto",
+      "description": "'auto' shows large markers when series length <= marker_threshold and omits them for dense curves."
+    },
+    "marker_threshold": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 15,
+      "description": "Maximum number of points per series for 'auto' markers to be drawn."
+    },
+    "bar_hatches": {
+      "type": "boolean",
+      "default": true,
+      "description": "Whether to apply grayscale-safe hatches to bars."
+    },
+    "ci_alpha": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.22,
+      "description": "Opacity for confidence interval shaded bands."
+    },
+    "legend": {
+      "type": "object",
+      "properties": {
+        "show": { "type": "boolean", "default": true },
+        "loc": { "type": "string", "default": "best" },
+        "ncol": { "type": "integer", "minimum": 1, "default": 1 },
+        "title": { "type": ["string", "null"], "default": null }
+      },
+      "additionalProperties": false
+    },
+    "categories": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1,
+      "description": "Required for bar plots: category labels along the x-axis."
+    },
+    "series": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "y"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "x": {
+            "type": "array",
+            "items": { "type": "number" },
+            "description": "Required for line, loglog, and confidence_interval plots."
+          },
+          "y": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 1
+          },
+          "y_err": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0 },
+            "description": "Optional symmetric uncertainty (bar error bars or ±CI half-width)."
+          },
+          "y_low": {
+            "type": "array",
+            "items": { "type": "number" },
+            "description": "Optional explicit lower bound for confidence interval band."
+          },
+          "y_high": {
+            "type": "array",
+            "items": { "type": "number" },
+            "description": "Optional explicit upper bound for confidence interval band."
+          },
+          "color": { "type": "string", "description": "Optional hex color override." },
+          "linestyle": { "type": "string", "description": "Optional Matplotlib linestyle override." },
+          "marker": { "type": ["string", "null"], "description": "Optional Matplotlib marker override." },
+          "hatch": { "type": "string", "description": "Optional Matplotlib hatch override for bar plots." }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -291,6 +291,10 @@ Follow these conventions for mathematical papers:
     - Graphs or plots from computational verification
     - Commutative diagrams for algebraic results
     - Use TikZ or include pre-generated figures
+    - For data plots (e.g., from computational verification), follow the
+      scientific-figures skill ({{ figures_skill_path }}): plot only computed
+      values, keep the data in paper_draft/figures/data/, include the PDF, and
+      check the PNG against the skill's Final Visual Check
 
 ════════════════════════════════════════════════════════════════════════════════
                           WORKFLOW: REVIEW AND REFLECT
