@@ -98,6 +98,65 @@ def _validate_spec(spec: dict[str, Any]) -> None:
                     f"Series '{s.get('name')}' must provide 'x' and 'y' arrays of equal length."
                 )
 
+    for s in series:
+        _uncertainty_bounds(s, require_bounds_contain_y=(plot_type == "bar"))
+
+
+def _uncertainty_bounds(
+    s: dict[str, Any],
+    require_bounds_contain_y: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the (lower, upper) uncertainty bounds for a series, or None.
+
+    A series gives its uncertainty either as a symmetric ``y_err`` or as explicit
+    ``y_low`` and ``y_high`` bounds. Supplying only one bound, or both forms at
+    once, is an error so that error bars are never silently dropped.
+    """
+    name = s.get("name")
+    y = np.asarray(s["y"], dtype=float)
+    has_low = s.get("y_low") is not None
+    has_high = s.get("y_high") is not None
+    has_err = s.get("y_err") is not None
+
+    if has_low != has_high:
+        given, missing = ("y_low", "y_high") if has_low else ("y_high", "y_low")
+        raise ValueError(
+            f"Series '{name}' provides '{given}' without '{missing}'. "
+            "Give both bounds, or use 'y_err' for symmetric uncertainty."
+        )
+    if has_err and has_low:
+        raise ValueError(
+            f"Series '{name}' provides both 'y_err' and 'y_low'/'y_high'. Use only one."
+        )
+
+    if has_low:
+        low = np.asarray(s["y_low"], dtype=float)
+        high = np.asarray(s["y_high"], dtype=float)
+        for key, arr in (("y_low", low), ("y_high", high)):
+            if arr.shape != y.shape:
+                raise ValueError(
+                    f"Series '{name}' '{key}' length ({arr.size}) does not match 'y' length ({y.size})."
+                )
+        if np.any(low > high):
+            raise ValueError(f"Series '{name}' has 'y_low' greater than 'y_high'.")
+        if require_bounds_contain_y and (np.any(low > y) or np.any(high < y)):
+            raise ValueError(
+                f"Series '{name}' error bars must satisfy y_low <= y <= y_high."
+            )
+        return low, high
+
+    if has_err:
+        err = np.asarray(s["y_err"], dtype=float)
+        if err.shape != y.shape:
+            raise ValueError(
+                f"Series '{name}' 'y_err' length ({err.size}) does not match 'y' length ({y.size})."
+            )
+        if np.any(err < 0):
+            raise ValueError(f"Series '{name}' 'y_err' values must be non-negative.")
+        return y - err, y + err
+
+    return None
+
 
 def _should_use_markers(spec: dict[str, Any], series_len: int, series_override: Any) -> bool:
     if series_override is not None:
@@ -221,26 +280,13 @@ def _plot_line_like(ax: plt.Axes, spec: dict[str, Any]) -> None:
         if use_marker:
             marker = s.get("marker") if isinstance(s.get("marker"), str) else MARKERS[i % len(MARKERS)]
 
-        # Optional confidence interval band
-        y_low = s.get("y_low")
-        y_high = s.get("y_high")
-        y_err = s.get("y_err")
-        if y_low is not None and y_high is not None:
+        # Optional confidence interval band (y_low/y_high or y +/- y_err)
+        bounds = _uncertainty_bounds(s)
+        if bounds is not None:
             ax.fill_between(
                 x,
-                np.asarray(y_low, dtype=float),
-                np.asarray(y_high, dtype=float),
-                color=color,
-                alpha=ci_alpha,
-                linewidth=0,
-                zorder=2,
-            )
-        elif y_err is not None:
-            err = np.asarray(y_err, dtype=float)
-            ax.fill_between(
-                x,
-                y - err,
-                y + err,
+                bounds[0],
+                bounds[1],
                 color=color,
                 alpha=ci_alpha,
                 linewidth=0,
@@ -275,7 +321,9 @@ def _plot_bar(ax: plt.Axes, spec: dict[str, Any]) -> None:
 
     for i, s in enumerate(series):
         y = np.asarray(s["y"], dtype=float)
-        y_err = np.asarray(s["y_err"], dtype=float) if s.get("y_err") is not None else None
+        bounds = _uncertainty_bounds(s, require_bounds_contain_y=True)
+        # Matplotlib takes asymmetric error bars as [distance below, distance above].
+        y_err = None if bounds is None else np.vstack([y - bounds[0], bounds[1] - y])
         color = s.get("color") or OKABE_ITO[i % len(OKABE_ITO)]
         hatch = None
         if use_hatches:

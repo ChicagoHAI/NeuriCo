@@ -107,7 +107,9 @@ Key fields in the reference schema:
 - `plot_type`: `"line"`, `"bar"`, `"loglog"`, or `"confidence_interval"`.
 - `x_label`, `y_label`: Required human-readable axis labels with units.
 - `title`: Optional (default `null` — omit unless explicitly requested).
-- `series`: Array of series objects (`name`, `x`, `y`, plus optional `y_err`, `y_low`, `y_high`, `color`, `linestyle`, `marker`, `hatch`).
+- `series`: Array of series objects (`name`, `x`, `y`, plus optional `y_err`, `y_low`, `y_high`, `color`, `linestyle`, `marker`, `hatch`, `_source`).
+- Uncertainty: give either `y_err` (symmetric, `y ± y_err`) or both `y_low` and `y_high` (explicit bounds, e.g. a bootstrap CI). Both forms work for bar error bars and line/CI bands; `plot_figure.py` rejects a series with only one bound or with both forms.
+- `_source`: Optional provenance note (string or object), at the top level or on a series: which result files the numbers came from and how derived quantities were computed. The renderer ignores it.
 - `categories`: Category labels along the x-axis for `bar` plots.
 - `markers`: `"auto"` (default: large markers if `len(x) <= marker_threshold`, else none), `true`, or `false`.
 - `bar_hatches`: `true` by default for bar plots.

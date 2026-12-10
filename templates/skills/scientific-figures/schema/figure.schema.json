@@ -6,6 +6,10 @@
   "type": "object",
   "required": ["plot_type", "x_label", "y_label", "series"],
   "properties": {
+    "_source": {
+      "$ref": "#/$defs/source",
+      "description": "Optional provenance note: where the numbers came from (result files, logs) and how derived quantities such as means or CIs were computed. Ignored by the renderer."
+    },
     "plot_type": {
       "type": "string",
       "enum": ["line", "bar", "loglog", "confidence_interval"],
@@ -129,6 +133,10 @@
         "type": "object",
         "required": ["name", "y"],
         "properties": {
+          "_source": {
+            "$ref": "#/$defs/source",
+            "description": "Optional provenance note for this series. Ignored by the renderer."
+          },
           "name": { "type": "string", "minLength": 1 },
           "x": {
             "type": "array",
@@ -143,26 +151,39 @@
           "y_err": {
             "type": "array",
             "items": { "type": "number", "minimum": 0 },
-            "description": "Optional symmetric uncertainty (bar error bars or ±CI half-width)."
+            "description": "Optional symmetric uncertainty (bar error bars or ±CI half-width). Do not combine with y_low/y_high."
           },
           "y_low": {
             "type": "array",
             "items": { "type": "number" },
-            "description": "Optional explicit lower bound for confidence interval band."
+            "description": "Optional explicit lower bound (CI band, or asymmetric bar error bar). Requires y_high."
           },
           "y_high": {
             "type": "array",
             "items": { "type": "number" },
-            "description": "Optional explicit upper bound for confidence interval band."
+            "description": "Optional explicit upper bound (CI band, or asymmetric bar error bar). Requires y_low."
           },
           "color": { "type": "string", "description": "Optional hex color override." },
           "linestyle": { "type": "string", "description": "Optional Matplotlib linestyle override." },
           "marker": { "type": ["string", "null"], "description": "Optional Matplotlib marker override." },
           "hatch": { "type": "string", "description": "Optional Matplotlib hatch override for bar plots." }
         },
+        "dependentRequired": {
+          "y_low": ["y_high"],
+          "y_high": ["y_low"]
+        },
+        "not": { "required": ["y_err", "y_low"] },
         "additionalProperties": false
       }
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "source": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "object" }
+      ]
+    }
+  }
 }
