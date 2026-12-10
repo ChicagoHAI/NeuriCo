@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 import base64
 import os
-import re
 import subprocess
 import shlex
 from datetime import datetime
@@ -62,38 +61,111 @@ def strip_url_credentials(url: str) -> str:
     return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
 
 
+# The only host that receives the GitHub token. NeuriCo talks to github.com
+# through PyGithub's default API endpoint; GitHub Enterprise is not supported.
+GITHUB_HOST = "github.com"
+
+_REMOTE_URL_KEYS = r"^remote\..*\.(url|pushurl)$"
+
+
+class RemoteCredentialScrubError(RuntimeError):
+    """A workspace's Git remotes still hold credentials after cleanup."""
+
+
+def _plain_git_environment() -> Dict[str, str]:
+    """Environment for Git commands that must act on the given directory only."""
+    environment = dict(os.environ)
+    for name in list(environment):
+        if name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG",
+                    "GIT_INDEX_FILE") or name.startswith("GIT_CONFIG_"):
+            environment.pop(name)
+    return environment
+
+
+def _run_git(repo_path: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo_path), *args],
+        capture_output=True, text=True, check=False, env=_plain_git_environment(),
+    )
+
+
+def _workspace_owns_repository(repo_path: Path) -> bool:
+    """Whether ``repo_path`` is the top level of its own Git repository.
+
+    Git searches parent directories for a repository, so a run folder without
+    its own ``.git`` resolves to an enclosing checkout (such as NeuriCo
+    itself). That repository is not the workspace's and must not be edited.
+    """
+    try:
+        result = _run_git(repo_path, "rev-parse", "--show-toplevel")
+    except OSError:
+        return False
+    if result.returncode == 0:
+        toplevel = result.stdout.strip()
+        return bool(toplevel) and os.path.realpath(toplevel) == os.path.realpath(repo_path)
+    if (Path(repo_path) / ".git").exists():
+        # The workspace has a repository Git cannot open; its config may still
+        # hold a token an agent could read.
+        raise RemoteCredentialScrubError(
+            f"Cannot inspect the Git repository in {repo_path}: "
+            f"{result.stderr.strip() or 'git rev-parse failed'}"
+        )
+    return False
+
+
+def _remote_urls_with_credentials(repo_path: Path) -> list:
+    """``(key, url)`` pairs in the repo's own config whose URL holds credentials."""
+    result = _run_git(repo_path, "config", "--local", "--get-regexp", _REMOTE_URL_KEYS)
+    if result.returncode == 1 and not result.stdout.strip():
+        return []  # no remote URLs configured
+    if result.returncode != 0:
+        raise RemoteCredentialScrubError(
+            f"Cannot read Git remotes in {repo_path}: "
+            f"{result.stderr.strip() or 'git config failed'}"
+        )
+    found = []
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if strip_url_credentials(value) != value:
+            found.append((key, value))
+    return found
+
+
 def scrub_remote_credentials(repo_path: Path) -> list:
     """Remove credentials embedded in any remote URL of the repo at ``repo_path``.
 
-    Returns the names of the remotes that were rewritten. Never raises: a
-    workspace that is not a Git repository is left alone.
+    Returns the names of the remotes that were rewritten. Only a repository
+    rooted at ``repo_path`` is edited; a directory without its own repository
+    is left alone. Raises :class:`RemoteCredentialScrubError` when Git cannot
+    rewrite the config (for example because it is locked) or a credential is
+    still stored afterwards, so callers never launch an agent next to it.
     """
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo_path), "config", "--get-regexp",
-             r"^remote\..*\.(url|pushurl)$"],
-            capture_output=True, text=True, check=False,
-        )
-    except OSError:
-        return []
-    if result.returncode != 0:
+    repo_path = Path(repo_path)
+    if not _workspace_owns_repository(repo_path):
         return []
     cleaned = []
-    for line in result.stdout.splitlines():
-        key, _, value = line.partition(" ")
-        clean = strip_url_credentials(value)
-        if clean == value:
-            continue
-        # --replace-all with an exact value regex keeps multi-URL remotes intact.
-        subprocess.run(
-            ["git", "-C", str(repo_path), "config", "--replace-all", key,
-             clean, "^" + re.escape(value) + "$"],
-            capture_output=True, text=True, check=False,
+    for key, value in _remote_urls_with_credentials(repo_path):
+        # --fixed-value with the exact old value keeps multi-URL remotes intact.
+        result = _run_git(
+            repo_path, "config", "--local", "--fixed-value", "--replace-all",
+            key, strip_url_credentials(value), value,
         )
         name = key.split(".", 1)[1].rsplit(".", 1)[0]
+        if result.returncode != 0:
+            raise RemoteCredentialScrubError(
+                f"Cannot remove stored credentials from Git remote '{name}' in "
+                f"{repo_path}: {result.stderr.strip() or 'git config failed'}"
+            )
         if name not in cleaned:
             cleaned.append(name)
+    remaining = _remote_urls_with_credentials(repo_path)
+    if remaining:
+        names = sorted({key.split(".", 1)[1].rsplit(".", 1)[0] for key, _ in remaining})
+        raise RemoteCredentialScrubError(
+            f"Git remote(s) in {repo_path} still store credentials: {', '.join(names)}"
+        )
     return cleaned
+
 
 # Largest file pushed to GitHub; the same boundary bounds the secret scanners.
 MAX_FILE_SIZE = MAX_PUBLISH_BYTES
@@ -307,18 +379,25 @@ class GitHubManager:
     def _git_auth_environment(self, url: str) -> Dict[str, str]:
         """Environment that authenticates one Git process to GitHub over HTTPS.
 
-        The token travels in an ``http.extraHeader`` set through
+        The token travels in an ``http.<url>.extraHeader`` set through
         ``GIT_CONFIG_*`` variables, so it is never written to ``.git/config``
         or to the remote URL, where a later research agent could read it.
+        The header is scoped to ``https://github.com/``: a remote that fetches
+        from GitHub but pushes elsewhere never receives the token.
         """
         environment = {"GIT_TERMINAL_PROMPT": "0"}
-        if url.startswith("https://") and self.token:
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower()
+        except ValueError:
+            return environment
+        if parts.scheme == "https" and host == GITHUB_HOST and self.token:
             basic_auth = base64.b64encode(
                 f"x-access-token:{self.token}".encode("utf-8")
             ).decode("ascii")
             environment.update(
                 GIT_CONFIG_COUNT="1",
-                GIT_CONFIG_KEY_0="http.extraHeader",
+                GIT_CONFIG_KEY_0=f"http.https://{GITHUB_HOST}/.extraHeader",
                 GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic_auth}",
             )
         return environment
