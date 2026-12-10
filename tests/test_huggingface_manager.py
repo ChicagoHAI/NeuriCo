@@ -321,8 +321,8 @@ def test_org_and_personal_namespaces():
     assert HuggingFaceManager(org_name="ChicagoHAI", api=FakeHfApi()).namespace == "ChicagoHAI"
     personal = HuggingFaceManager(api=FakeHfApi())
     assert personal.namespace == "alice" and personal.use_personal_account
-    fallback = HuggingFaceManager(org_name="NotMine", api=FakeHfApi())
-    assert fallback.namespace == "alice" and fallback.use_personal_account
+    with pytest.raises(ValueError, match="not a member of organization 'NotMine'"):
+        HuggingFaceManager(org_name="NotMine", api=FakeHfApi())
 
 
 def test_publish_uploads_under_relative_paths_with_card(workspace):
@@ -566,3 +566,20 @@ def test_runner_init_builds_manager(tmp_path, monkeypatch):
     )
     assert runner.hf_manager.namespace == "ChicagoHAI"
     assert runner.hf_collection == "Runs"
+
+
+def test_large_files_are_scanned_for_secrets(tmp_path, monkeypatch):
+    import core.huggingface_manager as hfm
+
+    monkeypatch.setattr(hfm, "MAX_SCAN_BYTES", 1024)
+    monkeypatch.setattr(hfm, "_SCAN_CHUNK_BYTES", 4096)
+    clean = tmp_path / "clean.jsonl"
+    clean.write_text('{"text": "nothing to see"}\n' * 2000)
+    leaky = tmp_path / "leaky.jsonl"
+    filler = '{"text": "filler"}\n' * 300
+    # The key straddles a chunk boundary, so only the overlap catches it.
+    key = "hf_" + "Q" * 34
+    split = 4096 - len(filler) - 10
+    leaky.write_text(filler + "x" * split + key + "\n" + filler)
+    assert not hfm._contains_secret(clean)
+    assert hfm._contains_secret(leaky)

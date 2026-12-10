@@ -35,7 +35,7 @@ When NeuriCo cannot tell, it excludes the path and logs why. Everywhere,
 hidden files and directories, Python and Hugging Face caches, `.env`-style
 files, symlinks that leave the directory, non-data files (checkpoints, code,
 binaries) and files containing a configured credential are skipped.
-Credential scanning covers files up to 50 MB.
+Every file is scanned for credentials; files over 50 MB are scanned in chunks.
 
 Preview the selection without contacting the Hub:
 
@@ -74,8 +74,9 @@ HF_COLLECTION=
 
 Leave `HF_ORG` empty to use the token owner's personal namespace. Set it to an
 organization name only when the token owner is a member that can create
-repositories there; otherwise NeuriCo falls back to the personal namespace
-and says so. `--hf-org ORG` overrides `HF_ORG` for one command.
+repositories there. If the token owner is not a member of that organization,
+the upload stops with an error instead of falling back to the personal
+namespace. `--hf-org ORG` overrides `HF_ORG` for one command.
 
 Set `HF_COLLECTION` (or pass `--hf-collection NAME`) to add each uploaded
 dataset to the collection with that title in the target namespace. NeuriCo

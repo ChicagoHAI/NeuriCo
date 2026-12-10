@@ -308,11 +308,36 @@ def _is_archive(name: str) -> bool:
     return name.lower().endswith(_ARCHIVE_SUFFIXES)
 
 
+_SCAN_CHUNK_BYTES = 8 * 1024 * 1024
+_SCAN_OVERLAP_BYTES = 4096
+
+
+def _large_file_contains_secret(path: Path) -> bool:
+    """Scan a file above MAX_SCAN_BYTES in overlapping chunks.
+
+    Published datasets are often larger than the GitHub publish limit, so they
+    are scanned piecewise instead of being let through unscanned.
+    """
+    values = [value.encode("utf-8") for value in sensitive_env_values()]
+    tail = b""
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_SCAN_CHUNK_BYTES)
+            if not chunk:
+                return False
+            window = tail + chunk
+            if find_secrets(window.decode("utf-8", errors="ignore")):
+                return True
+            if any(value in window for value in values):
+                return True
+            tail = window[-_SCAN_OVERLAP_BYTES:]
+
+
 def _contains_secret(path: Path) -> bool:
-    """Credential check for one candidate file (files above the scan limit pass)."""
+    """Credential check for one candidate file; unreadable files count as secret."""
     try:
         if path.stat().st_size > MAX_SCAN_BYTES:
-            return False
+            return _large_file_contains_secret(path)
         if is_core_dump(path):
             return True
         data = path.read_bytes()
@@ -693,11 +718,14 @@ class HuggingFaceManager:
                 self.use_personal_account = False
                 print(f"✓ Connected to Hugging Face organization: {self.org_name}")
             else:
-                print(
-                    f"⚠️  Hugging Face token owner '{self.user_name}' is not a member of "
-                    f"organization '{self.org_name}'"
+                # An explicitly requested organization must not silently turn
+                # into a personal upload under a different owner.
+                raise ValueError(
+                    f"Hugging Face token owner '{self.user_name}' is not a member of "
+                    f"organization '{self.org_name}'. Use a token with access to that "
+                    "organization, or leave HF_ORG/--hf-org empty to upload to your "
+                    "personal namespace."
                 )
-                print("   Falling back to your personal Hugging Face namespace...")
         if self.use_personal_account:
             print(f"✓ Using personal Hugging Face namespace: {self.user_name}")
 
