@@ -35,7 +35,9 @@ Guide for writing academic papers from experiment results using a two-stage proc
    - The example papers are in different research domains
    - Focus only on HOW things are formatted, not WHAT is written
 
-5. **Set paper author**: Read `.neurico/idea.yaml` to find `idea.metadata.author`:
+5. **Read the figure skill**: Read `.claude/skills/scientific-figures/SKILL.md` before making any data plot. It fixes the plot style (typography, Okabe-Ito colors, line styles and hatches, legends, PDF + PNG export) and gives the figure workflow used below.
+
+6. **Set paper author**: Read `.neurico/idea.yaml` to find `idea.metadata.author`:
    - If `metadata.author` exists: use `<author name> and NeuriCo`
    - If no `metadata.author`: use `NeuriCo`
 
@@ -49,7 +51,7 @@ Before writing prose, create a detailed outline:
 2. **Key points**: Bullet points for each section (3-5 per section)
 3. **Evidence mapping**: Link each claim to supporting data/figures
 4. **Citation placeholders**: Note where references are needed
-5. **Figure/table planning**: List required visuals
+5. **Figure/table planning**: List required visuals. For each data figure, name the source file(s) in the experiment outputs that hold its numbers, the plot type, and its LaTeX placement (full width, half width, or a 3-panel subfigure)
 
 Save outline to `paper/OUTLINE.md` for review before proceeding.
 
@@ -61,7 +63,7 @@ Convert outline to full prose:
 2. Expand each bullet into 2-4 sentences
 3. Add transitions between paragraphs
 4. Insert citations as you write
-5. Create figures/tables as needed
+5. Create figures/tables as needed (figures: see "Data Figures" below)
 
 ## Paper Structure (IMRAD Format)
 
@@ -217,6 +219,16 @@ Ours & \textbf{82.1} {\scriptsize $\pm$ 0.2} & \textbf{79.4} {\scriptsize $\pm$ 
 \end{table}
 ```
 
+### Data Figures
+
+Make every plot with the `scientific-figures` skill (`.claude/skills/scientific-figures/SKILL.md`):
+
+1. Take the numbers from the experiment outputs (`results/`, logs, metrics files, `REPORT.md`). Never invent, estimate, or "clean up" values. If the data for a planned figure is missing, use a table or drop the figure instead.
+2. Save the figure data as `paper_draft/figures/data/<name>.json` and render it to `paper_draft/figures/<name>.pdf` and `<name>.png`, setting `figsize` for the figure's LaTeX placement.
+3. Include the PDF in LaTeX, never the PNG.
+4. Open the PNG and run the skill's Final Visual Check (values match the data, readable text, no legend covering data, distinguishable in grayscale, no in-figure title) before writing the caption.
+5. Do not copy experiment-stage plots from `figures/` or `results/` into the paper as-is; regenerate them from their data so every paper figure has the same style. If an existing plot's data cannot be found, leave it out.
+
 ### Figure Formatting
 
 ```latex
@@ -282,7 +294,8 @@ These are the key conventions from our lab's writing style. See `templates/paper
 **Figures:**
 - Use `0.32\textwidth` for 3-column subfigures
 - Use `\input{figures/legend}` for shared legends
-- Self-contained captions
+- Self-contained captions that say what error bars or shaded bands show
+- Data plots follow `.claude/skills/scientific-figures/SKILL.md` (no in-figure titles, Okabe-Ito colors, PDF output)
 
 **Contribution Lists:**
 ```latex
@@ -307,7 +320,9 @@ paper_draft/
 │   ├── abstract.tex
 │   ├── introduction.tex
 │   └── ...
-├── figures/              # Figure files (PDF preferred)
+├── figures/              # Figure PDFs (+ PNG previews)
+│   ├── data/             # JSON data behind each data figure
+│   └── scripts/          # Custom plotting scripts, if any
 └── tables/               # Complex standalone tables
 ```
 
@@ -334,6 +349,7 @@ cd paper_draft && pdflatex main && bibtex main && pdflatex main && pdflatex main
 
 ### Presentation
 - [ ] Figures have informative captions
+- [ ] Every data figure is rendered from `paper_draft/figures/data/` with the scientific-figures style, and its PNG was checked visually
 - [ ] Tables are properly formatted
 - [ ] All citations present and correct
 - [ ] No placeholder text

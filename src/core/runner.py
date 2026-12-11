@@ -68,8 +68,8 @@ from core.research_environment import (
     configure_workspace_mode,
     read_workspace_mode,
     reject_ambiguous_root_venv,
-    render_research_environment_placeholders,
 )
+from core.workspace_skills import copy_skill
 from templates.prompt_generator import PromptGenerator
 from templates.research_agent_instructions import generate_instructions
 
@@ -1863,23 +1863,7 @@ https://github.com/ChicagoHAI/neurico
                             shutil.rmtree(stale_skill_dir)
                         continue
 
-                    dst_skill_dir = skills_dst / skill_dir.name
-                    if dst_skill_dir.exists():
-                        shutil.rmtree(dst_skill_dir)
-                    shutil.copytree(skill_dir, dst_skill_dir)
-                    for copied_path in dst_skill_dir.rglob("*"):
-                        if not copied_path.is_file():
-                            continue
-                        try:
-                            source_text = copied_path.read_text(encoding="utf-8")
-                        except (OSError, UnicodeDecodeError):
-                            continue
-                        rendered_text = render_research_environment_placeholders(
-                            source_text,
-                            workspace_mode,
-                        )
-                        if rendered_text != source_text:
-                            copied_path.write_text(rendered_text, encoding="utf-8")
+                    copy_skill(skill_dir, skills_dst / skill_dir.name, workspace_mode)
                     copied += 1
                 print(f"   Copied {copied} skills to {provider_root}/skills/")
 

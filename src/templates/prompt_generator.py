@@ -637,6 +637,7 @@ Location: {run_dir}
 
         # Resolve provider-specific skill path
         skill_path = f".{provider}/skills/paper-writer/SKILL.md"
+        figures_skill_path = f".{provider}/skills/scientific-figures/SKILL.md"
 
         # Prepare variables
         variables = {
@@ -651,6 +652,7 @@ Location: {run_dir}
             'lit_review_content': lit_review_content,
             'author_line': author_line,
             'skill_path': skill_path,
+            'figures_skill_path': figures_skill_path,
         }
 
         return self.render_template(template, variables)

@@ -192,6 +192,28 @@ def _copy_paper_writing_templates(work_dir: Path):
         print(f"   Warning: Paper writing directory {paper_writing_src} not found")
 
 
+PAPER_WRITER_SKILLS = ("paper-writer", "scientific-figures")
+
+
+def _ensure_paper_writer_skills(work_dir: Path, provider: str):
+    """
+    Copy the skills the paper writer prompt references into the workspace if missing.
+
+    Full runs copy every skill when the workspace is set up. This covers running
+    only the paper writer on a workspace created before a skill existed. Skill
+    folders that already exist are kept as they are, since they may be edited.
+
+    Args:
+        work_dir: Workspace directory
+        provider: AI provider whose skills directory the prompt points at
+    """
+    from core.workspace_skills import ensure_workspace_skills
+
+    copied = ensure_workspace_skills(work_dir, provider, PAPER_WRITER_SKILLS)
+    if copied:
+        print(f"   Copied missing skills to workspace: {', '.join(copied)}")
+
+
 def run_paper_writer(
     work_dir: Path,
     provider: str = "claude",
@@ -237,6 +259,10 @@ def run_paper_writer(
 
     # Copy example papers for reference
     _copy_example_papers(work_dir)
+
+    # The prompt points at these skills; a workspace from an older NeuriCo
+    # version run through the standalone paper writer may not have them.
+    _ensure_paper_writer_skills(work_dir, provider)
 
     # Generate prompt
     prompt = generate_paper_writer_prompt(work_dir, style, provider=provider, domain=domain)
