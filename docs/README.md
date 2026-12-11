@@ -19,6 +19,7 @@ These documents describe the current supported NeuriCo workflow.
 | [`LOCAL_IDEA_SUBMISSION.md`](LOCAL_IDEA_SUBMISSION.md) | Markdown ideas, local datasets, functions, and evaluation contracts |
 | [`IDEAHUB_INTEGRATION.md`](IDEAHUB_INTEGRATION.md) | Fetching and submitting IdeaHub ideas |
 | [`GITHUB_INTEGRATION.md`](GITHUB_INTEGRATION.md) | Optional repository creation and publishing |
+| [`HUGGINGFACE_INTEGRATION.md`](HUGGINGFACE_INTEGRATION.md) | Optional upload of a run's data to a Hugging Face dataset |
 | [`../config/paper_finder.md`](../config/paper_finder.md) | Optional paper-finder configuration |
 
 The supported user-facing research modes are Standard, AutoResearch, and HITL
