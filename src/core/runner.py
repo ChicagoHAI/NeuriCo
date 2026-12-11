@@ -786,11 +786,11 @@ class ResearchRunner:
                     from git import Repo as GitRepo
 
                     repo = GitRepo(existing_workspace)
-                    github_url = list(repo.remote("origin").urls)[0].replace(".git", "")
-                    if "https://" in github_url and "@" in github_url:
-                        # Remove token from URL for display
-                        github_url = github_url.split("@")[1]
-                        github_url = f"https://{github_url}"
+                    from core.github_manager import strip_url_credentials
+
+                    github_url = strip_url_credentials(
+                        list(repo.remote("origin").urls)[0]
+                    ).replace(".git", "")
                     print(f"   URL: {github_url}\n")
                 except Exception as e:
                     print(f"   ⚠️  Could not get GitHub URL: {e}\n")
@@ -950,6 +950,11 @@ class ResearchRunner:
             "proposal_preparation_transition",
         }:
             preserve_initial_inputs = True
+
+        # The workspace is now final and any interrupted attempt is recovered.
+        # Remove stored Git credentials before any agent can start, whether or
+        # not workspace setup below runs (a preserved resume skips it).
+        self._remove_workspace_remote_credentials(work_dir)
 
         if not hitl_construct_baseline:
             # Runtime-private logs remain available during recovery. Public
@@ -1703,6 +1708,7 @@ https://github.com/ChicagoHAI/neurico
         print(f"   Work dir: {work_dir}")
         print(f"   Workspace mode: {active_workspace_mode.value}")
         print()
+        self._remove_workspace_remote_credentials(work_dir)
         self._copy_workspace_resources(work_dir, compute_backend=compute_backend)
         stage_local_resources(work_dir, idea)
 
@@ -1824,6 +1830,26 @@ https://github.com/ChicagoHAI/neurico
         else:
             print(f"\n⚠️  Paper generation failed (research still succeeded)")
         return paper_result
+
+    @staticmethod
+    def _remove_workspace_remote_credentials(work_dir: Path) -> None:
+        """Remove credentials stored in the workspace's Git remotes, or stop.
+
+        Agents run in the workspace and can read .git/config. Older NeuriCo
+        versions stored the GitHub token in the origin URL. Raises when the
+        cleanup cannot be confirmed, so no agent starts next to a token.
+        """
+        from core.github_manager import RemoteCredentialScrubError, scrub_remote_credentials
+
+        try:
+            scrubbed = scrub_remote_credentials(work_dir)
+        except RemoteCredentialScrubError as error:
+            raise RuntimeError(
+                f"Refusing to start agents: {error}. Remove the credentials from "
+                "the workspace's Git remote URLs (git remote set-url) and retry."
+            ) from error
+        if scrubbed:
+            print(f"   Removed stored credentials from Git remote(s): {', '.join(scrubbed)}")
 
     def _copy_workspace_resources(self, work_dir: Path, compute_backend: str = "local"):
         """
