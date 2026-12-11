@@ -19,6 +19,7 @@ from core.scoring_seal import SEALED_PATHS
 _HIDDEN_PATH_PARTS = {
     ".claude",
     ".codex",
+    ".agents",
     ".gemini",
     ".git",
     ".neurico",

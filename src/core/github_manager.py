@@ -153,7 +153,7 @@ class GitHubManager:
             description: Repository description
             private: Whether to make repo private (default: False/public)
             domain: Research domain (optional, helps with naming)
-            provider: AI provider (claude, gemini, codex)
+            provider: AI provider (claude, codex, agy)
             no_hash: If True, skip random hash in repo name (use when only one person runs the idea)
             hypothesis: Research hypothesis (fallback for naming when the title is unusable)
             auto_init: Whether GitHub should create an initial commit. Disable when
@@ -604,7 +604,7 @@ class GitHubManager:
             title: Research title (from idea.yaml; the primary source)
             domain: Research domain (fallback if title yields no slug)
             idea_id: Last-resort identifier when no field is usable
-            provider: AI provider (claude, gemini, codex)
+            provider: AI provider (claude, codex, agy)
             no_hash: If True, skip the random hash suffix (single-runner ideas)
             hypothesis: Research hypothesis (fallback between title and domain)
             model: Model the provider runs; appended after the provider when given

@@ -16,6 +16,7 @@ from core.research_environment import RESEARCH_VENV_RELATIVE_ROOT
 _BUILTIN_RUNTIME_PRIVATE_ROOTS = {
     ".claude",
     ".codex",
+    ".agents",
     ".gemini",
     ".git",
     ".neurico",

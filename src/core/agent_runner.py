@@ -41,6 +41,8 @@ from core.compute_backend import attach_runtime_compute_backend
 from core.agent_cli import (
     build_agent_command,
     build_agent_environment,
+    check_scribe_provider,
+    encode_agent_prompt,
 )
 from core.security import remove_github_credentials, sanitize_text
 from core.hitl_util import utc_now
@@ -145,7 +147,6 @@ def _build_agent_command(
         provider,
         full_permissions=full_permissions,
         use_scribe=use_scribe,
-        gemini_skip_trust=False,
     )
 
 
@@ -163,7 +164,7 @@ def _run_cli_agent(
 
     This is the common execution pattern shared by all agents.
     """
-    env = build_agent_environment("gemini" if "gemini" in cmd else "", env_extra)
+    env = build_agent_environment("", env_extra)
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -184,7 +185,7 @@ def _run_cli_agent(
         tracker.mark_running(process.pid)
 
         # Send prompt via stdin
-        process.stdin.write(prompt)
+        process.stdin.write(encode_agent_prompt(cmd, prompt))
         process.stdin.close()
 
         # Stream output
@@ -346,7 +347,7 @@ def run_prebuilt_cli_agent(
                 tracker.mark_running(process.pid)
 
             if process.stdin is not None:
-                process.stdin.write(prompt)
+                process.stdin.write(encode_agent_prompt(command_argv, prompt))
                 process.stdin.close()
 
             output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -769,7 +770,7 @@ def run_agent(
         agent_name: One of: resource_finder, experiment_runner, paper_writer, comment_handler
         idea: Full idea specification (parsed YAML dict)
         work_dir: Workspace directory for the research
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         run_id: Unique identifier for this invocation
         **kwargs: Additional agent-specific arguments (paper_style, use_scribe, etc.)
 
@@ -810,7 +811,7 @@ def main():
     parser.add_argument(
         "--provider",
         default="claude",
-        choices=["claude", "codex", "gemini"],
+        choices=["claude", "codex", "agy"],
         help="AI provider (default: claude)",
     )
     parser.add_argument(
@@ -840,6 +841,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        check_scribe_provider(args.provider, args.use_scribe and args.agent == "experiment_runner")
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # Load idea spec
     import yaml

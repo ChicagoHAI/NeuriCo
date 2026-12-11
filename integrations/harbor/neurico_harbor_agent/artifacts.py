@@ -144,6 +144,7 @@ _HIDDEN_EVALUATION_PREFIXES = (
 )
 _PROVIDER_HOME_DIR_NAMES = frozenset(
     {
+        ".agents",
         ".aws",
         ".azure",
         ".claude",

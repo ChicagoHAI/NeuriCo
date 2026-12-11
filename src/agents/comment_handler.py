@@ -1,7 +1,7 @@
 """
 Comment Handler Agent
 
-This module launches a CLI agent (Claude Code, Codex, or Gemini) to make targeted
+This module launches a CLI agent (Claude Code, Codex, or agy) to make targeted
 improvements to existing research workspaces based on user comments/feedback.
 
 Unlike the full research pipeline (resource finder + experiment runner), this mode:
@@ -168,7 +168,7 @@ def run_comment_handler(
     Args:
         idea: Full idea specification with comments
         work_dir: Working directory (existing workspace)
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         templates_dir: Path to templates directory (auto-detected if None)
         timeout: Maximum execution time in seconds (default: 30 min)
         full_permissions: Allow full permissions to CLI agents (default: True)

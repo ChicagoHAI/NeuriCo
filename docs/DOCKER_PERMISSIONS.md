@@ -8,7 +8,7 @@ This document explains how NeuriCo handles file permissions between the host mac
 
 ## The Core Problem
 
-NeuriCo runs AI agents (Claude Code, Codex, Gemini) inside Docker containers. The container has a built-in user `neurico` with **uid 1000**. On many machines (especially shared servers), the host user has a different uid (e.g., 19173). When host directories are bind-mounted into the container, the container user cannot read or write files owned by a different uid if permissions are restrictive (e.g., `600` = owner-only).
+NeuriCo runs AI agents (Claude Code, Codex, agy) inside Docker containers. The container has a built-in user `neurico` with **uid 1000**. On many machines (especially shared servers), the host user has a different uid (e.g., 19173). When host directories are bind-mounted into the container, the container user cannot read or write files owned by a different uid if permissions are restrictive (e.g., `600` = owner-only).
 
 This causes:
 - **Claude Code hanging on startup** — it silently hangs when it can't read `~/.claude/.credentials.json`
@@ -38,7 +38,7 @@ ensure_directories() {
     # Workspace may be outside PROJECT_ROOT
     chmod -R a+rwX "$workspace_dir" 2>/dev/null || true
 
-    # CLI credential dirs (OAuth tokens for Claude/Codex/Gemini)
+    # CLI credential dirs (OAuth tokens for Claude/Codex/agy)
     chmod -R a+rwX "$HOME/.claude" "$HOME/.codex" "$HOME/.gemini" 2>/dev/null || true
 
     # Lock down .env (contains raw API keys)
@@ -119,6 +119,13 @@ Two login paths exist:
 2. **Setup wizard** (`setup_login_provider()`) — mounts credentials at `/tmp/.claude` with `CLAUDE_CONFIG_DIR` env var
 
 Both set `NEURICO_LOGIN_ONLY=1` to skip paper-finder startup for faster login.
+
+agy counts as logged in only when `~/.gemini/antigravity-cli/antigravity-oauth-token`
+exists; other files in `~/.gemini` (for example legacy Gemini CLI settings) do
+not count. On macOS, agy may store its host login in Keychain, which the
+container cannot read, so macOS users sign in inside the container with
+`./neurico login agy` (run `agy` in the shell it opens), which writes the token
+file to the mounted `~/.gemini`.
 
 ## Docker-compose vs run.sh
 

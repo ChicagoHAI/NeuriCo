@@ -29,6 +29,7 @@ from core.autoresearch_common import (
 from core.hitl_util import atomic_write_json, utc_now
 from core.hitl_paths import HITL_RELATIVE_ROOT
 from core.research_environment import WORKSPACE_MODE_STATE_RELATIVE_PATH
+from core.workspace_skills import managed_skill_paths
 from core.whiteboard import (
     Whiteboard,
     clear_current_attempt_marker,
@@ -62,7 +63,9 @@ AUTORESEARCH_LOG_PATTERNS = (
 )
 AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
-AGENT_LOCAL_PATTERNS = (".claude/", ".gemini/", ".codex/")
+# .gemini/ held the retired Gemini CLI provider's workspace files; existing
+# workspaces may still have it, so it stays excluded alongside .agents/.
+AGENT_LOCAL_PATTERNS = (".claude/", ".agents/", ".gemini/", ".codex/")
 PRIVATE_RUNTIME_PATTERNS = (
     f"{HITL_RELATIVE_ROOT.as_posix()}/",
     ".neurico/hitl-artifacts/",
@@ -440,6 +443,8 @@ class CheckpointManager:
     def _checkpoint_excludes_present_or_tracked(self) -> Iterable[str]:
         seen = set()
         for pattern in CHECKPOINT_EXCLUDE_PATTERNS:
+            if pattern in AGENT_LOCAL_PATTERNS:
+                continue
             if pattern.endswith("/"):
                 root = self.work_dir / pattern.rstrip("/")
                 if root.exists():
@@ -451,16 +456,55 @@ class CheckpointManager:
             if (self.work_dir / pattern).exists():
                 seen.add(pattern)
 
+        non_agent_patterns = [
+            pattern for pattern in CHECKPOINT_EXCLUDE_PATTERNS
+            if pattern not in AGENT_LOCAL_PATTERNS
+        ]
         if self.has_commits:
             try:
-                tracked = self.repo.git.ls_files(*CHECKPOINT_EXCLUDE_PATTERNS)
+                tracked = self.repo.git.ls_files(*non_agent_patterns)
                 for line in tracked.splitlines():
                     if line.strip():
                         seen.add(line.strip())
             except GitCommandError:
                 pass
 
+        seen.update(self._agent_local_paths_to_unstage())
         return sorted(seen)
+
+    def _agent_local_paths_to_unstage(self) -> Iterable[str]:
+        """Provider-local paths to keep out of the checkpoint index.
+
+        Untracked provider-local files are already ignored through
+        .git/info/exclude. Files the user committed under these directories
+        (for example their own skill in .agents/skills/) stay tracked, so a
+        checkpoint never records them as deleted. Only the skill copies
+        NeuriCo itself installed, and anything staged that is not in HEAD,
+        are removed from the index.
+        """
+        roots = [pattern.rstrip("/") for pattern in AGENT_LOCAL_PATTERNS]
+        head_tracked: set[str] = set()
+        if self.has_commits:
+            try:
+                listing = self.repo.git.ls_tree("-r", "--name-only", "HEAD", "--", *roots)
+                head_tracked = {line for line in listing.splitlines() if line}
+            except GitCommandError:
+                pass
+        try:
+            staged = {
+                line
+                for line in self.repo.git.ls_files("--", *roots).splitlines()
+                if line
+            }
+        except GitCommandError:
+            staged = set()
+
+        managed = managed_skill_paths(
+            self.work_dir, [f"{root}/skills" for root in roots]
+        )
+        unstage = {path for path in staged if path not in head_tracked}
+        unstage.update(path for path in head_tracked | staged if path in managed)
+        return unstage
 
     def _has_staged_changes(self) -> bool:
         try:
