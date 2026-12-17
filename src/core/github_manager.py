@@ -41,6 +41,11 @@ except ImportError:
 
 from .config_loader import ConfigLoader
 
+# Publishable outputs that AutoResearch lists in .git/info/exclude so they stay
+# out of its checkpoint commits. A publish must still include them, so
+# commit_and_push stages them past that exclude file (.gitignore still applies).
+PUBLISH_DESPITE_CHECKPOINT_EXCLUDE = ("paper", "paper_draft")
+
 # Largest file pushed to GitHub; the same boundary bounds the secret scanners.
 MAX_FILE_SIZE = MAX_PUBLISH_BYTES
 
@@ -356,6 +361,7 @@ class GitHubManager:
 
             # Add all files
             repo.git.add(A=True)
+            self._stage_checkpoint_excluded_outputs(repo)
 
             # Redact API key values in every staged text file, not only logs:
             # agents can write a key into code, notes or result files.
@@ -381,16 +387,20 @@ class GitHubManager:
                 print(f"   ⚠️  {len(large_files)} file(s) excluded from commit due to the {MAX_FILE_SIZE // (1024 * 1024)}MB file size limit.")
                 print(f"      These files remain in your local workspace but are not pushed to GitHub.")
 
-            # Check if there are changes to commit. HITL checkpoints may have
-            # already committed the complete workspace, but that existing HEAD
-            # still needs to reach its external storage remote.
+            # Check if there are changes to commit. HITL and AutoResearch
+            # checkpoints may have already committed the complete workspace,
+            # but that existing HEAD still needs to reach its remote.
             has_changes = repo.is_dirty(untracked_files=True)
             if has_changes:
                 # Commit
                 repo.index.commit(commit_message)
                 print(f"   ✓ Committed: {commit_message}")
 
-            if has_changes or push_if_clean:
+            unpushed = not has_changes and self._has_unpushed_commits(repo, branch)
+            if unpushed:
+                print("   ℹ️  No new changes; pushing existing unpushed commits")
+
+            if has_changes or push_if_clean or unpushed:
                 # Configure remote with authentication
                 origin = repo.remote('origin')
                 origin_url = list(repo.remote('origin').urls)[0]
@@ -440,6 +450,48 @@ class GitHubManager:
 
         except GitCommandError as e:
             raise RuntimeError(f"Failed to commit and push: {e}")
+
+    @staticmethod
+    def _stage_checkpoint_excluded_outputs(repo: 'Repo') -> None:
+        """Stage publishable outputs hidden only by .git/info/exclude.
+
+        ``git add -A`` honors .git/info/exclude, where AutoResearch lists the
+        paper directories to keep them out of checkpoints, so the paper would
+        never be published. List their untracked files using only .gitignore
+        rules, so build files the workspace ignores stay out, and force-add
+        them. Redaction and the size limit run on them afterward as usual.
+        """
+        root = Path(repo.working_tree_dir)
+        paths = [p for p in PUBLISH_DESPITE_CHECKPOINT_EXCLUDE if (root / p).is_dir()]
+        if not paths:
+            return
+        untracked = [
+            f for f in repo.git.ls_files(
+                "--others", "--exclude-per-directory=.gitignore", "-z", "--", *paths
+            ).split("\0") if f
+        ]
+        if untracked:
+            repo.git.add("--force", "--", *untracked)
+
+    @staticmethod
+    def _has_unpushed_commits(repo: 'Repo', branch: str) -> bool:
+        """Whether HEAD has commits that origin's ``branch`` does not.
+
+        Uses the remote-tracking ref, which a successful push updates. A
+        missing ref (nothing pushed yet, or no origin) counts as unpushed
+        when there is any commit and an origin to push to.
+        """
+        try:
+            repo.head.commit
+            repo.remote("origin")
+        except (ValueError, IndexError):
+            return False
+        tracking = f"refs/remotes/origin/{branch}"
+        try:
+            repo.git.rev_parse("--verify", "--quiet", tracking)
+        except GitCommandError:
+            return True
+        return int(repo.git.rev_list("--count", f"{tracking}..HEAD")) > 0
 
     def _unstage_large_files(self, repo: 'Repo', repo_path: Path) -> list:
         """
