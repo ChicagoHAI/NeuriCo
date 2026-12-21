@@ -574,6 +574,7 @@ def run_resource_finder(
     prompt = generate_resource_finder_prompt(
         idea,
         templates_dir,
+        provider=provider,
         workspace_mode=read_workspace_mode(work_dir).value,
     )
 

@@ -1871,6 +1871,9 @@ https://github.com/ChicagoHAI/neurico
         if skills_src.exists():
             for provider_root in provider_skill_roots:
                 skills_dst = work_dir / provider_root / "skills"
+                if skills_dst.parent.is_symlink() or skills_dst.is_symlink():
+                    print(f"   Skipped linked skills directory: {skills_dst}")
+                    continue
                 skills_dst.mkdir(parents=True, exist_ok=True)
                 copied = 0
                 skipped = []
@@ -1882,7 +1885,7 @@ https://github.com/ChicagoHAI/neurico
                     if is_compute_skill and skill_dir.name not in selected_compute_skills:
                         # Only a copy NeuriCo made is removed; a user's
                         # same-named skill stays untouched.
-                        remove_managed_skill(dst_skill_dir, skill_dir, render)
+                        remove_managed_skill(dst_skill_dir)
                         continue
 
                     if install_managed_skill(skill_dir, dst_skill_dir, render):

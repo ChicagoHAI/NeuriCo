@@ -89,23 +89,45 @@ def test_unselected_compute_skill_removes_only_neurico_copy(tmp_path):
     assert (user_slurm / "SKILL.md").read_text(encoding="utf-8") == "my cluster notes\n"
 
 
-def test_unmarked_copy_identical_to_bundled_skill_is_adopted(tmp_path, capsys):
+def test_unmarked_copy_identical_to_bundled_skill_stays_user_owned(tmp_path, capsys):
     project_root = _bundled_skills(tmp_path)
     work_dir = tmp_path / "workspace"
-    legacy = work_dir / ".claude" / "skills" / "data-analysis"
+    legacy = work_dir / ".agents" / "skills" / "data-analysis"
     (legacy / "scripts").mkdir(parents=True)
     (legacy / "SKILL.md").write_text("Run .venv/bin/python analysis.py\n", encoding="utf-8")
     (legacy / "scripts" / "helper.py").write_text("print(1)\n")
 
+    _git(work_dir, "init", "-q")
+    _git(work_dir, "config", "user.name", "Test")
+    _git(work_dir, "config", "user.email", "test@example.invalid")
+    _git(work_dir, "add", "-A")
+    _git(work_dir, "commit", "-q", "-m", "user baseline")
     runner = _make_runner(project_root)
     runner._copy_workspace_resources(work_dir)
-    assert "Skipped" not in capsys.readouterr().out
+    assert "Skipped" in capsys.readouterr().out
 
     source = project_root / "templates" / "skills" / "data-analysis" / "SKILL.md"
     source.write_text("v2\n", encoding="utf-8")
     runner._copy_workspace_resources(work_dir)
+    (work_dir / "main.py").write_text("pass\n")
+    checkpoint = CheckpointManager(work_dir).create_checkpoint("update")
+    tracked = f"{checkpoint.sha}:.agents/skills/data-analysis/SKILL.md"
+    assert _git(work_dir, "show", tracked) == "Run .venv/bin/python analysis.py\n"
 
-    assert (legacy / "SKILL.md").read_text(encoding="utf-8") == "v2\n"
+
+def test_refresh_preserves_local_edits_and_new_name_collisions(tmp_path):
+    project = _bundled_skills(tmp_path)
+    work = tmp_path / "workspace"
+    runner = _make_runner(project)
+    runner._copy_workspace_resources(work)
+    dest = work / ".agents/skills/data-analysis"
+    (dest / "SKILL.md").write_text("my edits")
+    (dest / "notes.txt").write_text("personal notes")
+    (project / "templates/skills/data-analysis/notes.txt").write_text("bundle notes")
+    for _ in range(2):
+        runner._copy_workspace_resources(work)
+        assert (dest / "SKILL.md").read_text() == "my edits"
+        assert (dest / "notes.txt").read_text() == "personal notes"
 
 
 def _git(work_dir: Path, *args: str) -> str:
@@ -153,9 +175,15 @@ def test_checkpoint_drops_tracked_neurico_skill_copies(tmp_path):
     _git(work_dir, "config", "user.email", "test@example.invalid")
     (work_dir / "main.py").write_text("print('v1')\n", encoding="utf-8")
     _make_runner(project_root)._copy_workspace_resources(work_dir)
+    # Even an explicitly staged local skill with a quoted Git path stays local.
+    local = work_dir / ".agents/skills/本地/SKILL.md"
+    local.parent.mkdir()
+    local.write_text("personal")
     # A legacy run committed NeuriCo's skill copy before checkpoint excludes.
     _git(work_dir, "add", "-A")
+    _git(work_dir, "reset", "--", str(local))
     _git(work_dir, "commit", "-q", "-m", "legacy commit with skill copies")
+    _git(work_dir, "add", "-f", str(local))
 
     manager = CheckpointManager(work_dir)
     (work_dir / "main.py").write_text("print('v2')\n", encoding="utf-8")

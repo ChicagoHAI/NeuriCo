@@ -485,19 +485,10 @@ class CheckpointManager:
         roots = [pattern.rstrip("/") for pattern in AGENT_LOCAL_PATTERNS]
         head_tracked: set[str] = set()
         if self.has_commits:
-            try:
-                listing = self.repo.git.ls_tree("-r", "--name-only", "HEAD", "--", *roots)
-                head_tracked = {line for line in listing.splitlines() if line}
-            except GitCommandError:
-                pass
-        try:
-            staged = {
-                line
-                for line in self.repo.git.ls_files("--", *roots).splitlines()
-                if line
-            }
-        except GitCommandError:
-            staged = set()
+            # A failed lookup cannot safely be interpreted as an empty HEAD.
+            listing = self.repo.git.ls_tree("-rz", "--name-only", "HEAD", "--", *roots)
+            head_tracked = set(filter(None, listing.split("\0")))
+        staged = set(filter(None, self.repo.git.ls_files("-z", "--", *roots).split("\0")))
 
         managed = managed_skill_paths(
             self.work_dir, [f"{root}/skills" for root in roots]

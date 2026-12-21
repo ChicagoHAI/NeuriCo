@@ -19,6 +19,7 @@ commits while leaving the user's own git-tracked skills in place.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -35,7 +36,7 @@ def managed_skill_files(skill_dir: Path) -> Optional[Set[str]]:
     or foreign marker means the folder is treated as the user's.
     """
     marker = Path(skill_dir) / MANAGED_SKILL_MARKER
-    if not marker.is_file():
+    if marker.is_symlink() or not marker.is_file():
         return None
     try:
         payload = json.loads(marker.read_text(encoding="utf-8"))
@@ -46,7 +47,32 @@ def managed_skill_files(skill_dir: Path) -> Optional[Set[str]]:
     files = payload.get("files")
     if not isinstance(files, list):
         return None
-    return {entry for entry in files if isinstance(entry, str) and _is_safe_relative(entry)}
+    hashes = payload.get("sha256", {})
+    if not isinstance(hashes, dict):
+        return None
+    owned = set()
+    for entry in files:
+        if not isinstance(entry, str) or not _is_safe_relative(entry):
+            return None
+        target = skill_dir / entry
+        if _linked_path(skill_dir, target):
+            continue
+        # A local edit transfers ownership to the user. Older markers only
+        # recorded filenames, so retain their existing meaning until refresh.
+        if entry in hashes and target.is_file():
+            if hashlib.sha256(target.read_bytes()).hexdigest() != hashes[entry]:
+                continue
+        owned.add(entry)
+    return owned
+
+
+def _linked_path(base: Path, target: Path) -> bool:
+    current = base
+    for part in target.relative_to(base).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 def install_managed_skill(
@@ -69,62 +95,54 @@ def install_managed_skill(
             else None
         )
         if managed is None:
-            if not _matches_rendered_source(source_dir, destination_dir, render):
-                return False
-            # An unmarked copy identical to what NeuriCo would write is a copy
-            # made before markers existed; adopt it so reruns keep refreshing it.
-            managed = set(_source_files(source_dir))
+            return False
         previous_files = managed
 
     source_files = _source_files(source_dir)
     _remove_files(destination_dir, previous_files - set(source_files))
 
     destination_dir.mkdir(parents=True, exist_ok=True)
+    installed = {}
     for relative in source_files:
         source = source_dir / relative
         target = destination_dir / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_symlink() or target.is_dir():
-            # Never follow or replace something unexpected at a managed path.
+        if _linked_path(destination_dir, target) or target.is_dir():
             continue
+        if target.exists() and relative not in previous_files:
+            # The user may have added a file later introduced by the bundle.
+            continue
+        if any(p.is_file() for p in target.parents if destination_dir in p.parents):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
         try:
             text = target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        rendered = render(text)
-        if rendered != text:
-            target.write_text(rendered, encoding="utf-8")
+        except UnicodeDecodeError:
+            pass
+        else:
+            rendered = render(text)
+            if rendered != text:
+                target.write_text(rendered, encoding="utf-8")
+        installed[relative] = hashlib.sha256(target.read_bytes()).hexdigest()
 
     (destination_dir / MANAGED_SKILL_MARKER).write_text(
-        json.dumps({"managed_by": _MARKER_OWNER, "files": source_files}, indent=2) + "\n",
+        json.dumps(
+            {"managed_by": _MARKER_OWNER, "files": list(installed), "sha256": installed},
+            indent=2,
+        ) + "\n",
         encoding="utf-8",
     )
     return True
 
 
-def remove_managed_skill(
-    skill_dir: Path,
-    source_dir: Optional[Path] = None,
-    render: Optional[Callable[[str], str]] = None,
-) -> bool:
-    """Remove NeuriCo's files from ``skill_dir``; never touch a user's folder.
-
-    Returns True when the folder was NeuriCo's. Files the user added inside a
-    managed folder are kept (and so is the folder, if anything remains). With
-    ``source_dir`` and ``render``, an unmarked folder identical to the rendered
-    bundled skill (a copy made before markers existed) is also removed.
-    """
+def remove_managed_skill(skill_dir: Path) -> bool:
+    """Remove only files still owned by NeuriCo, leaving user files intact."""
     skill_dir = Path(skill_dir)
     if skill_dir.is_symlink() or not skill_dir.is_dir():
         return False
     managed = managed_skill_files(skill_dir)
     if managed is None:
-        if source_dir is None or render is None:
-            return False
-        if not _matches_rendered_source(Path(source_dir), skill_dir, render):
-            return False
-        managed = set(_source_files(Path(source_dir)))
+        return False
     _remove_files(skill_dir, managed | {MANAGED_SKILL_MARKER})
     try:
         skill_dir.rmdir()
@@ -143,7 +161,7 @@ def managed_skill_paths(work_dir: Path, skill_roots: Iterable[str]) -> Set[str]:
     paths: Set[str] = set()
     for root in skill_roots:
         skills_dir = work_dir / root
-        if skills_dir.is_symlink() or not skills_dir.is_dir():
+        if _linked_path(work_dir, skills_dir) or not skills_dir.is_dir():
             continue
         for skill_dir in skills_dir.iterdir():
             if skill_dir.is_symlink() or not skill_dir.is_dir():
@@ -162,33 +180,6 @@ def _source_files(source_dir: Path) -> list[str]:
         for path in source_dir.rglob("*")
         if path.is_file() and path.name != MANAGED_SKILL_MARKER
     )
-
-
-def _matches_rendered_source(
-    source_dir: Path, destination_dir: Path, render: Callable[[str], str]
-) -> bool:
-    """Whether ``destination_dir`` holds exactly what NeuriCo would copy there."""
-    if destination_dir.is_symlink() or not destination_dir.is_dir():
-        return False
-    destination_entries = list(destination_dir.rglob("*"))
-    if any(path.is_symlink() for path in destination_entries):
-        return False
-    destination_files = sorted(
-        path.relative_to(destination_dir).as_posix()
-        for path in destination_entries
-        if path.is_file()
-    )
-    if destination_files != _source_files(source_dir):
-        return False
-    for relative in destination_files:
-        source_bytes = (source_dir / relative).read_bytes()
-        try:
-            expected = render(source_bytes.decode("utf-8")).encode("utf-8")
-        except UnicodeDecodeError:
-            expected = source_bytes
-        if (destination_dir / relative).read_bytes() != expected:
-            return False
-    return True
 
 
 def _remove_files(base: Path, relatives: Iterable[str]) -> None:
@@ -210,4 +201,4 @@ def _remove_files(base: Path, relatives: Iterable[str]) -> None:
 
 def _is_safe_relative(relative: str) -> bool:
     path = Path(relative)
-    return bool(relative) and not path.is_absolute() and ".." not in path.parts
+    return bool(path.parts) and not path.is_absolute() and ".." not in path.parts
