@@ -119,7 +119,7 @@ Key fields in the reference schema:
 
 ```bash
 uv add --project {{ research_env_dir }} matplotlib numpy   # once, if not installed
-{{ research_python_path }} .claude/skills/scientific-figures/scripts/plot_figure.py path/to/data.json --out path/to/output_stem
+{{ research_python_path }} {{ skill_root }}/scientific-figures/scripts/plot_figure.py path/to/data.json --out path/to/output_stem
 ```
 
 Example inputs for every supported plot type are in `examples/data/` next to this file.
@@ -128,7 +128,7 @@ You are free to write custom **Matplotlib or Seaborn** plotting scripts instead 
 
 ## Using This Skill in NeuriCo
 
-In NeuriCo, the skill lives at `.claude/skills/scientific-figures/` (also copied to the other providers' skill directories). Use it for every data figure: plots in `REPORT.md` and, above all, figures in `paper_draft/`.
+In NeuriCo, the skill lives at `{{ skill_root }}/scientific-figures/`. Use it for every data figure: plots in `REPORT.md` and, above all, figures in `paper_draft/`.
 
 ### Paper figure workflow
 
@@ -168,4 +168,4 @@ Before delivering any figure, open and inspect the rendered PNG at its intended 
 
 ## Source
 
-Adapted from the ChicagoHAI visualizer (https://github.com/ChicagoHAI/visualizer, commit 5e0a892). The style rules, `scripts/plot_figure.py`, `scripts/render_all.py`, `schema/figure.schema.json`, and `examples/data/` are copied from there unchanged; NeuriCo-specific usage is in "Using This Skill in NeuriCo". Update them from upstream rather than diverging locally.
+Adapted from [ChicagoHAI/visualizer](https://github.com/ChicagoHAI/visualizer/tree/5e0a892). NeuriCo adds workspace-specific commands, uncertainty validation, asymmetric bar error bars, and `_source` metadata. When syncing upstream changes, preserve these additions and run `tests/test_scientific_figures_skill.py`.

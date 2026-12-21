@@ -192,7 +192,10 @@ def _copy_paper_writing_templates(work_dir: Path):
         print(f"   Warning: Paper writing directory {paper_writing_src} not found")
 
 
-PAPER_WRITER_SKILLS = ("paper-writer", "scientific-figures")
+PAPER_WRITER_SKILLS = {
+    "paper-writer": ("SKILL.md",),
+    "scientific-figures": ("SKILL.md", "scripts/plot_figure.py", "schema/figure.schema.json"),
+}
 
 
 def _ensure_paper_writer_skills(work_dir: Path, provider: str):
@@ -207,11 +210,22 @@ def _ensure_paper_writer_skills(work_dir: Path, provider: str):
         work_dir: Workspace directory
         provider: AI provider whose skills directory the prompt points at
     """
+    from core.agent_cli import provider_skill_root
     from core.workspace_skills import ensure_workspace_skills
 
     copied = ensure_workspace_skills(work_dir, provider, PAPER_WRITER_SKILLS)
     if copied:
         print(f"   Copied missing skills to workspace: {', '.join(copied)}")
+
+    skill_root = work_dir / provider_skill_root(provider)
+    for name, files in PAPER_WRITER_SKILLS.items():
+        for filename in files:
+            path = skill_root / name / filename
+            if not path.is_file():
+                print(
+                    f"   Warning: Missing paper writer resource {path}. "
+                    "Check the workspace skill before using it."
+                )
 
 
 def run_paper_writer(

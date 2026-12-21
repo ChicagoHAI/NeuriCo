@@ -17,7 +17,7 @@ DOMAINS = ["general", "finance", "mathematics", "mathematics_lean"]
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
-@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
 def test_paper_writer_prompt_points_to_figure_skill(tmp_path, provider, domain):
     (tmp_path / "REPORT.md").write_text("# Report\n", encoding="utf-8")
     prompt = PromptGenerator().generate_paper_writer_prompt(
@@ -28,11 +28,33 @@ def test_paper_writer_prompt_points_to_figure_skill(tmp_path, provider, domain):
     assert "paper_draft/figures/data/" in prompt
 
 
-def test_paper_writer_skill_references_figure_skill():
-    text = (REPO_ROOT / "templates" / "skills" / "paper-writer" / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
-    assert ".claude/skills/scientific-figures/SKILL.md" in text
+@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
+def test_installed_plot_instructions_use_provider_paths(tmp_path, provider):
+    from agents.paper_writer import _ensure_paper_writer_skills
+
+    _ensure_paper_writer_skills(tmp_path, provider)
+    root = Path(f".{provider}/skills")
+    figures = root / "scientific-figures"
+    writer = (tmp_path / root / "paper-writer/SKILL.md").read_text(encoding="utf-8")
+    instructions = (tmp_path / figures / "SKILL.md").read_text(encoding="utf-8")
+    assert (figures / "SKILL.md").as_posix() in writer
+    command = next(line for line in instructions.splitlines() if "plot_figure.py path/to/" in line)
+    assert command.split()[1] == (figures / "scripts/plot_figure.py").as_posix()
+    assert (tmp_path / command.split()[1]).is_file()
+
+
+def test_incomplete_skill_warns_and_preserves_edits(tmp_path, capsys):
+    from agents.paper_writer import _ensure_paper_writer_skills
+
+    skill = tmp_path / ".codex/skills/scientific-figures"
+    skill.mkdir(parents=True)
+    notes = skill / "SKILL.md"
+    notes.write_text("custom instructions", encoding="utf-8")
+    _ensure_paper_writer_skills(tmp_path, "codex")
+    output = capsys.readouterr().out
+    assert str(skill / "scripts/plot_figure.py") in output
+    assert str(skill / "schema/figure.schema.json") in output
+    assert notes.read_text(encoding="utf-8") == "custom instructions"
 
 
 def _load_plot_figure():
@@ -192,3 +214,13 @@ def test_standalone_paper_writer_adds_missing_figure_skill(tmp_path, monkeypatch
     assert seen["script"] and seen["schema"]
     assert "{{ research_python_path }}" not in seen["skill_md"]
     assert custom_skill.read_text(encoding="utf-8") == "user-edited paper-writer skill\n"
+
+
+def test_dotted_figure_names_produce_distinct_files(tmp_path):
+    plot_figure = _load_plot_figure()
+    example = SKILL_DIR / "examples/data/bar_plot.json"
+    for name in ("accuracy.v1", "accuracy.v2"):
+        pdf, png = plot_figure.render_figure(example, tmp_path / name, dpi=72)
+        assert pdf.name == f"{name}.pdf"
+        assert png.name == f"{name}.png"
+    assert len(list(tmp_path.glob("accuracy.*"))) == 4

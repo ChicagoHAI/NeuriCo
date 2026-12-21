@@ -16,8 +16,12 @@ from core.research_environment import (
 SKILLS_SOURCE_DIR = Path(__file__).resolve().parents[2] / "templates" / "skills"
 
 
-def copy_skill(skill_src: Path, skill_dst: Path, workspace_mode: WorkspaceMode | str | None) -> None:
-    """Replace ``skill_dst`` with a copy of ``skill_src`` with placeholders rendered."""
+def copy_skill(
+    skill_src: Path, work_dir: Path, provider: str, workspace_mode: WorkspaceMode | str | None
+) -> None:
+    """Install a bundled skill with workspace and provider paths rendered."""
+    skill_root = provider_skill_root(provider)
+    skill_dst = work_dir / skill_root / skill_src.name
     if skill_dst.exists():
         shutil.rmtree(skill_dst)
     shutil.copytree(skill_src, skill_dst)
@@ -29,6 +33,7 @@ def copy_skill(skill_src: Path, skill_dst: Path, workspace_mode: WorkspaceMode |
         except (OSError, UnicodeDecodeError):
             continue
         rendered_text = render_research_environment_placeholders(source_text, workspace_mode)
+        rendered_text = rendered_text.replace("{{ skill_root }}", skill_root)
         if rendered_text != source_text:
             copied_path.write_text(rendered_text, encoding="utf-8")
 
@@ -56,6 +61,6 @@ def ensure_workspace_skills(
         if workspace_mode is None:
             workspace_mode = read_workspace_mode(work_dir)
         skills_dst.mkdir(parents=True, exist_ok=True)
-        copy_skill(src, dst, workspace_mode)
+        copy_skill(src, work_dir, provider, workspace_mode)
         copied.append(name)
     return copied

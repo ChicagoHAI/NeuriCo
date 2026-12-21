@@ -380,8 +380,8 @@ def render_figure(
 
         fig.tight_layout()
 
-        pdf_path = out_stem.with_suffix(".pdf")
-        png_path = out_stem.with_suffix(".png")
+        pdf_path = Path(f"{out_stem}.pdf")
+        png_path = Path(f"{out_stem}.png")
 
         fig.savefig(pdf_path, bbox_inches="tight", pad_inches=0.08)
         fig.savefig(png_path, dpi=dpi, bbox_inches="tight", pad_inches=0.08)

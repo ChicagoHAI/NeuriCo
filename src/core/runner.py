@@ -44,7 +44,7 @@ from core.agent_cli import (
     MODEL_ENV_VAR,
     build_agent_command,
     build_agent_environment,
-    provider_workspace_root,
+    provider_skill_root,
 )
 from core.security import sanitize_text
 from core.compute_backend import (
@@ -1835,10 +1835,6 @@ https://github.com/ChicagoHAI/neurico
         import shutil
 
         skills_src = self.project_root / "templates" / "skills"
-        provider_skill_roots = [
-            provider_workspace_root(provider)
-            for provider in ("claude", "gemini", "codex")
-        ]
         compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm"}
         backend_skill_names = {
             "local": set(),
@@ -1849,8 +1845,9 @@ https://github.com/ChicagoHAI/neurico
         workspace_mode = read_workspace_mode(work_dir)
 
         if skills_src.exists():
-            for provider_root in provider_skill_roots:
-                skills_dst = work_dir / provider_root / "skills"
+            for provider in ("claude", "gemini", "codex"):
+                skill_root = provider_skill_root(provider)
+                skills_dst = work_dir / skill_root
                 skills_dst.mkdir(parents=True, exist_ok=True)
                 copied = 0
                 for skill_dir in skills_src.iterdir():
@@ -1863,9 +1860,9 @@ https://github.com/ChicagoHAI/neurico
                             shutil.rmtree(stale_skill_dir)
                         continue
 
-                    copy_skill(skill_dir, skills_dst / skill_dir.name, workspace_mode)
+                    copy_skill(skill_dir, work_dir, provider, workspace_mode)
                     copied += 1
-                print(f"   Copied {copied} skills to {provider_root}/skills/")
+                print(f"   Copied {copied} skills to {skill_root}/")
 
         # Add/merge .gitignore for research workspace
         self._setup_workspace_gitignore(work_dir)

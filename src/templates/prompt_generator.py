@@ -636,8 +636,9 @@ Location: {run_dir}
             usepackage_line = f"\\usepackage{{{package_name}}}"
 
         # Resolve provider-specific skill path
-        skill_path = f".{provider}/skills/paper-writer/SKILL.md"
-        figures_skill_path = f".{provider}/skills/scientific-figures/SKILL.md"
+        skill_root = provider_skill_root(provider)
+        skill_path = f"{skill_root}/paper-writer/SKILL.md"
+        figures_skill_path = f"{skill_root}/scientific-figures/SKILL.md"
 
         # Prepare variables
         variables = {

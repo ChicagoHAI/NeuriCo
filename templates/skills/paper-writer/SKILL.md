@@ -35,7 +35,7 @@ Guide for writing academic papers from experiment results using a two-stage proc
    - The example papers are in different research domains
    - Focus only on HOW things are formatted, not WHAT is written
 
-5. **Read the figure skill**: Read `.claude/skills/scientific-figures/SKILL.md` before making any data plot. It fixes the plot style (typography, Okabe-Ito colors, line styles and hatches, legends, PDF + PNG export) and gives the figure workflow used below.
+5. **Read the figure skill**: Read `{{ skill_root }}/scientific-figures/SKILL.md` before making any data plot. It fixes the plot style (typography, Okabe-Ito colors, line styles and hatches, legends, PDF + PNG export) and gives the figure workflow used below.
 
 6. **Set paper author**: Read `.neurico/idea.yaml` to find `idea.metadata.author`:
    - If `metadata.author` exists: use `<author name> and NeuriCo`
@@ -221,7 +221,7 @@ Ours & \textbf{82.1} {\scriptsize $\pm$ 0.2} & \textbf{79.4} {\scriptsize $\pm$ 
 
 ### Data Figures
 
-Make every plot with the `scientific-figures` skill (`.claude/skills/scientific-figures/SKILL.md`):
+Make every plot with the `scientific-figures` skill (`{{ skill_root }}/scientific-figures/SKILL.md`):
 
 1. Take the numbers from the experiment outputs (`results/`, logs, metrics files, `REPORT.md`). Never invent, estimate, or "clean up" values. If the data for a planned figure is missing, use a table or drop the figure instead.
 2. Save the figure data as `paper_draft/figures/data/<name>.json` and render it to `paper_draft/figures/<name>.pdf` and `<name>.png`, setting `figsize` for the figure's LaTeX placement.
@@ -295,7 +295,7 @@ These are the key conventions from our lab's writing style. See `templates/paper
 - Use `0.32\textwidth` for 3-column subfigures
 - Use `\input{figures/legend}` for shared legends
 - Self-contained captions that say what error bars or shaded bands show
-- Data plots follow `.claude/skills/scientific-figures/SKILL.md` (no in-figure titles, Okabe-Ito colors, PDF output)
+- Data plots follow `{{ skill_root }}/scientific-figures/SKILL.md` (no in-figure titles, Okabe-Ito colors, PDF output)
 
 **Contribution Lists:**
 ```latex
