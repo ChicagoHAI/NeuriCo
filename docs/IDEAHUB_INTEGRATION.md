@@ -61,7 +61,7 @@ both cases, review the YAML before spending substantial compute.
 | `--output PATH` | Write the converted YAML to a specific path |
 | `--submit` | Submit after conversion |
 | `--no-github` | Keep the submission and run local |
-| `--provider claude\|codex\|gemini` | Optionally include the provider in generated repository naming |
+| `--provider claude\|codex\|agy` | Optionally include the provider in generated repository naming |
 | `--private` | Create a private GitHub repository when GitHub is enabled |
 | `--no-hash` | Omit the random hash from a generated repository name |
 

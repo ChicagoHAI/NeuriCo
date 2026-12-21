@@ -16,7 +16,7 @@ tools:
         required: true
       provider:
         type: string
-        enum: [claude, codex, gemini]
+        enum: [claude, codex, agy]
         description: AI provider for the agent (default uses session provider)
         required: false
       paper_style:

@@ -1,7 +1,7 @@
 """
 Resource Finder Agent
 
-This module launches a CLI agent (Claude Code, Codex, or Gemini) to conduct
+This module launches a CLI agent (Claude Code, Codex, or agy) to conduct
 literature review, find and download papers, search for datasets, and gather
 all resources needed for research experimentation.
 
@@ -21,7 +21,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.security import sanitize_text
 from core.agent_runner import run_prebuilt_cli_agent
-from core.agent_cli import CLI_COMMANDS, build_agent_command, build_agent_environment
+from core.agent_cli import (
+    CLI_COMMANDS,
+    build_agent_command,
+    build_agent_environment,
+    encode_agent_prompt,
+)
 
 
 def generate_resource_finder_prompt(
@@ -99,7 +104,7 @@ def run_resource_finder(
     Args:
         idea: Full idea specification
         work_dir: Working directory for research
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         templates_dir: Path to templates directory (auto-detected if None)
         timeout: Maximum execution time in seconds (default: 45 min)
         full_permissions: Allow full permissions to CLI agents (default: True)
@@ -196,7 +201,7 @@ def run_resource_finder(
     start_time = time.time()
 
     try:
-        if completion_mode == "hitl_runtime":
+        if completion_mode == "hitl_runtime" or provider == "agy":
             # HITL workers can remain active while emitting output, so use the
             # shared deadline-aware runner instead of waiting on stdout EOF.
             launch = run_prebuilt_cli_agent(
@@ -208,7 +213,7 @@ def run_resource_finder(
                 env=env,
                 timeout=timeout,
                 provider=provider,
-                defer_provider_failure_to_runtime=True,
+                defer_provider_failure_to_runtime=completion_mode == "hitl_runtime",
             )
             return_code = launch["return_code"]
             if launch["timed_out"]:
@@ -232,12 +237,11 @@ def run_resource_finder(
                 )
 
                 # Send prompt
-                process.stdin.write(prompt)
+                process.stdin.write(encode_agent_prompt(provider, prompt))
                 process.stdin.close()
 
                 # Stream output to both log file and transcript file (sanitized for security)
                 # For Claude/Codex with JSON flags, the output IS the transcript
-                # For Gemini, the output is regular text but sessions are saved separately
                 for line in iter(process.stdout.readline, ""):
                     if line:
                         sanitized_line = sanitize_text(line)
@@ -254,7 +258,9 @@ def run_resource_finder(
         elapsed = time.time() - start_time
         print(f"⏱️  Resource finder completed in {elapsed:.1f}s ({elapsed/60:.1f} minutes)")
 
-        if return_code == 0:
+        if provider == "agy" and not launch["success"]:
+            print("Antigravity resource finder did not complete successfully.")
+        elif return_code == 0:
             print("✅ Agent execution completed successfully!")
         else:
             print(f"⚠️  Agent execution finished with return code: {return_code}")
@@ -266,7 +272,7 @@ def run_resource_finder(
             # Check for completion marker
             if completion_marker.exists():
                 print(f"✅ Completion marker found: {completion_marker}")
-                success = True
+                success = provider != "agy" or bool(launch["success"])
             else:
                 print(f"⚠️  Completion marker NOT found: {completion_marker}")
                 print("   Agent may not have finished all tasks.")

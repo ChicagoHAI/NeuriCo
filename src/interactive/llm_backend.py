@@ -15,6 +15,7 @@ from pathlib import Path
 import queue
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -35,6 +36,10 @@ class LLMResponse:
     text: str
     tool_calls: List[ToolCall] = field(default_factory=list)
     raw: Any = None
+
+
+class ProviderQuotaExhausted(RuntimeError):
+    """An explicit account quota rejection that an immediate retry cannot fix."""
 
 
 class McpInitializationError(RuntimeError):
@@ -67,7 +72,23 @@ class LLMBackend:
         with self._process_lock:
             process = self._active_process
         if process is not None:
-            self._terminate_process_group(process)
+            if self.backend == "agy_cli":
+                self._finish_agy_process(process)
+            else:
+                self._terminate_process_group(process)
+
+    def _finish_agy_process(self, process: subprocess.Popen[str]) -> None:
+        from core.agent_runner import finish_cli_process
+
+        # Cancellation and the turn's finally block can race. Neither caller
+        # should return while the other is still stopping the MCP children.
+        with self._process_lock:
+            if self._active_process is not process:
+                return
+            try:
+                finish_cli_process(process, terminate=process.poll() is None)
+            finally:
+                self._active_process = None
 
     def _set_active_process(self, process: subprocess.Popen[str]) -> None:
         with self._process_lock:
@@ -112,6 +133,12 @@ class LLMBackend:
         Returns:
             LLMResponse with text content and any tool calls
         """
+        if self.backend == "agy_cli":
+            return self._send_agy_cli(
+                messages, timeout_seconds=timeout_seconds, mcp_config_path=mcp_config_path,
+                allowed_mcp_tools=allowed_mcp_tools,
+                mcp_startup_timeout_seconds=mcp_startup_timeout_seconds,
+            )
         if self.backend == "cli":
             return self._send_cli(
                 messages,
@@ -138,6 +165,92 @@ class LLMBackend:
             return self._send_openrouter(messages, tools, timeout_seconds=timeout_seconds)
         else:
             raise ValueError(f"Unknown backend: {self.backend}")
+
+    def _send_agy_cli(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        timeout_seconds: Optional[float],
+        mcp_config_path: Optional[str],
+        allowed_mcp_tools: Optional[List[str]],
+        mcp_startup_timeout_seconds: Optional[float],
+    ) -> LLMResponse:
+        """Run one manager turn in a private workspace with scoped session permissions."""
+        import shlex
+
+        from core.agent_cli import CLI_COMMANDS, agy_final_response, encode_agent_prompt
+
+        prompt = self._messages_to_prompt(messages)
+        deny = ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"]
+        allow = []
+        with tempfile.TemporaryDirectory(prefix="neurico-agy-manager-") as directory:
+            root = Path(directory)
+            ready = root / "tools-ready"
+            if mcp_config_path:
+                servers = json.loads(Path(mcp_config_path).read_text(encoding="utf-8"))["mcpServers"]
+                (server,) = servers
+                prefix = f"mcp__{server}__"
+                names = [n.removeprefix(prefix) for n in allowed_mcp_tools or [] if n.startswith(prefix)]
+                if not names or len(names) != len(allowed_mcp_tools or []):
+                    raise McpInitializationError("Missing or mismatched manager MCP tools")
+                allow = [f"mcp({server}/{name})" for name in names]
+                spec = servers[server]
+                spec.pop("alwaysLoad", None)
+                spec["enabledTools"] = names
+                spec["tools"] = {name: {"eager": True} for name in names}
+                spec["env"].update(
+                    NEURICO_MCP_READY=str(ready), NEURICO_MCP_TOOLS=json.dumps(names)
+                )
+                config = root / ".agents" / "mcp_config.json"
+                config.parent.mkdir(mode=0o700)
+                config.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+                config.chmod(0o600)
+            else:
+                # Conversation compaction and other tool-free turns.
+                deny.append("mcp(*)")
+            cmd = shlex.split(CLI_COMMANDS["agy"])
+            if self.model:
+                cmd.extend(["--model", self.model])
+            cmd.extend(["--settings", json.dumps({"permissions": {"allow": allow, "deny": deny}})])
+            startup = None
+            if mcp_config_path and mcp_startup_timeout_seconds is not None:
+                startup = self._validated_mcp_startup_timeout(mcp_startup_timeout_seconds)
+            process = subprocess.Popen(
+                cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", env=self._manager_process_environment(),
+                start_new_session=(os.name == "posix"),
+            )
+            self._set_active_process(process)
+            try:
+                deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+                first_window = startup if timeout_seconds is None else min(startup or timeout_seconds, timeout_seconds)
+                try:
+                    stdout, stderr = process.communicate(
+                        input=encode_agent_prompt("agy", prompt), timeout=first_window
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("Antigravity manager turn timed out") from exc
+                    if not ready.is_file():
+                        raise McpReadinessTimeout("Antigravity MCP discovery timed out") from exc
+                    remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+                    try:
+                        stdout, stderr = process.communicate(timeout=remaining)
+                    except subprocess.TimeoutExpired as exc:
+                        raise TimeoutError("Antigravity manager turn timed out") from exc
+            finally:
+                self._finish_agy_process(process)
+            if process.returncode:
+                # Do not expose provider stderr or infer quota from model-generated text.
+                if "individual quota reached" in stderr.lower():
+                    raise ProviderQuotaExhausted(
+                        "Antigravity quota exhausted. Check agy usage before resuming."
+                    )
+                raise RuntimeError(f"Antigravity manager exited with code {process.returncode}")
+            if mcp_config_path and not ready.is_file():
+                raise McpInitializationError("Antigravity did not discover the required manager tools")
+            # Native MCP calls have already executed. Never replay provider text as XML calls.
+            return LLMResponse(text=agy_final_response(stdout, require_text=not mcp_config_path))
 
     def _send_codex_cli(
         self,

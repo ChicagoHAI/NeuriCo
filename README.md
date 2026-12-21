@@ -11,7 +11,7 @@
 
 </div>
 
-<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Modes: Standard, AutoResearch, and HITL AutoResearch. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, Gemini. Installation: Docker or local uv. License: Apache 2.0. -->
+<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Modes: Standard, AutoResearch, and HITL AutoResearch. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, agy (Antigravity). Installation: Docker or local uv. License: Apache 2.0. -->
 
 **NeuriCo** (**Neur**al **Co**-Scientist, inspired by Enrico Fermi) takes
 structured research ideas and coordinates agents to find resources, design and
@@ -27,7 +27,7 @@ run experiments, analyze results, and document the work.
 | --- | --- |
 | **Minimal Input** | Provide a title, domain, and hypothesis; agents handle the research workflow |
 | **Agent-Driven Research** | Finds literature, datasets, and baselines before running experiments |
-| **Multi-Provider Support** | Works with Claude Code, Codex, and Gemini CLI |
+| **Multi-Provider Support** | Works with Claude Code, Codex, and Antigravity CLI (agy) |
 | **AutoResearch** | Iteratively proposes, executes, scores, and checkpoints improvements |
 | **HITL AutoResearch** | Adds a manager and human decision points to AutoResearch |
 | **Domain-Agnostic** | Supports ML, data science, AI, systems, theory, and more |
@@ -54,7 +54,7 @@ manifest, credential contract, and local protocol test.
 
 **Provider access:**
 
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or [Gemini CLI](https://github.com/google-gemini/gemini-cli)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or Antigravity CLI (`agy`; install with `curl -fsSL https://antigravity.google/cli/install.sh | bash`)
 - Provider login uses OAuth; provider API keys are not required
 
 **Recommended for GitHub publishing:**
@@ -76,7 +76,7 @@ cd neurico
 ./neurico setup --quick
 ```
 
-For Codex or Gemini, run `./neurico setup` instead.
+For Codex or agy, run `./neurico setup` instead.
 
 <details>
 <summary>Install the Docker route with one command</summary>
@@ -96,7 +96,7 @@ git clone https://github.com/ChicagoHAI/neurico.git
 cd neurico
 uv sync
 cp .env.example .env
-claude  # or: codex, gemini
+claude  # or: codex, agy
 ```
 
 More information about provider authentication, workspace location, and
@@ -145,14 +145,29 @@ reproducible research project.
 
 ### CLI authentication
 
-Claude Code, Codex, and Gemini CLI use OAuth login, not API keys. Log in once on
-the host:
+Sign in with the provider CLI in the environment that runs NeuriCo. For
+Claude Code or Codex, run `claude` or `codex`. For Antigravity, use the native
+CLI (tested with 1.6.1).
 
 ```bash
-claude  # or: codex, gemini
+agy --version
+agy login
+agy login --status
 ```
 
-In Docker mode, credentials are automatically mounted into containers.
+If the session expires, repeat `agy login` and check the status again. Keep
+credentials in the CLI's own storage. A host login stored in macOS Keychain
+may be unavailable to Docker. In that case, run `./neurico login agy`, sign
+in with `agy login` in the container shell, then exit.
+
+Choose **Antigravity** in the managed web interface or select `agy` for
+`/run` in the managed terminal client. This selects both the manager and the
+workers. See [managed Antigravity runs](docs/HITL_AUTORESEARCH.md#antigravity)
+for permissions, resumption and verification.
+
+For direct worker runs, use `--provider agy`. Omit `--model` for the CLI
+default or choose a model from `agy models`. Leave `--use-scribe` off because
+the integration needs native stream-JSON input and output.
 
 ### Workspace configuration
 
@@ -278,7 +293,7 @@ when you want one complete pass without iterative improvement.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--provider claude\|codex\|gemini` | `claude` | Select the research worker provider |
+| `--provider claude\|codex\|agy` | `claude` | Select the research worker provider |
 | `--model NAME` | provider CLI default | Select the model every agent stage runs, e.g. `claude-opus-5-5` or `gpt-5.6-sol` |
 | `--compute-backend local\|dsi-slurm\|modal` | `local` | Select where experiments execute |
 | `--timeout SECONDS` | `3600` | Set the experiment-runner timeout |

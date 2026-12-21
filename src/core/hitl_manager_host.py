@@ -28,6 +28,7 @@ from core.hitl_manager_inbox import (
 from core.hitl_manager_context import HitlManagerTranscript
 from core.hitl_paths import hitl_manager_dir
 from core.hitl_lock import (
+    HITL_MANAGER_PROVIDERS,
     active_hitl_workspace_run,
     HitlManagerConsumerActiveError,
     hitl_manager_consumer_lease,
@@ -1016,10 +1017,10 @@ class HitlTerminalChannel(UserChannel):
                     "construct_baseline" if operation == "construct" else "research"
                 )
             provider = self._read_choice(
-                "Model [claude] (claude/codex): ",
+                "Model [claude] (claude/codex/agy): ",
                 "claude",
-                {"claude", "codex"},
-                "Choose claude or codex.",
+                HITL_MANAGER_PROVIDERS,
+                "Choose claude, codex or agy.",
                 cancellable=True,
             )
             if operation == "construct_baseline":

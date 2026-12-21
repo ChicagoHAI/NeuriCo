@@ -1415,7 +1415,7 @@ class ResearchPipelineOrchestrator:
 
         Args:
             idea: Full idea specification
-            provider: AI provider (claude, codex, gemini)
+            provider: AI provider (claude, codex, agy)
             pause_after_resources: If True, pause for human review after resource finding
             skip_resource_finder: If True, skip resource finding stage (resources already gathered)
             resource_finder_timeout: Timeout for resource finder in seconds
@@ -1992,7 +1992,7 @@ class ResearchPipelineOrchestrator:
         workspace leaks live proxy-auth tokens into the artifact dir.
 
         Skills are copied into per-provider directories (.claude/.codex/
-        .gemini); we try the running provider's directory first and fall
+        .agents); we try the running provider's directory first and fall
         back across the others so cleanup works on any provider. If the
         chosen skill's sweep is missing under any directory, fall back to
         the training sweep so at least the env gets destroyed.

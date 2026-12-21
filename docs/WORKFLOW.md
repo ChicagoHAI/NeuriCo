@@ -24,7 +24,7 @@ cd neurico
 
 Quick setup pulls the current image, creates minimal configuration, and guides
 you through Claude OAuth login. Run `./neurico setup` instead when you want to
-choose Codex or Gemini during setup, configure GitHub, add API keys, or change
+choose Codex or agy during setup, configure GitHub, add API keys, or change
 the workspace location.
 
 You can change configuration later:
@@ -49,7 +49,7 @@ git clone https://github.com/ChicagoHAI/neurico.git
 cd neurico
 uv sync
 cp .env.example .env
-claude  # or: codex, gemini
+claude  # or: codex, agy
 ```
 
 The final command performs provider OAuth login. Edit `.env` only for optional
@@ -231,7 +231,7 @@ research artifacts to their connected repository.
 | Situation | Choice |
 | --- | --- |
 | No GitHub token | Add `--no-github` to submission and run commands |
-| Use Codex or Gemini | Replace `--provider claude` with `codex` or `gemini` and log in to that CLI |
+| Use Codex or agy | Replace `--provider claude` with `codex` or `agy` and log in to that CLI |
 | Write a paper | Add `--write-paper` and optionally `--paper-style neurips\|icml\|acl` |
 | Run without unrestricted provider permissions | Omit `--full-permissions` |
 | Continue ordinary AutoResearch | Use `--continue-autoresearch` |
