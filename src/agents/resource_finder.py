@@ -201,7 +201,7 @@ def run_resource_finder(
     start_time = time.time()
 
     try:
-        if completion_mode == "hitl_runtime":
+        if completion_mode == "hitl_runtime" or provider == "agy":
             # HITL workers can remain active while emitting output, so use the
             # shared deadline-aware runner instead of waiting on stdout EOF.
             launch = run_prebuilt_cli_agent(
@@ -213,7 +213,7 @@ def run_resource_finder(
                 env=env,
                 timeout=timeout,
                 provider=provider,
-                defer_provider_failure_to_runtime=True,
+                defer_provider_failure_to_runtime=completion_mode == "hitl_runtime",
             )
             return_code = launch["return_code"]
             if launch["timed_out"]:
@@ -237,12 +237,11 @@ def run_resource_finder(
                 )
 
                 # Send prompt
-                process.stdin.write(encode_agent_prompt(cmd, prompt))
+                process.stdin.write(encode_agent_prompt(provider, prompt))
                 process.stdin.close()
 
                 # Stream output to both log file and transcript file (sanitized for security)
                 # For Claude/Codex with JSON flags, the output IS the transcript
-                # For agy, --output-format stream-json makes the output the transcript too
                 for line in iter(process.stdout.readline, ""):
                     if line:
                         sanitized_line = sanitize_text(line)
@@ -259,7 +258,9 @@ def run_resource_finder(
         elapsed = time.time() - start_time
         print(f"⏱️  Resource finder completed in {elapsed:.1f}s ({elapsed/60:.1f} minutes)")
 
-        if return_code == 0:
+        if provider == "agy" and not launch["success"]:
+            print("Antigravity resource finder did not complete successfully.")
+        elif return_code == 0:
             print("✅ Agent execution completed successfully!")
         else:
             print(f"⚠️  Agent execution finished with return code: {return_code}")
@@ -271,7 +272,7 @@ def run_resource_finder(
             # Check for completion marker
             if completion_marker.exists():
                 print(f"✅ Completion marker found: {completion_marker}")
-                success = True
+                success = provider != "agy" or bool(launch["success"])
             else:
                 print(f"⚠️  Completion marker NOT found: {completion_marker}")
                 print("   Agent may not have finished all tasks.")

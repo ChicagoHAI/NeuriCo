@@ -512,7 +512,7 @@ def run_rule_maker(
         success = bool(launch.get("success"))
         print("ℹ️  HITL runtime completion mode; orchestrator will review finish state.")
     elif completion_mode == "outputs":
-        success = validation_success
+        success = validation_success and (provider != "agy" or bool(launch["success"]))
     else:
         raise ValueError("completion_mode must be 'outputs' or 'hitl_runtime' for rule_maker")
 

@@ -286,6 +286,8 @@ def _run_comment_handler_with_remote_workspace(
         if result["timed_out"]:
             print(f"\nComment handler timed out after {timeout} seconds")
             success = False
+        elif provider == "agy":
+            success = bool(result["success"])
         elif result["return_code"] == 0:
             print("Agent execution completed successfully!")
             success = True

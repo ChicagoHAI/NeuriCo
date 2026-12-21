@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.compute_backend import attach_runtime_compute_backend
 from core.agent_cli import (
+    AgyTurn,
     build_agent_command,
     build_agent_environment,
     check_scribe_provider,
@@ -151,6 +152,7 @@ def _build_agent_command(
 
 
 def _run_cli_agent(
+    provider: str,
     cmd: str,
     prompt: str,
     work_dir: Path,
@@ -164,7 +166,13 @@ def _run_cli_agent(
 
     This is the common execution pattern shared by all agents.
     """
-    env = build_agent_environment("", env_extra)
+    env = build_agent_environment(provider, env_extra)
+    if provider == "agy":
+        return run_prebuilt_cli_agent(
+            command_argv=shlex.split(cmd), provider=provider, prompt=prompt, env=env,
+            work_dir=work_dir, log_file=log_file, transcript_file=transcript_file,
+            tracker=tracker,
+        )
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -185,7 +193,7 @@ def _run_cli_agent(
         tracker.mark_running(process.pid)
 
         # Send prompt via stdin
-        process.stdin.write(encode_agent_prompt(cmd, prompt))
+        process.stdin.write(encode_agent_prompt(provider, prompt))
         process.stdin.close()
 
         # Stream output
@@ -342,13 +350,29 @@ def run_prebuilt_cli_agent(
                     ) from exc
                 raise
             trace_outcome["process_started"] = True
-            process_group_id = getattr(process, "pid", None) if os.name == "posix" else None
             if tracker is not None:
                 tracker.mark_running(process.pid)
 
+            agy_turn = AgyTurn() if provider == "agy" else None
+            writer = None
+            input_failed = threading.Event()
+
+            def _send_agy_prompt() -> None:
+                # agy may emit its init event before consuming a large prompt.
+                # Keep draining stdout and monitoring the deadline concurrently.
+                try:
+                    with process.stdin:
+                        process.stdin.write(encode_agent_prompt(provider, prompt))
+                except (OSError, ValueError):
+                    input_failed.set()
+
             if process.stdin is not None:
-                process.stdin.write(encode_agent_prompt(command_argv, prompt))
-                process.stdin.close()
+                if agy_turn is not None:
+                    writer = threading.Thread(target=_send_agy_prompt, daemon=True)
+                    writer.start()
+                else:
+                    process.stdin.write(encode_agent_prompt(provider, prompt))
+                    process.stdin.close()
 
             output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
 
@@ -357,6 +381,8 @@ def run_prebuilt_cli_agent(
                 try:
                     for line in iter(process.stdout.readline, ""):
                         if line:
+                            if agy_turn is not None:
+                                agy_turn.feed(line)
                             sanitized_line = sanitize_text(line)
                             output_queue.put(sanitized_line)
                 except (OSError, ValueError):
@@ -388,39 +414,37 @@ def run_prebuilt_cli_agent(
                     break
                 if hitl_run_stop_requested():
                     stopped = True
-                    _terminate_process_group(process)
                     break
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
-                    _terminate_process_group(process)
                     break
                 if deadline is not None and time.time() >= deadline:
                     timed_out = True
-                    _terminate_process_group(process)
                     break
                 time.sleep(0.05)
 
-            if timed_out or stopped or cancelled:
-                try:
-                    return_code = process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    _kill_process_group(process)
-                    return_code = process.wait()
-            else:
-                return_code = process.wait()
-            # A stopped/timed-out parent may exit before a child that ignores TERM.
-            # Reuse the retained group ID after reaping the parent in every case.
-            if process_group_id is not None:
-                background_processes_terminated = _terminate_lingering_process_group(
-                    process_group_id
-                )
+            return_code, background_processes_terminated = finish_cli_process(
+                process, terminate=timed_out or stopped or cancelled
+            )
+            if writer is not None:
+                writer.join(timeout=5)
             reader.join(timeout=5)
             _flush_output()
 
         elapsed = time.time() - start_time
+        protocol_error = None
+        if agy_turn is not None and return_code == 0 and not (stopped or timed_out or cancelled):
+            try:
+                if input_failed.is_set() or (writer is not None and writer.is_alive()):
+                    raise ValueError("agy did not receive the full worker prompt")
+                agy_turn.response()
+            except ValueError as exc:
+                protocol_error = str(exc)
+            if agy_turn.permission_denied:
+                write_agent_console("agy reported a permission denial; verify required outputs.")
         provider_process_failed = bool(
             str(provider or "").strip()
-            and return_code not in {None, 0}
+            and (return_code not in {None, 0} or protocol_error)
             and not timed_out
             and not stopped
             and not cancelled
@@ -440,6 +464,7 @@ def run_prebuilt_cli_agent(
             tracker.mark_stopped()
         success = (
             (return_code == 0)
+            and not protocol_error
             and not timed_out
             and not stopped
             and not cancelled
@@ -456,10 +481,31 @@ def run_prebuilt_cli_agent(
             "background_processes_terminated": background_processes_terminated,
             "provider_process_failed": provider_process_failed,
         }
+        if protocol_error:
+            result["error"] = protocol_error
         if cancel_event is not None:
             result["cancelled"] = cancelled
         trace_outcome.update(result)
         return result
+
+
+def finish_cli_process(process: subprocess.Popen, *, terminate: bool) -> tuple[int, bool]:
+    """Reap a CLI started in its own POSIX session and report lingering children."""
+    # The session leader's PID remains the group ID even after the leader exits.
+    process_group_id = getattr(process, "pid", None) if os.name == "posix" else None
+    if terminate:
+        _terminate_process_group(process)
+        try:
+            return_code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(process)
+            return_code = process.wait()
+    else:
+        return_code = process.wait()
+
+    # The parent can exit before a child that ignores TERM.
+    lingering = process_group_id is not None and _terminate_lingering_process_group(process_group_id)
+    return return_code, lingering
 
 
 def _terminate_process_group(process: subprocess.Popen) -> None:
@@ -542,7 +588,7 @@ def run_resource_finder(
     log_file = work_dir / "logs" / f"resource_finder_{provider}.log"
     transcript_file = work_dir / "logs" / f"resource_finder_{provider}_transcript.jsonl"
 
-    result = _run_cli_agent(cmd, prompt, work_dir, log_file, transcript_file, tracker)
+    result = _run_cli_agent(provider, cmd, prompt, work_dir, log_file, transcript_file, tracker)
 
     # Check for outputs
     outputs = {}
@@ -643,6 +689,7 @@ def run_experiment_runner(
 
         # Experiment runner uses session_instructions (not raw prompt) as input
         result = _run_cli_agent(
+            provider,
             cmd,
             session_instructions,
             work_dir,
@@ -736,6 +783,7 @@ def run_comment_handler(
         transcript_file = work_dir / "logs" / f"comment_handler_{provider}_transcript.jsonl"
 
         result = _run_cli_agent(
+            provider,
             cmd,
             prompt,
             work_dir,

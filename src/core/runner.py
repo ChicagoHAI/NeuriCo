@@ -1535,38 +1535,48 @@ class ResearchRunner:
             print("=" * 80)
             print()
 
-            with open(log_file, "w", encoding="utf-8") as log_f:
-                # Start process in workspace directory
-                process = subprocess.Popen(
-                    shlex.split(cmd),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    bufsize=1,
-                    cwd=str(work_dir),
+            if provider == "agy":
+                from core.agent_runner import run_prebuilt_cli_agent
+
+                launch = run_prebuilt_cli_agent(
+                    command_argv=shlex.split(cmd), prompt=session_instructions,
+                    work_dir=work_dir, log_file=log_file, provider=provider,
+                    transcript_file=log_file.with_suffix(".jsonl"), env=env, timeout=timeout,
                 )
+                return_code = launch["return_code"]
+            else:
+                with open(log_file, "w", encoding="utf-8") as log_f:
+                    # Start process in workspace directory
+                    process = subprocess.Popen(
+                        shlex.split(cmd),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        text=True,
+                        encoding="utf-8",
+                        bufsize=1,
+                        cwd=str(work_dir),
+                    )
 
-                # Send session instructions
-                process.stdin.write(encode_agent_prompt(cmd, session_instructions))
-                process.stdin.close()
+                    # Send session instructions
+                    process.stdin.write(encode_agent_prompt(provider, session_instructions))
+                    process.stdin.close()
 
-                # Stream output (sanitized for security)
-                for line in iter(process.stdout.readline, ""):
-                    if line:
-                        sanitized_line = sanitize_text(line)
-                        print(sanitized_line, end="")
-                        log_f.write(sanitized_line)
+                    # Stream output (sanitized for security)
+                    for line in iter(process.stdout.readline, ""):
+                        if line:
+                            sanitized_line = sanitize_text(line)
+                            print(sanitized_line, end="")
+                            log_f.write(sanitized_line)
 
-                # Wait for completion
-                return_code = process.wait(timeout=timeout)
+                    # Wait for completion
+                    return_code = process.wait(timeout=timeout)
 
             print()
             print("=" * 80)
 
-            if return_code == 0:
+            if return_code == 0 and (provider != "agy" or launch["success"]):
                 print("✅ Research execution completed successfully!")
                 success = True
             else:

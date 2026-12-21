@@ -18,7 +18,7 @@ CLI_COMMANDS = {
     # so NeuriCo feeds the prompt through stdin as one stream-json user message
     # (see encode_agent_prompt). stream-json input requires stream-json output, so
     # the output format is part of the base command rather than a transcript flag.
-    "agy": "agy --input-format stream-json --output-format stream-json",
+    "agy": "agy --no-server --input-format stream-json --output-format stream-json",
 }
 
 TRANSCRIPT_FLAGS = {
@@ -141,22 +141,54 @@ def provider_skill_root(provider: str) -> str:
     return f"{provider_workspace_root(provider)}/skills"
 
 
-def command_uses_agy(command) -> bool:
-    """Return whether a command string or argv launches agy (directly or via scribe)."""
-    argv = shlex.split(command) if isinstance(command, str) else list(command or [])
-    return any(os.path.basename(str(token)) == "agy" for token in argv[:2])
-
-
-def encode_agent_prompt(command, prompt: str) -> str:
-    """Return the stdin payload that delivers ``prompt`` to the launched CLI.
-
-    Claude and Codex read the raw prompt from stdin. agy reads stdin only in
-    stream-json mode, one NDJSON user message per turn.
-    """
-    if not command_uses_agy(command):
+def encode_agent_prompt(provider: Optional[str], prompt: str) -> str:
+    """Send one user event to agy. Other providers and local scripts use raw stdin."""
+    if provider != "agy":
         return prompt
     message = {"event": "user", "message": {"role": "user", "content": prompt}}
     return json.dumps(message, ensure_ascii=False) + "\n"
+
+
+class AgyTurn:
+    """Parse one headless turn incrementally, retaining only the terminal event."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.result = None
+        self.permission_denied = False
+
+    def feed(self, line: str) -> None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            # Worker logs may also contain stderr messages.
+            if "permission denied" in line.lower() or "requires approval" in line.lower():
+                self.permission_denied = True
+            return
+        if not isinstance(event, dict):
+            return
+        if event.get("event") == "result":
+            self.count += 1
+            self.result = event.get("result")
+
+    def response(self, *, require_text: bool = False) -> str:
+        if not self.count:
+            raise ValueError("agy output has no final result event")
+        if self.count != 1 or not isinstance(self.result, dict):
+            raise ValueError("agy expected exactly one valid final result")
+        if self.result.get("status") != "SUCCESS":
+            raise ValueError("agy result status was missing or unsuccessful")
+        text = self.result.get("response", "")
+        if not isinstance(text, str) or (require_text and not text.strip()):
+            raise ValueError("agy result event has an invalid or empty response")
+        return text
+
+
+def agy_final_response(stream: str, *, require_text: bool = False) -> str:
+    turn = AgyTurn()
+    for line in stream.splitlines():
+        turn.feed(line)
+    return turn.response(require_text=require_text)
 
 
 def append_prompt_block(prompt: str, block: str) -> str:

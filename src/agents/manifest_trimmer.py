@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -25,12 +26,13 @@ import time
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core.agent_runner import finish_cli_process
 from core.security import sanitize_text
 from core.agent_cli import (
     CLI_COMMANDS,
     build_agent_command,
     build_agent_environment,
-    command_uses_agy,
+    agy_final_response,
     encode_agent_prompt,
 )
 
@@ -41,7 +43,7 @@ from core.agent_cli import (
 # our JSON extractor would grab that and fail validation. Plain text
 # mode prints only the final response, which is exactly what we need.
 # agy has no plain text stdin mode, so its stream-json output is unwrapped
-# by _agy_final_response before JSON extraction.
+# by agy_final_response before JSON extraction.
 TRANSCRIPT_FLAGS: dict[str, str] = {}
 
 
@@ -163,16 +165,23 @@ def run_manifest_trimmer(
             encoding="utf-8",
             bufsize=1,
             cwd=str(work_dir),
+            start_new_session=os.name == "posix",
         )
 
         captured_lines: list[str] = []
         transcript_file = transcript_path.open("w", encoding="utf-8") if transcript_path else None
 
         try:
-            process.stdin.write(encode_agent_prompt(cmd, prompt))
-            process.stdin.close()
+            if provider == "agy":
+                # Apply the timeout to input and output, including a stalled CLI.
+                output, _ = process.communicate(input=encode_agent_prompt(provider, prompt), timeout=timeout)
+                lines = output.splitlines(keepends=True)
+            else:
+                process.stdin.write(encode_agent_prompt(provider, prompt))
+                process.stdin.close()
+                lines = iter(process.stdout.readline, "")
 
-            for line in iter(process.stdout.readline, ""):
+            for line in lines:
                 if not line:
                     continue
                 clean = sanitize_text(line)
@@ -185,7 +194,7 @@ def run_manifest_trimmer(
             if transcript_file is not None:
                 transcript_file.close()
     except subprocess.TimeoutExpired:
-        process.kill()
+        finish_cli_process(process, terminate=True)
         raise TimeoutError(f"Manifest trimmer timed out after {timeout}s")
 
     elapsed = time.time() - start
@@ -196,43 +205,11 @@ def run_manifest_trimmer(
             f"Manifest trimmer exited with code {return_code} after {elapsed:.1f}s"
         )
 
-    if command_uses_agy(cmd):
-        raw_output = _agy_final_response(raw_output)
+    if provider == "agy":
+        raw_output = agy_final_response(raw_output, require_text=True)
     payload = _extract_json_object(raw_output)
     print(f"✅ Trimmer returned in {elapsed:.1f}s")
     return payload
-
-
-def _agy_final_response(text: str) -> str:
-    """
-    Return the final response text from agy's stream-json stdout.
-
-    agy emits one JSON event per line (init, step_update, ..., result); the
-    agent's answer is ``result.response`` on the last ``result`` event. Lines
-    that are not JSON events (stray stderr) are ignored.
-    """
-    final: Optional[Dict[str, Any]] = None
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "result":
-            result = event.get("result")
-            if isinstance(result, dict):
-                final = result
-    if final is None:
-        raise ValueError("agy output has no final result event")
-    status = str(final.get("status") or "SUCCESS").upper()
-    if status != "SUCCESS":
-        raise ValueError(f"agy result status was {status}")
-    response = final.get("response")
-    if not isinstance(response, str) or not response.strip():
-        raise ValueError("agy result event has an empty response")
-    return response
 
 
 def _extract_json_object(text: str) -> Dict[str, Any]:
