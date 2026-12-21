@@ -16,6 +16,10 @@ manager:
   # Can also be set via NEURICO_MANAGER_MODEL env var
   llm_model: null
 
+  # Managed Antigravity turns use the native default when unset.
+  # An explicit hitl_manager_llm_model takes precedence.
+  agy_model: null
+
   # Engagement level: how often the manager stops to ask the user
   # "hands_off": only critical decisions (direction changes, failures)
   # "balanced": stage transitions + significant choices (default)
