@@ -4,6 +4,7 @@
   const app = document.querySelector("#app");
   const initialRoute = location.pathname === "/research" ? "research" : "conversation";
   const initialProvider = "claude";
+  const providers = [["codex", "Codex"], ["claude", "Claude"], ["agy", "Antigravity"]];
   const initialIdeaId = new URLSearchParams(location.search).get("idea") || "";
   const initialPortalSidebarCollapsed = localStorage.getItem("neurico-hitl-ideas-collapsed") === "1";
   const state = {
@@ -841,7 +842,7 @@
     const area = q("textarea", { placeholder: "Message NeuriCo", "data-focus-key": "composer" }); area.value = transient.composer; autoSizeTextarea(area); area.oninput = () => { transient.composer = area.value; autoSizeTextarea(area); }; area.onkeydown = (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); submitConversation(); } };
     const providerLocked = Boolean(state.snapshot?.manager?.provider_locked);
     const providerTitle = providerLocked ? "The active run controls the manager model" : "Choose conversation model";
-    const provider = q("select", { class: "provider", title: providerTitle, "aria-label": providerTitle, "data-focus-key": "composer-provider" }); [["codex", "Codex"], ["claude", "Claude"]].forEach(([value, label]) => provider.append(q("option", { value, text: label }))); provider.value = transient.providerPending || state.provider; provider.disabled = providerLocked || Boolean(transient.providerPending); provider.onchange = () => selectManagerProvider(provider.value);
+    const provider = q("select", { class: "provider", title: providerTitle, "aria-label": providerTitle, "data-focus-key": "composer-provider" }); providers.forEach(([value, label]) => provider.append(q("option", { value, text: label }))); provider.value = transient.providerPending || state.provider; provider.disabled = providerLocked || Boolean(transient.providerPending); provider.onchange = () => selectManagerProvider(provider.value);
     const meter = q("span", { class: "meter" }, [q("span")]); meter.firstChild.style.width = `${Math.max(2, percent)}%`;
     const usedTokens = Number(context.used_tokens || 0);
     const limitTokens = Number(context.limit_tokens || 300000);
@@ -861,7 +862,7 @@
     const operation = q("select", { id: "run-operation", "data-focus-key": "run-operation" }); [["research", "Ordinary research"], ["construct_baseline", "Construct AutoResearch baseline"]].forEach(([value, label]) => operation.append(q("option", { value, text: label }))); operation.value = state.runDraft.operation; operation.onchange = () => { state.runDraft.operation = operation.value; render({ preserveScroll: true }); };
     const constructingBaseline = canConstructBaseline && operation.value === "construct_baseline";
     const title = constructingBaseline ? "Construct baseline" : "Start research";
-    const provider = q("select", { id: "run-provider", "data-focus-key": "run-provider" }); [["codex", "Codex"], ["claude", "Claude"]].forEach(([value, label]) => provider.append(q("option", { value, text: label }))); provider.value = state.provider; provider.onchange = () => { state.provider = provider.value; };
+    const provider = q("select", { id: "run-provider", "data-focus-key": "run-provider" }); providers.forEach(([value, label]) => provider.append(q("option", { value, text: label }))); provider.value = state.provider; provider.onchange = () => { state.provider = provider.value; };
     const workflow = q("select", { id: "run-workflow", "data-focus-key": "run-workflow", ...(workflowLocked ? { disabled: "disabled", title: "The workspace research workflow cannot be changed" } : {}) }); [["autoresearch", "AutoResearch"], ["ordinary", "Ordinary"]].forEach(([value, label]) => workflow.append(q("option", { value, text: label }))); workflow.value = state.runDraft.workflow; workflow.onchange = () => { state.runDraft.workflow = workflow.value; render({ preserveScroll: true }); };
     const focused = q("input", { id: "run-focused-autoresearch", type: "checkbox", "data-focus-key": "run-focused-autoresearch", ...(workflowLocked ? { disabled: "disabled", title: "The workspace focused mode cannot be changed" } : {}) }); focused.checked = state.runDraft.focusedAutoresearch; focused.onchange = () => { state.runDraft.focusedAutoresearch = focused.checked; };
     const hitlMode = q("select", { id: "run-hitl-mode", "data-focus-key": "run-hitl-mode" }); [["full", "No"], ["auto", "Yes"]].forEach(([value, label]) => hitlMode.append(q("option", { value, text: label }))); hitlMode.value = state.runDraft.hitlMode; hitlMode.onchange = () => { state.runDraft.hitlMode = hitlMode.value; };
@@ -1425,7 +1426,7 @@
           thinking: durableThinking,
         });
         const managerProvider = String(result.data?.manager?.provider || "").toLowerCase();
-        if (["claude", "codex"].includes(managerProvider)) {
+        if (providers.some(([id]) => id === managerProvider)) {
           state.provider = managerProvider;
         }
         state.snapshot = result.data;

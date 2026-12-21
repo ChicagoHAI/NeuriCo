@@ -54,6 +54,7 @@ from core.compute_backend import (
     normalize_compute_backend,
     without_runtime_compute_backend,
 )
+from core.hitl_lock import HITL_MANAGER_PROVIDERS
 from core.hitl_mode import HitlMode, normalize_hitl_mode
 from core.hitl_planning_mode import (
     PlanningModeConfig,
@@ -530,9 +531,9 @@ class ResearchRunner:
                 "--pause-after-resources is not supported in managed ordinary research; "
                 "use the manager review instead."
             )
-        if hitl and provider not in {"claude", "codex"}:
+        if hitl and provider not in HITL_MANAGER_PROVIDERS:
             raise ValueError(
-                "Managed research requires Claude or Codex so its workers and "
+                "Managed research requires Claude, Codex or Antigravity so its workers and "
                 "manager use the same backend."
             )
         if hitl_research:

@@ -32,7 +32,7 @@ HITL_RUN_LOCK = Path(".neurico") / "hitl" / "run.lock"
 # rather than any renderer, owns the workspace inbox while research is running.
 HITL_RENDERER_LOCK = Path(".neurico") / "hitl" / "manager" / "web.lock"
 HITL_MANAGER_CONSUMER_LOCK = Path(".neurico") / "hitl" / "manager" / "consumer.lock"
-HITL_MANAGER_PROVIDERS = frozenset({"claude", "codex"})
+HITL_MANAGER_PROVIDERS = frozenset({"claude", "codex", "agy"})
 
 
 class HitlWorkspaceRunActiveError(RuntimeError):
@@ -138,7 +138,7 @@ def select_hitl_manager_provider(work_dir: Path, provider: str) -> str:
     """Persist one workspace manager selection unless an active run locks it."""
     selected = str(provider or "").strip().lower()
     if selected not in HITL_MANAGER_PROVIDERS:
-        raise ValueError("Choose Claude or Codex for the HITL manager.")
+        raise ValueError("Choose Claude, Codex or Antigravity for the HITL manager.")
     owner = active_hitl_workspace_run(work_dir)
     if owner is not None:
         locked = str(owner.get("provider") or "").strip().lower()
