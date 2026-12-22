@@ -181,7 +181,15 @@ that the repository is public right now:
 | Public | Public |
 | Private (even if it was public at submission) | Private |
 | None (`--no-github`, or no `origin` on GitHub) | Private |
+| Recorded repository differs from `origin` or its URL is missing or invalid | Private |
 | Lookup failed or visibility unknown | Private |
+
+When the idea records a GitHub URL, its owner and repository name must
+match `origin`. SSH and HTTPS URLs for the same repository match, regardless
+of capitalization. A different fork defaults to private without a GitHub
+lookup. A name alone cannot identify the owner, so a name without a URL
+also defaults to private. With no recorded repository, NeuriCo checks the
+workspace's own `origin`.
 
 The repository is the `origin` remote of the workspace's **own** git
 repository: the workspace directory must be the top level of that repository.

@@ -2168,6 +2168,8 @@ https://github.com/ChicagoHAI/neurico
                 Path(work_dir),
                 lookup=self._github_lookup_for_hf(),
                 recorded_private=recorded if isinstance(recorded, bool) else None,
+                recorded_url=metadata.get("github_repo_url"),
+                recorded_name=metadata.get("github_repo_name"),
             )
             print(f"   Dataset visibility: {'Private' if private else 'Public'} ({reason})")
             upload = manager.publish_run(

@@ -214,6 +214,8 @@ def main(argv=None, *, api=None, idea_manager=None, github_lookup=None) -> int:
             work_dir,
             lookup=github_lookup,
             recorded_private=recorded if isinstance(recorded, bool) else None,
+            recorded_url=metadata.get("github_repo_url"),
+            recorded_name=metadata.get("github_repo_name"),
         )
     title = idea_spec.get("title")
     hypothesis = idea_spec.get("hypothesis")

@@ -122,6 +122,35 @@ def test_hf_upload_by_idea_id_checks_current_github_visibility(finished, capsys)
     assert "Visibility: Public (GitHub reports ChicagoHAI/study-ab12-claude is public)" in out
 
 
+@pytest.mark.parametrize("remote", [
+    "git@github.com:OtherOwner/study-ab12-claude.git",
+    "https://github.com/ChicagoHAI/other-project.git",
+])
+def test_hf_upload_mismatched_origin_defaults_to_private(finished, remote, capsys):
+    ws, ideas = finished
+    init_repo(ws, remote)
+    lookup = Mock(return_value=False)
+    api = FakeHfApi()
+
+    code = hf_upload.main([str(ws)], api=api, idea_manager=ideas, github_lookup=lookup)
+
+    assert code == 0
+    lookup.assert_not_called()
+    assert api.created == [("alice/study-ab12-claude", True)]
+    assert "does not match" in capsys.readouterr().out
+
+
+def test_hf_upload_matches_owner_and_name_across_git_formats(finished):
+    ws, ideas = finished
+    init_repo(ws, "git@github.com:chicagohai/STUDY-ab12-claude.git")
+    lookup = Mock(return_value=False)
+    api = FakeHfApi()
+
+    assert hf_upload.main(["idea_1"], api=api, idea_manager=ideas, github_lookup=lookup) == 0
+    lookup.assert_called_once_with("chicagohai", "STUDY-ab12-claude")
+    assert api.created == [("alice/study-ab12-claude", False)]
+
+
 def test_hf_upload_repo_made_private_since_submission(finished, capsys):
     """Recorded public at submission, private now: the dataset is private."""
     ws, ideas = finished
@@ -195,9 +224,12 @@ def test_hf_upload_by_path_uses_remote_without_leaking_token(finished, capsys):
 
 @pytest.mark.parametrize("flag, expected", [("--private", True), ("--public", False)])
 def test_hf_upload_visibility_override(finished, flag, expected):
-    _, ideas = finished
+    ws, ideas = finished
+    init_repo(ws, "https://github.com/OtherOwner/fork.git")
+    lookup = Mock()
     api = FakeHfApi()
-    assert hf_upload.main(["idea_1", flag], api=api, idea_manager=ideas) == 0
+    assert hf_upload.main(["idea_1", flag], api=api, idea_manager=ideas, github_lookup=lookup) == 0
+    lookup.assert_not_called()
     assert api.created[0][1] is expected
 
 

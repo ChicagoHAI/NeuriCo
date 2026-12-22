@@ -549,9 +549,9 @@ def make_runner(tmp_path, *, api=None, metadata=None, use_github=False, collecti
 @pytest.mark.parametrize(
     "metadata, github_url, github_private, expected_private, expected_name",
     [
-        ({"github_repo_name": "study-claude", "github_repo_private": True},
+        ({"github_repo_url": "https://github.com/O/study-claude", "github_repo_private": True},
          "https://github.com/O/study-claude", True, True, "study-claude"),
-        ({"github_repo_name": "study-claude", "github_repo_private": False},
+        ({"github_repo_url": "https://github.com/O/study-claude", "github_repo_private": False},
          "https://github.com/O/study-claude", False, False, "study-claude"),
         ({}, None, None, True, "idea_1"),
     ],
@@ -597,7 +597,7 @@ def test_repo_made_private_since_submission_gives_private_dataset(
     api = FakeHfApi()
     runner = make_runner(
         tmp_path, api=api, use_github=True,
-        metadata={"github_repo_name": "repo-x", "github_repo_private": False},
+        metadata={"github_repo_url": "https://github.com/O/repo-x", "github_repo_private": False},
     )
     runner.github_manager.github.get_repo.return_value = SimpleNamespace(private=True)
     runner.github_manager.commit_and_push.return_value = False
@@ -608,12 +608,34 @@ def test_repo_made_private_since_submission_gives_private_dataset(
     assert "GitHub reports O/repo-x is private" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("metadata", [
+    {"github_repo_url": "https://github.com/Original/study", "github_repo_private": True},
+    {"github_repo_url": "https://github.com/O/wrong-name"},
+    {"github_repo_url": "https://[invalid"},
+    {"github_repo_url": "https://github.com/O/study", "github_repo_name": "other"},
+    {"github_repo_name": "other"},
+    {"github_repo_name": "study"},
+])
+def test_runner_rejects_mismatched_repo_for_public_upload(tmp_path, workspace, metadata):
+    origin = "https://github.com/O/study"
+    init_repo(workspace, origin + ".git")
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, metadata=metadata, use_github=True)
+    runner.github_manager.github.get_repo.return_value = SimpleNamespace(private=False)
+
+    result = runner._publish_hf_dataset("idea_1", workspace, origin, "My Study")
+
+    assert result["status"] == "uploaded"
+    assert result["private"] is True
+    runner.github_manager.github.get_repo.assert_not_called()
+
+
 def test_github_api_error_gives_private_dataset(tmp_path, workspace, capsys):
     init_repo(workspace, "https://github.com/O/repo-x.git")
     api = FakeHfApi()
     runner = make_runner(
         tmp_path, api=api, use_github=True,
-        metadata={"github_repo_name": "repo-x", "github_repo_private": False},
+        metadata={"github_repo_url": "https://github.com/O/repo-x", "github_repo_private": False},
     )
     runner.github_manager.github.get_repo.side_effect = RuntimeError("API rate limit")
     runner.github_manager.commit_and_push.return_value = False

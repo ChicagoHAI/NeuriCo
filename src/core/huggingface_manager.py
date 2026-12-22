@@ -145,7 +145,10 @@ def github_repo_from_remote(remote_url: Optional[str]) -> Optional[Tuple[str, st
     if scp and "://" not in url:
         host, path = scp.group(1), scp.group(2)
     else:
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return None
         host, path = parsed.hostname or "", parsed.path
     if host.casefold() not in {"github.com", "www.github.com"}:
         return None
@@ -256,20 +259,33 @@ def resolve_dataset_visibility(
     work_dir: Path,
     lookup=None,
     recorded_private: Optional[bool] = None,
+    *,
+    recorded_url: Optional[str] = None,
+    recorded_name: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Return ``(private, reason)`` for a run's dataset.
 
-    Public only when GitHub confirms, at upload time, that the workspace's
-    own repository is public. Everything else (no repository of its own, a
-    lookup error, an unknown answer) gives a private dataset. The visibility
-    recorded at submission is not trusted: the repository may have been made
-    private since. It only adds context to the printed reason.
+    Check the workspace origin against the run's recorded repository before
+    asking GitHub for its current visibility. Only a confirmed public repository
+    permits automatic public upload. Recorded visibility is for diagnostics only.
     """
     lookup = lookup or github_visibility
     repo = workspace_github_repo(work_dir)
     if not repo:
         return True, "the workspace has no GitHub repository of its own"
     owner, name = repo
+    if recorded_url or recorded_name:
+        recorded = github_repo_from_remote(recorded_url)
+        if not recorded:
+            return True, "could not identify the recorded GitHub repository"
+        expected_owner, expected_name = recorded
+        if (
+            owner.casefold() != expected_owner.casefold()
+            or name.casefold() != expected_name.casefold()
+            or (recorded_name and name.casefold() != str(recorded_name).strip().casefold())
+        ):
+            return True, "workspace origin does not match the recorded GitHub repository"
+
     try:
         private = lookup(owner, name)
     except Exception as e:
