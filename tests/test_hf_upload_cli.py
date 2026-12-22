@@ -268,6 +268,36 @@ def test_hf_upload_container_target(tmp_path):
     assert out.splitlines() == ["/workspaces/run-a", str(elsewhere), "idea_1"]
 
 
+@pytest.mark.parametrize("command", ["cmd_submit", "cmd_submit_local"])
+@pytest.mark.parametrize("no_github", [True, False])
+@pytest.mark.parametrize("hf_dataset", [True, False])
+def test_submit_run_preserves_github_choice(tmp_path, command, no_github, hf_dataset):
+    idea = write(tmp_path / "idea.yaml", "idea: {}\n")
+    flags = ["--run"]
+    if command == "cmd_submit_local":
+        flags.append("--submit")
+    if no_github:
+        flags.append("--no-github")
+    if hf_dataset:
+        flags.append("--hf-dataset")
+
+    out = _bash(
+        "ensure_directories() { :; }; check_env_file() { :; }; warn_if_outdated() { :; }\n"
+        "get_gpu_flags() { :; }; get_user_flags() { :; }; get_cli_credential_mounts() { :; }\n"
+        "get_workspace_dir() { echo /tmp/ws; }; get_tty_flag() { :; }\n"
+        'docker() { echo "SUBMIT: $*"; echo "Idea ID: idea_9"; '
+        'echo "Idea submitted successfully: idea_9"; }\n'
+        'cmd_run() { echo "RUN: $*"; }\n'
+        f'{command} "{idea}" {" ".join(flags)}\n',
+        tmp_path,
+    )
+    submit = next(line.split() for line in out.splitlines() if line.startswith("SUBMIT:"))
+    run = next(line.split() for line in out.splitlines() if line.startswith("RUN:"))
+    assert submit.count("--no-github") == int(no_github)
+    assert run.count("--no-github") == int(no_github)
+    assert run.count("--hf-dataset") == int(hf_dataset)
+
+
 def test_submit_run_forwards_hf_flags_to_runner(tmp_path):
     idea = write(tmp_path / "idea.yaml", "idea: {}\n")
     out = _bash(

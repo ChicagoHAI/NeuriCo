@@ -623,7 +623,7 @@ cmd_submit_local() {
                 provider="$2"; submit_args+=("$1" "$2"); shift ;;
             --provider=*)
                 provider="${1#*=}"; submit_args+=("$1") ;;
-            --full-permissions|--no-full-permissions|--write-paper|--no-write-paper|--hf-dataset)
+            --full-permissions|--no-full-permissions|--write-paper|--no-write-paper|--no-github|--hf-dataset)
                 run_flags+=("$1"); submit_args+=("$1") ;;
             --hf-org=*|--hf-collection=*)
                 run_flags+=("$1"); submit_args+=("$1") ;;
@@ -743,17 +743,14 @@ cmd_submit() {
     local idea_file="$1"
     shift
 
-    # Parse out --run, --provider, --full-permissions — these are runner flags,
-    # not submit.py flags. Remaining args are passed through to submit.py.
+    # Keep submission and execution flags separate. Both steps must honor
+    # --no-github because either can create a research repository.
     local do_run=false
     local provider="claude"
     local provider_given=false
     local model=""
-    local full_permissions=false
     local submit_args=()
-    # Hugging Face dataset upload happens after the run, so its flags are
-    # forwarded to the runner and never reach submit.py.
-    local hf_run_flags=()
+    local run_flags=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --run) do_run=true ;;
@@ -761,15 +758,15 @@ cmd_submit() {
             --provider=*) provider="${1#*=}"; provider_given=true ;;
             --model) model="$2"; shift ;;
             --model=*) model="${1#*=}" ;;
-            --full-permissions) full_permissions=true ;;
-            --hf-dataset) hf_run_flags+=("$1") ;;
+            --no-github) submit_args+=("$1"); run_flags+=("$1") ;;
+            --full-permissions|--hf-dataset) run_flags+=("$1") ;;
             --hf-org|--hf-collection)
                 if [ -z "${2:-}" ]; then
                     echo -e "${RED}Error: $1 requires a value${NC}"
                     exit 1
                 fi
-                hf_run_flags+=("$1" "$2"); shift ;;
-            --hf-org=*|--hf-collection=*) hf_run_flags+=("$1") ;;
+                run_flags+=("$1" "$2"); shift ;;
+            --hf-org=*|--hf-collection=*) run_flags+=("$1") ;;
             *) submit_args+=("$1") ;;
         esac
         shift
@@ -842,10 +839,7 @@ cmd_submit() {
         rm -f "$output_file"
         if [ -n "$idea_id" ]; then
             echo ""
-            local run_flags=()
-            [ "$full_permissions" = true ] && run_flags+=( --full-permissions )
             [ -n "$model" ] && run_flags+=( --model "$model" )
-            run_flags+=( ${hf_run_flags[@]+"${hf_run_flags[@]}"} )
             cmd_run "$idea_id" --provider "$provider" "${run_flags[@]}"
         else
             echo -e "${RED}[ERROR]${NC} Could not extract idea ID from submit output — run manually with: ./neurico run <idea_id>"
