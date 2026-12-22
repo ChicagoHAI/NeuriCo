@@ -69,9 +69,12 @@ constraint, exclude or time. This variable replaces the resource defaults.
 Queue time counts toward a managed run budget. The runtime passes a limited
 environment to jobs. Configure dependencies explicitly in the shared environment.
 
-During authorized execution, workers use `hitl-slurm list` to see outstanding
-experiments and the last ten finished submissions in this run. Scoring jobs
-are private to the runtime. Workers use `hitl-slurm submit SCRIPT`, then
+During authorized execution, `hitl-slurm list` returns all active experiments
+in the `active` array. `hitl-slurm list --all` also returns every inactive
+experiment from this run in `inactive`, newest submissions first. After a
+worker replacement, use `--all` to check for jobs that finished during the
+handoff. Both views exclude private scoring jobs and earlier launches.
+Workers use `hitl-slurm submit SCRIPT`, then
 `hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
 The helper returns a private log directory. Each submission has a `job.json`
 and separate output and error files under `.neurico/runs/<launch>/slurm/<submission>/`.

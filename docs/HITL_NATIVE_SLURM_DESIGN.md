@@ -51,7 +51,7 @@ Reuse [NativeSlurm.jobs](../src/core/native_slurm.py) under the workspace lease.
 
 Use one experiment selector for list, status, wait, cancel and phase completion. Retain completed, failed and cancelled records for inspection. A verified terminal failure alone does not block finish. Pending, running, suspended, completing, requeued, held and unresolved jobs block it, including jobs awaiting accounting. Missing scheduler evidence must never appear as an empty list.
 
-In [hitl_slurm.py](../src/core/hitl_slurm.py), list all outstanding experiments and recent outcomes, including jobs that finished during handoff. Return IDs or unresolved keys, states, scripts and log locations. Exclude scorers from every worker operation, including direct ID lookups. In the [managed skill](../templates/hitl/dsi-slurm-native/SKILL.md), instruct a replacement to resume any held command first, then inspect this list before submitting duplicate work. Update the replacement prompt with a short handoff summary when execution is authorized.
+In [hitl_slurm.py](../src/core/hitl_slurm.py), `hitl-slurm list` shows all active experiments. `hitl-slurm list --all` adds every inactive experiment from the current launch across all stages and workers. Both views include IDs or unresolved keys, states, scripts and log locations. Exclude scorers from every worker operation, including direct ID lookups. The [managed skill](../templates/hitl/dsi-slurm-native/SKILL.md) instructs a replacement to resume any held command first, then use `--all` to check for jobs that finished during handoff before submitting more work.
 
 ## Ordering and concurrency
 

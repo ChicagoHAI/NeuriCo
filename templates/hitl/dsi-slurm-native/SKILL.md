@@ -11,9 +11,11 @@ in scheduled jobs. Planning, read-only review and proposal work cannot launch jo
 Never run the sealed scorer yourself.
 
 1. Resume any held request first. During authorized execution run
-   `hitl-slurm list` to see active jobs and recent outcomes. Managed jobs can
-   outlive a worker. Inspect their logs and outputs before submitting more
-   work. Continue monitoring existing jobs instead of duplicating them.
+   `hitl-slurm list` to see all active experiments. Managed jobs can outlive
+   a worker. After a handoff, use `hitl-slurm list --all` to see every active
+   and inactive experiment in this run, including jobs that finished while
+   the worker was being replaced. Inspect logs and outputs, and continue
+   monitoring existing jobs before submitting more work.
    Inspect available resources and the approved plan. Write a bash script in
    the workspace. Put resource directives such as #SBATCH --time=00:05:00
    after the shebang. Use explicit paths to the shared research environment.

@@ -12,7 +12,9 @@ from core.hitl_tool_client import HitlToolClientError, post_to_runtime, runtime_
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="hitl-slurm")
     commands = parser.add_subparsers(dest="operation", required=True)
-    commands.add_parser("list", help="Show outstanding experiments and recent outcomes")
+    listing = commands.add_parser("list", help="Show all active experiments in this run")
+    listing.add_argument("--all", action="store_true",
+                         help="Also show every inactive experiment in this run")
     submit = commands.add_parser("submit")
     submit.add_argument("script")
     submit.add_argument("--key", default=uuid4().hex, help="Reuse this key after a lost response")

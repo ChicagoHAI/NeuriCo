@@ -1,5 +1,6 @@
 The previous worker left behind background jobs when it ended its session.
 Runtime confirmed that its local processes have stopped. Inspect partial
 outputs before relying on them. Resume any held request first.
-Managed Slurm jobs can still be running. When authorized to execute with
-hitl-slurm, run hitl-slurm list before starting more work.
+Managed Slurm jobs can still be running. When authorized to execute, use
+hitl-slurm list for active jobs and hitl-slurm list --all to check for
+experiments that finished during handoff before starting more work.

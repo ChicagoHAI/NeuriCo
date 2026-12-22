@@ -193,6 +193,44 @@ def test_worker_commands_and_phase_gate(tmp_path, scheduler, mode, monkeypatch):
             runtime.clear_idea_tool_context()
 
 
+def test_list_all_includes_full_launch_history_only(tmp_path, scheduler):
+    previous = slurm.NativeSlurm(tmp_path, "previous")
+    previous.connect()
+    previous.submit("experiment", "job.sh", stage="resource_finder", key=uuid4().hex)
+    with slurm.managed_compute(tmp_path, "current", slurm.NATIVE) as service:
+        # Recovery leaves a cancelled job in the registry from another launch.
+        assert len(service.jobs) == 1 and not scheduler.live
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object())
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        try:
+            runtime.begin_slurm_worker("work")
+
+            def listing(*flags):
+                return json.loads(subprocess.check_output(
+                    ["hitl-slurm", "list", *flags], env=runtime.idea_tool_env(),
+                    cwd=tmp_path, timeout=10, text=True,
+                ))
+
+            assert listing() == {"ok": True, "active": []}
+            assert listing("--all") == {"ok": True, "active": [], "inactive": []}
+            finished = []
+            for stage in ("resource_finder", "rule_maker"):
+                for _ in range(6):
+                    job = service.submit("experiment", "job.sh", stage=stage, key=uuid4().hex)
+                    finished.append(job["id"])
+                    scheduler.live.pop(job["id"])
+            service.refresh("experiment")
+            active = service.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
+            current = listing()
+            assert set(current) == {"ok", "active"}
+            assert [job["id"] for job in current["active"]] == [active["id"]]
+            history = listing("--all")
+            assert history["active"] == current["active"]
+            assert [job["id"] for job in history["inactive"]] == finished[::-1]
+        finally:
+            runtime.clear_idea_tool_context()
+
+
 @pytest.mark.parametrize("mode", ["auto", "full"])
 def test_launch_exception_abandons_experiments_but_leaves_scorer(tmp_path, scheduler, mode):
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
@@ -491,6 +529,7 @@ def test_managed_skill_for_each_provider(tmp_path, scheduler):
         for provider in ("claude", "codex", "agy"):
             skill = tmp_path / provider_skill_root(provider) / "dsi-slurm-native" / "SKILL.md"
             assert "hitl-slurm submit" in skill.read_text()
+            assert "hitl-slurm list --all" in skill.read_text()
             assert "dsi-slurm-artifacts" not in skill.read_text()
     runner._copy_workspace_resources(tmp_path, compute_backend=slurm.NATIVE)
     assert "dsi-slurm-artifacts" in skill.read_text()
@@ -623,7 +662,8 @@ sys.exit(20)
             with pytest.raises(ProcessLookupError):
                 os.killpg(int((private / "worker-pgid").read_text()), 0)
             assert "local processes have stopped" in prompt
-            assert "hitl-slurm list" in prompt and "100" in prompt
+            assert "hitl-slurm list --all" in prompt and "100" in prompt
+            assert "expired" in cli(launches[0], "hitl-slurm", "list", "--all", ok=False)
             assert env["NEURICO_SLURM_OWNER"] != launches[0]["NEURICO_SLURM_OWNER"]
             assert "expired" in cli(launches[0], "hitl-slurm", "cancel", "100", ok=False)
             assert "expired" in cli(launches[0], "hitl-finish-phase", "--summary", "Late", ok=False)
@@ -632,7 +672,12 @@ sys.exit(20)
             active, = json.loads(cli(env, "hitl-slurm", "list"))["active"]
             assert active["id"] == "100"
             scheduler.live.clear()
-            assert json.loads(cli(env, "hitl-slurm", "wait", "100"))["state"] == "COMPLETED"
+            finished = json.loads(cli(env, "hitl-slurm", "wait", "100"))
+            assert finished["state"] == "COMPLETED"
+            assert json.loads(cli(env, "hitl-slurm", "list")) == {"ok": True, "active": []}
+            history = json.loads(cli(env, "hitl-slurm", "list", "--all"))
+            assert history["active"] == []
+            assert [(j["id"], j["state"]) for j in history["inactive"]] == [("100", "COMPLETED")]
             cli(env, "hitl-finish-phase", "--summary", "Experiment completed")
             return {"success": True}
 
@@ -689,9 +734,10 @@ def test_registry_across_workers_and_revisions(tmp_path, scheduler, monkeypatch,
         with pytest.raises(HitlValidationError, match="expired"):
             runtime.slurm_command({"operation": "submit", "owner": original, **submission})
         assert command("submit", **submission)["id"] == first["id"]
-        history = command("list")
+        history = command("list", all=True)
+        assert command("list") == {"active": history["active"]}
         assert [job["id"] for job in history["active"]] == ["102"]
-        assert [(job["id"], job["state"]) for job in history["recent"]] == [("101", "FAILED")]
+        assert [(job["id"], job["state"]) for job in history["inactive"]] == [("101", "FAILED")]
         for op in ("status", "cancel"):
             with pytest.raises(HitlValidationError, match="Unknown job"):
                 command(op, id="100")
@@ -705,7 +751,8 @@ def test_registry_across_workers_and_revisions(tmp_path, scheduler, monkeypatch,
         assert command("cancel", id="102")["state"] == "STOPPED"
         assert list(scheduler.live) == ["100"]
         runtime.transition_worker_stage("review")
-        assert command("list")["active"] == []
+        assert command("list") == {"active": []}
+        assert [j["state"] for j in command("list", all=True)["inactive"]] == ["STOPPED", "FAILED"]
         assert runtime.finish_tool_phase({}, invocation=current)["final"]
         accepted.assert_called_once()
         assert len(scheduler.history) == 3

@@ -7203,7 +7203,8 @@ class HitlRuntime:
                     "\n\nManaged Slurm jobs survive worker replacement. "
                     f"Last known outstanding jobs: {ids or 'none'}. "
                     "Resume any held request first. When authorized to execute, run "
-                    "hitl-slurm list and check existing results before submitting more work."
+                    "hitl-slurm list for active experiments and hitl-slurm list --all "
+                    "to check for work that finished during handoff before submitting more."
                 )
         if WORKER_INSTRUCTIONS not in prompt:
             prompt += "\n\n" + WORKER_INSTRUCTIONS

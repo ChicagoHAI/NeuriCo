@@ -31,7 +31,8 @@ from core.hitl_util import atomic_write_json, utc_now
 NATIVE = "dsi-slurm-native"
 WORKER_INSTRUCTIONS = """Managed native Slurm (shared filesystem)
 Keep the controller lightweight. Only during authorized execution or revision,
-check hitl-slurm list for existing jobs before submitting more work.
+check hitl-slurm list for active experiments. Use hitl-slurm list --all
+to see all experiments in this run, including jobs finished during handoff.
 Use hitl-slurm submit SCRIPT followed by hitl-slurm wait JOB_ID for preprocessing,
 smoke tests, training and preflight. Use hitl-slurm status JOB_ID or hitl-slurm cancel JOB_ID
 as needed. Set resources with #SBATCH in SCRIPT. Use explicit shared paths
@@ -394,9 +395,10 @@ class NativeSlurm:
         if operation == "list":
             self.refresh("experiment")
             jobs = self._experiment_jobs()
-            active = [self._summary(j) for j in jobs if not j["done"]]
-            recent = [j for j in jobs if j["done"]][-10:]
-            return {"active": active, "recent": [self._summary(j) for j in reversed(recent)]}
+            result = {"active": [self._summary(j) for j in jobs if not j["done"]]}
+            if payload.get("all") is True:
+                result["inactive"] = [self._summary(j) for j in reversed(jobs) if j["done"]]
+            return result
         if operation == "submit":
             script = (self.root / payload["script"]).resolve()
             if not script.is_relative_to(self.root) or not script.is_file():
