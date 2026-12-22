@@ -55,6 +55,7 @@ from core.agent_cli import (
     build_agent_environment,
 )
 from core.scorer import run_scorer
+from core.native_slurm import check_scoring_interruption, service_for
 from core.hitl_scoring_workspace import (
     discard_isolated_scoring_workspace,
     prepare_isolated_scoring_artifacts,
@@ -2300,7 +2301,7 @@ class ResearchPipelineOrchestrator:
                 remove_remote_workspace,
             )
 
-            if is_dsi_slurm_native_backend(idea):
+            if is_dsi_slurm_native_backend(idea) and not service_for(self.work_dir):
                 dsi_remote_info = build_native_workspace_info(self.work_dir)
                 print(f"DSI native workspace (shared FS): {dsi_remote_info['remote_root']}")
             elif is_dsi_slurm_backend(idea):
@@ -2874,6 +2875,7 @@ class ResearchPipelineOrchestrator:
                     )
                     self.state.complete_stage(SCORER_STAGE, score_evidence_available, scorer_result)
                 except Exception as exc:
+                    check_scoring_interruption(self.work_dir)
                     scorer_result = {"success": False, "error": f"Runtime isolated scorer failed: {exc}"}
                     self.state.complete_stage(SCORER_STAGE, False, scorer_result)
                 scored_checkpoint_sha = str(
@@ -3913,6 +3915,7 @@ class ResearchPipelineOrchestrator:
                         scoring_result,
                     )
                 except Exception as exc:
+                    check_scoring_interruption(self.work_dir)
                     scoring_result = {
                         "success": False,
                         "error": f"Runtime isolated scorer failed: {exc}",

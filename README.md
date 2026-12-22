@@ -330,12 +330,13 @@ when you want one complete pass without iterative improvement.
 <summary>Running on the DSI cluster (<code>dsi-slurm-native</code>)</summary>
 
 Do not wrap the whole NeuriCo run in one `sbatch` job. The controller is
-lightweight and runs on the login node. The agent submits each experiment as
+lightweight and runs on a [DSI session node](https://cluster-policy.ds.uchicago.edu/using-the-cluster/login-nodes/).
+In the standalone workflow, the agent submits each experiment as
 its own `sbatch` job, and the sealed scorer runs in a separate `srun` job, so
 no single job has to last for the whole run.
 
 1. Clone NeuriCo and run `uv sync` on the shared `/net/...` filesystem, then
-   log in to your provider CLI once on the login node.
+   log in to your provider CLI once on the session node.
 2. Some compute nodes do not mount `/home`. Keep `uv`, its Python and cache, and
    model caches on the shared filesystem, for example in your shell profile:
 
@@ -346,13 +347,13 @@ no single job has to last for the whole run.
    ```
 
    `sbatch` passes your environment to the jobs the agent submits.
-3. Start the controller in `tmux` (or similar) on the login node:
+3. Start the controller in `tmux` (or similar) on the session node:
 
    ```bash
    uv run python src/core/runner.py <idea_id> --compute-backend dsi-slurm-native
    ```
 
-4. If the controller is interrupted, resume from the best checkpoint. This
+4. For standalone AutoResearch, resume an interrupted run from its best checkpoint. This
    cancels the interrupted attempt's Slurm jobs first:
 
    ```bash
@@ -448,6 +449,14 @@ research agents and asks for your input at key decisions. You can review plans
 and proposals, give feedback, and guide which research directions continue.
 The web and terminal interfaces connect to the same manager conversation and
 workspace.
+
+#### Native Slurm
+
+For Ordinary research, AutoResearch and baseline construction, choose **Native Slurm**
+in web setup or `dsi-slurm-native` in the terminal `/run` dialog. Auto and Full
+share job tracking, isolated scoring and cleanup. Restarting cancels outstanding
+managed jobs before the normal HITL recovery process. See the
+[managed Slurm guide](docs/HITL_AUTORESEARCH.md#native-slurm).
 
 #### Web interface
 

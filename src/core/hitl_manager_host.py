@@ -1044,6 +1044,12 @@ class HitlTerminalChannel(UserChannel):
                 "Auto [Y] (Y/n): ", default=True, cancellable=True
             )
             hitl_mode = "auto" if auto else "full"
+            default_compute = status.get("compute_backend", "local")
+            compute_backend = self._read_choice(
+                f"Compute [{default_compute}] (local/dsi-slurm-native): ",
+                default_compute, {"local", "dsi-slurm-native"},
+                "Choose local or dsi-slurm-native.", cancellable=True,
+            )
             proposal_mode = SINGLE_PROPOSAL_MODE
             proposer_count = None
             reviewer_count = None
@@ -1182,6 +1188,7 @@ class HitlTerminalChannel(UserChannel):
                     "operation": operation,
                     "workflow": workflow,
                     "hitl_mode": hitl_mode,
+                    "compute_backend": compute_backend,
                     "write_paper": write_paper,
                     "paper_style": paper_style,
                     "github": github,

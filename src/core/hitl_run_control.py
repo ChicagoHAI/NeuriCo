@@ -336,7 +336,7 @@ class HitlRunStopControl:
     def stop_reason(self) -> str:
         requested_by = str(self.record().get("requested_by", "")).strip()
         return (
-            requested_by if requested_by in {"provider_unavailable", "budget_exhausted"}
+            requested_by if requested_by in {"provider_unavailable", "budget_exhausted", "slurm_failure"}
             else "user_requested"
         )
 

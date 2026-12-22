@@ -256,7 +256,7 @@ class _RecoveryManager:
         self.completed.set()
 
 
-def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool):
+def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool, mode: str):
     """Create the durable boundary left by process loss during initial scoring."""
     subprocess.run(["git", "init", "-q", str(work_dir)], check=True)
     (work_dir / "base.txt").write_text("pre-experiment\n", encoding="utf-8")
@@ -288,7 +288,7 @@ def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool):
         templates_dir=Path(__file__).resolve().parents[1] / "templates",
         hitl_manager=manager,
         hitl_autoresearch=True,
-        hitl_mode="auto",
+        hitl_mode=mode,
     )
     orchestrator._arm_experiment_runner_recovery_checkpoint()
     sealed_dir = seal_scoring_files(work_dir)
@@ -385,12 +385,13 @@ def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool):
     return orchestrator, manager, source_sha, scorer_result
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("score_cached", [False, True])
 def test_initial_scoring_resumes_without_rerunning_experiment(
-    tmp_path, monkeypatch, score_cached
+    tmp_path, monkeypatch, score_cached, mode
 ):
     orchestrator, manager, source_sha, scorer_result = _seed_interrupted_initial_scoring(
-        tmp_path, score_cached=score_cached
+        tmp_path, score_cached=score_cached, mode=mode
     )
     state_before = HitlRuntimeState(tmp_path).snapshot()
     candidate_before = (tmp_path / "candidate" / "model.py").read_bytes()

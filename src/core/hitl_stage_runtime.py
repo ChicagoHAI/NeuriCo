@@ -648,7 +648,16 @@ def run_worker_with_replacements(
             worker_name=worker_name,
         )
 
-    result = launch_worker(
+    def launch(text: str, prefix: str, *, record_continuation: bool):
+        if not getattr(runtime, "_slurm", None):
+            return launch_worker(text, prefix, record_continuation=record_continuation)
+        try:
+            return launch_worker(runtime.begin_slurm_worker(text), prefix,
+                                 record_continuation=record_continuation)
+        finally:
+            runtime.end_slurm_worker()
+
+    result = launch(
         prompt,
         log_prefix,
         record_continuation=record_continuation,
@@ -657,7 +666,7 @@ def run_worker_with_replacements(
     recovery_index = 0
     while finish.get("replacement"):
         recovery_index += 1
-        result = launch_worker(
+        result = launch(
             str(finish["prompt_block"]),
             f"{log_prefix}_recovery_{recovery_index}",
             record_continuation=False,

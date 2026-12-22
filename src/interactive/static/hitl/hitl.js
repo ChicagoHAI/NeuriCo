@@ -657,6 +657,10 @@
       runIsActive && Number.isFinite(live.budget_deadline_at)
         ? q("span", { class: "run-budget", "data-budget-deadline": live.budget_deadline_at, title: "Time budget remaining", text: formatBudgetRemaining(live.budget_deadline_at) })
         : null,
+      live.compute_backend === "dsi-slurm-native" && (runIsActive || Object.keys(live.slurm_jobs || {}).length)
+        ? q("span", { class: "status-mode", text: runIsActive ? "Native Slurm" : "Check Slurm jobs",
+            title: Object.entries(live.slurm_jobs || {}).map(([id, status]) => id + " " + status).join(", ") || "Native Slurm" })
+        : null,
       runIsActive ? q("span", { class: "status-mode", title: "Active research mode", text: `${live.operation === "construct_baseline" ? "Baseline construction" : live.workflow === "ordinary" ? "Ordinary" : "AutoResearch"} · ${live.hitl_mode === "auto" ? "Auto" : "HITL"}` }) : null,
       q("span", { class: `connection ${state.stale ? "warning" : ""}`, text: state.stale ? "Workspace data unavailable" : "Connected" }),
       state.route === "conversation" ? runControl : null,
@@ -865,6 +869,10 @@
     const provider = q("select", { id: "run-provider", "data-focus-key": "run-provider" }); providers.forEach(([value, label]) => provider.append(q("option", { value, text: label }))); provider.value = state.provider; provider.onchange = () => { state.provider = provider.value; };
     const workflow = q("select", { id: "run-workflow", "data-focus-key": "run-workflow", ...(workflowLocked ? { disabled: "disabled", title: "The workspace research workflow cannot be changed" } : {}) }); [["autoresearch", "AutoResearch"], ["ordinary", "Ordinary"]].forEach(([value, label]) => workflow.append(q("option", { value, text: label }))); workflow.value = state.runDraft.workflow; workflow.onchange = () => { state.runDraft.workflow = workflow.value; render({ preserveScroll: true }); };
     const focused = q("input", { id: "run-focused-autoresearch", type: "checkbox", "data-focus-key": "run-focused-autoresearch", ...(workflowLocked ? { disabled: "disabled", title: "The workspace focused mode cannot be changed" } : {}) }); focused.checked = state.runDraft.focusedAutoresearch; focused.onchange = () => { state.runDraft.focusedAutoresearch = focused.checked; };
+    const compute = q("select", { id: "run-compute", "data-focus-key": "run-compute" });
+    compute.append(q("option", { value: "local", text: "Local" }), q("option", { value: "dsi-slurm-native", text: "Native Slurm" }));
+    compute.value = transientFor().computeBackend || live.compute_backend || "local";
+    compute.onchange = () => { transientFor().computeBackend = compute.value; };
     const hitlMode = q("select", { id: "run-hitl-mode", "data-focus-key": "run-hitl-mode" }); [["full", "No"], ["auto", "Yes"]].forEach(([value, label]) => hitlMode.append(q("option", { value, text: label }))); hitlMode.value = state.runDraft.hitlMode; hitlMode.onchange = () => { state.runDraft.hitlMode = hitlMode.value; };
     const proposalMode = q("select", { id: "run-proposal-mode", "data-focus-key": "run-proposal-mode" }); [["single", "Single"], ["independent_ranked", "Independent ranked"], ["collaborative", "Collaborative"]].forEach(([value, label]) => proposalMode.append(q("option", { value, text: label }))); proposalMode.value = state.runDraft.proposalMode; proposalMode.onchange = () => { state.runDraft.proposalMode = proposalMode.value; render({ preserveScroll: true }); };
     const proposerCount = q("input", { id: "run-proposer-count", type: "number", min: "2", max: "5", step: "1", required: "required", value: state.runDraft.proposerCount, "data-focus-key": "run-proposer-count" }); proposerCount.oninput = () => { state.runDraft.proposerCount = proposerCount.value; proposerCount.setCustomValidity(""); };
@@ -882,7 +890,7 @@
     const row = (label, control) => q("label", { class: "run-row" }, [q("span", { text: label }), control]);
     const start = () => {
       if (constructingBaseline) {
-        launchRun({ provider: provider.value, operation: "construct_baseline", workflow: "ordinary", hitl_mode: hitlMode.value, github: github.checked });
+        launchRun({ provider: provider.value, operation: "construct_baseline", workflow: "ordinary", hitl_mode: hitlMode.value, compute_backend: compute.value, github: github.checked });
         return;
       }
       const autoresearch = workflow.value === "autoresearch";
@@ -894,7 +902,7 @@
         return;
       }
       iterations.setCustomValidity("");
-      const payload = { provider: provider.value, operation: "research", workflow: workflow.value, hitl_mode: hitlMode.value, write_paper: paper.checked, paper_style: style.value, github: github.checked };
+      const payload = { provider: provider.value, operation: "research", workflow: workflow.value, hitl_mode: hitlMode.value, compute_backend: compute.value, write_paper: paper.checked, paper_style: style.value, github: github.checked };
       payload.focused_autoresearch = focused.checked;
       if (autoresearch) {
         payload.proposal_mode = proposalMode.value;
@@ -979,7 +987,7 @@
       planningMode,
       collaborativePlanningSetup ? q("div", { class: "run-counts" }, [row("Team size", planningParticipantCount), row("Rounds", planningDiscussionRounds)]) : null,
     ]) : null;
-    return q("section", { class: "run-panel" }, [q("div", { class: "run-title" }, [q("h2", { text: title }), icon("×", "Close research setup", () => { state.runPanel = false; render(); })]), canConstructBaseline ? row("Action", operation) : null, row("Model", provider), constructingBaseline ? null : row("Research", workflow), row("Auto", hitlMode), constructingBaseline ? null : q("label", { class: "check-row" }, [focused, q("span", { text: "Focused mode" })]), proposals, planning, autoresearchSetup ? row("Iterations", iterations) : null, autoresearchSetup ? row("Budget", timeLimit) : null, constructingBaseline ? null : q("label", { class: "check-row" }, [paper, q("span", { text: "Write paper" })]), constructingBaseline ? null : row("Style", style), q("label", { class: "check-row" }, [github, q("span", { text: "Publish to GitHub" })]), q("div", { class: "run-actions" }, [icon("▶", title, start, "run-start")])]);
+    return q("section", { class: "run-panel" }, [q("div", { class: "run-title" }, [q("h2", { text: title }), icon("×", "Close research setup", () => { state.runPanel = false; render(); })]), canConstructBaseline ? row("Action", operation) : null, row("Model", provider), row("Compute", compute), constructingBaseline ? null : row("Research", workflow), row("Auto", hitlMode), constructingBaseline ? null : q("label", { class: "check-row" }, [focused, q("span", { text: "Focused mode" })]), proposals, planning, autoresearchSetup ? row("Iterations", iterations) : null, autoresearchSetup ? row("Budget", timeLimit) : null, constructingBaseline ? null : q("label", { class: "check-row" }, [paper, q("span", { text: "Write paper" })]), constructingBaseline ? null : row("Style", style), q("label", { class: "check-row" }, [github, q("span", { text: "Publish to GitHub" })]), q("div", { class: "run-actions" }, [icon("▶", title, start, "run-start")])]);
   }
   function conversation() {
     const shell = q("main", { class: "conversation-shell" }); const thread = q("div", { class: "thread" }); const request = state.snapshot?.inbox?.pending_request; const requestId = String(request?.conversation_record_id || "");
@@ -1204,7 +1212,7 @@
     } catch (error) { if (!operationIsCurrent(operation)) return; transient.notice = error.message; render(); }
   }
   async function cancelTurn() { transientFor().notice = "Cancellation is not available yet."; render(); }
-  async function launchRun(payload) { const operation = workspaceOperation("/run"); const transient = transientFor(operation.key); try { await post(operation.path, payload); if (!operationIsCurrent(operation)) return; state.runPanel = false; transient.notice = ""; await refresh(); } catch (error) { if (!operationIsCurrent(operation)) return; transient.notice = error.message; render(); } }
+  async function launchRun(payload) { const operation = workspaceOperation("/run"); const transient = transientFor(operation.key); try { await post(operation.path, payload); if (!operationIsCurrent(operation)) return; state.runPanel = false; delete transient.computeBackend; transient.notice = ""; await refresh(); } catch (error) { if (!operationIsCurrent(operation)) return; transient.notice = error.message; render(); } }
   function requestRunStopConfirmation() {
     state.stopConfirmation = {
       ...workspaceOperation("/run/stop"),

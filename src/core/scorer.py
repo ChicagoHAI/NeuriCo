@@ -59,7 +59,7 @@ def _resolve_python_executable(work_dir: Path) -> str:
     return sys.executable
 
 
-# dsi-slurm-native: NeuriCo itself runs on a shared login node, where heavy
+# dsi-slurm-native: NeuriCo itself runs on a shared controller host, where heavy
 # evaluation is not allowed. eval.py is run inside a Slurm job via `srun`
 # instead (the workspace is on the shared filesystem, so paths are identical).
 DSI_SCORER_SRUN_ARGS_ENV = "NEURICO_DSI_SCORER_SRUN_ARGS"
@@ -191,7 +191,10 @@ def run_scorer(
     launch_timeout = timeout
 
     from core.dsi_slurm_remote import is_dsi_slurm_native_backend
-    if is_dsi_slurm_native_backend(idea):
+    from core.native_slurm import scoring_service
+
+    service = scoring_service()
+    if service is None and is_dsi_slurm_native_backend(idea):
         cmd, launch_timeout = _dsi_native_scorer_command(cmd, work_dir, timeout)
         print("   Compute backend dsi-slurm-native: running eval.py in a Slurm job via srun")
 
@@ -208,15 +211,18 @@ def run_scorer(
     try:
         from core.agent_runner import run_prebuilt_cli_agent
 
-        launch = run_prebuilt_cli_agent(
-            command_argv=cmd,
-            prompt="",
-            work_dir=work_dir,
-            log_file=log_path,
-            transcript_file=scoring_dir / "eval_transcript.txt",
-            env=os.environ.copy(),
-            timeout=launch_timeout,
-        )
+        if service:
+            launch = service.score(work_dir, cmd, timeout)
+        else:
+            launch = run_prebuilt_cli_agent(
+                command_argv=cmd,
+                prompt="",
+                work_dir=work_dir,
+                log_file=log_path,
+                transcript_file=scoring_dir / "eval_transcript.txt",
+                env=os.environ.copy(),
+                timeout=launch_timeout,
+            )
         return_code = launch.get("return_code")
         stopped = bool(launch.get("stopped"))
         if stopped:
@@ -233,7 +239,10 @@ def run_scorer(
     elapsed = time.time() - start_time
 
     results: Optional[Dict[str, Any]] = None
-    if not results_path.exists():
+    if service and error:
+        # A failed batch job can leave a syntactically valid partial result.
+        pass
+    elif not results_path.exists():
         results_err = f"{RESULTS_FILE_NAME} was not produced"
         error = f"{error}; {results_err}" if error else results_err
     else:

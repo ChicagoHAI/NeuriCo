@@ -410,6 +410,10 @@ class HitlTerminalUI:
             budget = terminal_safe_text(live.get("budget_remaining") or "").strip()
             if budget:
                 lines.append(f"  Budget remaining: {budget}")
+        if live.get("compute_backend") == "dsi-slurm-native":
+            lines.append("  Compute: Native Slurm")
+            for job_id, state in live.get("slurm_jobs", {}).items():
+                lines.append(f"  Job {terminal_safe_text(job_id)}: {terminal_safe_text(state)}")
         if live.get("proposal_mode") == "independent_ranked":
             proposer_count = terminal_safe_text(live.get("proposer_count") or "").strip()
             reviewer_count = terminal_safe_text(live.get("reviewer_count") or "").strip()

@@ -1,0 +1,478 @@
+"""Tracked Slurm batch jobs for managed runs on a shared filesystem.
+
+The workspace lease serializes launches. The lock below also serializes local
+HTTP worker requests, background scoring and cleanup within one launch.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+from uuid import uuid4
+
+from core.compute_backend import normalize_compute_backend
+from core.hitl_paths import hitl_run_control_dir
+from core.hitl_run_control import (
+    active_hitl_run_stop_control,
+    hitl_run_stop_requested,
+    raise_if_hitl_run_stop_requested,
+)
+from core.hitl_util import atomic_write_json, utc_now
+
+NATIVE = "dsi-slurm-native"
+WORKER_INSTRUCTIONS = """Managed native Slurm (shared filesystem)
+Keep the controller lightweight. Only during authorized execution or revision,
+use hitl-slurm submit SCRIPT, then hitl-slurm wait JOB_ID for preprocessing,
+smoke tests, training and preflight. Use hitl-slurm status or cancel JOB_ID
+as needed. Set resources with #SBATCH in SCRIPT. Use explicit shared paths
+for the research environment. Keep scientific results in the requested paths.
+Do not submit directly with sbatch or srun, use SSH, run heavy work locally,
+or invoke the sealed scorer. Wait for every job before hitl-finish-phase.
+If the helper is unavailable this phase does not permit batch jobs."""
+# Treat preemption, requeue, suspended, completing and unknown states as live.
+TERMINAL = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
+            "NODE_FAIL", "OUT_OF_MEMORY", "REVOKED", "TIMEOUT"}
+POLL_SECONDS = 15
+CLEANUP_SECONDS = 60
+_SERVICES: dict[Path, NativeSlurm] = {}
+
+
+class SlurmError(RuntimeError):
+    """A scheduler operation failed or could not be verified."""
+
+
+def service_for(work_dir: Path) -> NativeSlurm | None:
+    return _SERVICES.get(Path(work_dir).resolve())
+
+
+_SCORER = ContextVar("native_slurm_scorer", default=None)
+
+
+@contextmanager
+def scoring_scope(public_workspace):
+    token = _SCORER.set(service_for(public_workspace))
+    try:
+        yield
+    finally:
+        _SCORER.reset(token)
+
+
+def scoring_service():
+    return _SCORER.get()
+
+
+def compute_state(work_dir):
+    path = hitl_run_control_dir(work_dir) / "compute.json"
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text())
+    if not isinstance(state, dict) or not state.get("backend"):
+        raise SlurmError("Invalid managed compute state")
+    normalize_compute_backend(state["backend"])
+    return state
+
+
+def managed_backend(work_dir, requested):
+    saved = compute_state(work_dir).get("backend")
+    return normalize_compute_backend(saved if requested is None else requested)
+
+
+def _batch_env():
+    # Do not forward manager credentials, worker tool tokens or ambient
+    # SBATCH_* overrides into a batch job.
+    names = {"HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH",
+             "MODULEPATH", "LOADEDMODULES", "SLURM_CONF", "SLURM_CONF_SERVER",
+             "HF_HOME", "XDG_CACHE_HOME", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"}
+    return {k: v for k, v in os.environ.items() if k in names}
+
+
+class NativeSlurm:
+    def __init__(self, workspace, launch_id, *, run=None):
+        self.root = Path(workspace).resolve()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", launch_id):
+            raise SlurmError("Invalid Slurm launch ID")
+        self.launch = launch_id
+        self.run = run or subprocess.run
+        # Use the actual uid accepted by squeue, independent of shell overrides.
+        self.user = str(os.getuid()) if hasattr(os, "getuid") else ""
+        self.failure = None
+        self.interrupted = []
+        self.lock = threading.RLock()
+        self.closed = False
+        self.jobs = {}
+        self.cluster = ""
+        self.accounting_since = {}
+
+    def abort(self, error):
+        """Wake blocked workers without turning a scheduler outage into a score."""
+        self.failure = error
+        self.closed = True
+        control = active_hitl_run_stop_control()
+        if control and control.work_dir == self.root:
+            control.request(requested_by="slurm_failure")
+
+    def close(self):
+        with self.lock:
+            if not self.closed or any(not job["done"] for job in self.jobs.values()):
+                self.closed = True
+                self.cancel()
+            if self.failure:
+                raise self.failure
+
+    def command(self, *args, cwd=None, timeout=20, check=True):
+        try:
+            result = self.run(list(args), cwd=cwd or self.root, env=_batch_env(),
+                              text=True, capture_output=True, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SlurmError(f"{args[0]} unavailable or timed out: {exc}") from exc
+        if check and result.returncode:
+            raise SlurmError(f"{args[0]} failed: {result.stderr.strip()[:500]}")
+        return result
+
+    def connect(self):
+        config = self.command("scontrol", "show", "config").stdout
+        match = re.search(r"(?m)^\s*ClusterName\s*=\s*(\S+)", config)
+        if not match:
+            raise SlurmError("Cannot determine the local Slurm cluster")
+        self.cluster = match[1]
+
+    def _directory(self, job):
+        return self.root / ".neurico" / "runs" / job["launch"] / "slurm" / job["key"]
+
+    def _save(self, job, **changes):
+        record = {**job, **changes, "updated_at": utc_now()}
+        directory = self._directory(record)
+        if directory.resolve() != directory:
+            raise SlurmError("Unexpected symlink in Slurm record path")
+        atomic_write_json(directory / "job.json", record)
+        job.update(record)
+        self.jobs[job["key"]] = job
+        self._publish()
+
+    def _publish(self):
+        live = {j["id"] or j["key"]: j["state"] for j in self.jobs.values() if not j["done"]}
+        atomic_write_json(hitl_run_control_dir(self.root) / "compute.json",
+                          {"backend": NATIVE, "jobs": live})
+
+    def recover(self):
+        """Run under the workspace lease, before any HITL restore or retry."""
+        runs = self.root / ".neurico" / "runs"
+        if not runs.exists():
+            return
+        for path in runs.glob("*/slurm/*/job.json"):
+            try:
+                job = json.loads(path.read_text())
+            except (ValueError, OSError) as exc:
+                raise SlurmError(f"Unreadable Slurm record {path}") from exc
+            fields = ("key", "id", "launch", "user", "workspace", "cluster", "cwd", "state", "owner")
+            if (not isinstance(job, dict) or job.get("version") != 1
+                    or not all(isinstance(job.get(k), str) for k in fields)
+                    or type(job.get("done")) is not bool or self._directory(job) != path.parent
+                    or path.resolve() != path or not re.fullmatch("[a-f0-9]{32}", job["key"])
+                    or job["key"] in self.jobs):
+                raise SlurmError(f"Invalid Slurm record {path}")
+            if not job["done"]:
+                self.jobs[job["key"]] = job
+        if self.jobs:
+            self.connect()
+            self.cancel()
+            self.interrupted = [j["id"] for j in self.jobs.values()
+                                if j["owner"] != "scorer" and j["state"] == "STOPPED"]
+
+    def _queue(self, timeout=20):
+        result = self.command("squeue", "--local", "-h", "-u", self.user,
+                              "--states=all", "-o", "%i|%j|%T|%Z", timeout=timeout)
+        rows = []
+        for line in result.stdout.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("|", 3)
+            if len(parts) != 4 or not parts[0].split("_")[0].split("+")[0].isdigit():
+                raise SlurmError("Unexpected squeue output, cannot verify job ownership")
+            task, name, state, directory = parts
+            rows.append((task.split("_")[0].split("+")[0], name, state, directory))
+        return rows
+
+    def check_workspace(self):
+        """Report untracked writers, never cancel them by directory alone."""
+        with self.lock:
+            rows = self._queue()
+            known = {("neurico-" + j["key"], j["cwd"]) for j in self.jobs.values()
+                     if not j["done"]}
+            unknown = [jid for jid, name, state, cwd in rows
+                       if state not in TERMINAL and (name, cwd) not in known
+                       and (cwd == str(self.root) or cwd.startswith(str(self.root) + "/"))]
+            if unknown:
+                raise SlurmError("Review untracked Slurm jobs in this workspace before proceeding: "
+                                 + ", ".join(sorted(set(unknown))))
+            return rows
+
+    def _inspect(self, job, rows):
+        if (job["cluster"], job["user"], job["workspace"]) != (self.cluster, self.user, str(self.root)):
+            raise SlurmError(f"Wrong workspace, cluster or user for job {job['id']}")
+        tag = "neurico-" + job["key"]
+        matches = [(jid, state) for jid, name, state, cwd in rows
+                   if name == tag and cwd == job["cwd"]]
+        if not job["id"]:
+            ids = {jid for jid, _ in matches}
+            if len(ids) != 1:
+                raise SlurmError(f"Cannot resolve interrupted submission {tag}. Check Slurm accounting.")
+            self._save(job, id=ids.pop())
+        jid = job["id"]
+        if not re.fullmatch("[0-9]+", jid) or any(
+            (name != tag or cwd != job["cwd"]) for i, name, _, cwd in rows if i == jid
+        ) or any(i != jid for i, _ in matches):
+            raise SlurmError(f"Conflicting scheduler identity for {tag} ({jid}). Check the job manually.")
+        states = {state for _, state in matches}
+        active = states - TERMINAL
+        if active:
+            state = ",".join(sorted(active))
+            if state != job["state"]:
+                self._save(job, state=state)
+            return True
+        return False
+
+    def _account(self, job):
+        result = self.command("sacct", "-X", "-n", "-P", "-j", job["id"],
+                              "-o", "JobID,JobName%64,State,ExitCode")
+        outcomes = []
+        for line in result.stdout.splitlines():
+            fields = line.split("|")
+            if len(fields) != 4 or fields[1] != "neurico-" + job["key"]:
+                continue
+            task, _, raw, code = fields
+            if task.split("_")[0] != job["id"]:
+                continue
+            state = raw.split()[0] if raw else ""
+            if state not in TERMINAL:
+                return
+            outcomes.append((task, state, code))
+        if outcomes:
+            failure = next((s for _, s, code in outcomes if s != "COMPLETED" or code != "0:0"), None)
+            self._save(job, done=True, state=("FAILED" if failure == "COMPLETED" else failure)
+                       or "COMPLETED", outcomes=outcomes)
+
+    def refresh(self, owner, *, phase_finish=False):
+        with self.lock:
+            jobs = [j for j in self.jobs.values() if j["owner"] == owner and not j["done"]]
+            if jobs or phase_finish:
+                rows = self.check_workspace() if phase_finish else self._queue()
+                for job in jobs:
+                    if not self._inspect(job, rows):
+                        self._account(job)
+                        if not job["done"]:
+                            start = self.accounting_since.setdefault(job["key"], time.monotonic())
+                            if time.monotonic() - start > 120:
+                                raise SlurmError(
+                                    f"No terminal accounting for {job['id']}. Check sacct before retrying."
+                                )
+                            if job["state"] != "ACCOUNTING":
+                                self._save(job, state="ACCOUNTING")
+                    else:
+                        self.accounting_since.pop(job["key"], None)
+            return [j for j in jobs if not j["done"]]
+
+    def cancel(self, *, owner=None, key=None):
+        """Acknowledge cleanup only after a fresh all-state queue check."""
+        with self.lock:
+            jobs = [j for j in self.jobs.values() if not j["done"]
+                    and (owner is None or j["owner"] == owner)
+                    and (key is None or j["key"] == key)]
+            if not jobs:
+                return
+            deadline = time.monotonic() + CLEANUP_SECONDS
+            sent = set()
+            try:
+                while jobs:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise SlurmError("Timed out waiting for cancellation")
+                    rows = self._queue(timeout=min(20, remaining))
+                    for job in jobs[:]:
+                        if not self._inspect(job, rows):
+                            self._save(job, done=True, state="STOPPED" if job["key"] in sent else "INACTIVE")
+                            jobs.remove(job)
+                        elif job["key"] not in sent:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise SlurmError("Cancellation deadline exceeded")
+                            self.command("scancel", "--job-name=neurico-" + job["key"],
+                                         job["id"], check=False, timeout=min(15, remaining))
+                            sent.add(job["key"])
+                    if jobs:
+                        time.sleep(min(3, max(0, deadline - time.monotonic())))
+            except SlurmError as exc:
+                ids = ", ".join(j["id"] or j["key"] for j in jobs)
+                error = SlurmError(f"Slurm cleanup pending for {ids}. Check the queue and retry. {exc}")
+                if service_for(self.root) is self:
+                    self.abort(error)
+                raise error from exc
+
+    def submit(self, owner, script, *, key, stage, cwd=None, resources=()):
+        with self.lock:
+            raise_if_hitl_run_stop_requested()
+            if self.closed or not re.fullmatch("[a-f0-9]{32}", key):
+                raise SlurmError("Submission closed or invalid submission ID")
+            if key in self.jobs:
+                job = self.jobs[key]
+                if job["owner"] != owner or job["script"] != str(script):
+                    raise SlurmError("Submission key is already in use")
+                if not job["id"]:
+                    # Never submit twice after losing sbatch's response. Any
+                    # orphan recovered by tag is still held, so cancel it.
+                    self.cancel(owner=owner, key=key)
+                    raise SlurmError(f"Interrupted submission {key} was cancelled. Use a fresh key.")
+                return job
+            cwd = Path(cwd or self.root).resolve()
+            job = dict(version=1, launch=self.launch, workspace=str(self.root), cwd=str(cwd),
+                       owner=owner, stage=stage, user=self.user, cluster=self.cluster,
+                       script=str(script), key=key, id="", state="SUBMITTING", done=False,
+                       submitted_at=utc_now())
+            self._save(job)
+            directory = self._directory(job)
+            result = self.command(
+                "sbatch", "--hold", "--parsable", "--job-name=neurico-" + key,
+                f"--chdir={cwd}", f"--output={directory}/slurm_%A_%a.out",
+                f"--error={directory}/slurm_%A_%a.err", *resources, str(script),
+                cwd=cwd, check=False,
+            )
+            if result.returncode:
+                self._save(job, state="REJECTED", done=True)
+                raise SlurmError("sbatch rejected the job: " + result.stderr.strip()[:500])
+            jid, _, cluster = result.stdout.strip().partition(";")
+            if not jid.isdigit() or (cluster and cluster != self.cluster):
+                raise SlurmError("Cannot verify sbatch response for neurico-" + key)
+            self._save(job, id=jid, state="HELD")
+            raise_if_hitl_run_stop_requested()
+            try:
+                self.command("scontrol", "release", jid)
+            except SlurmError:
+                self.cancel(owner=owner, key=key)
+                raise
+            self._save(job, state="PENDING")
+            return job
+
+    def worker_command(self, owner, stage, payload):
+        operation = payload.get("operation")
+        if operation == "submit":
+            script = (self.root / payload["script"]).resolve()
+            if not script.is_relative_to(self.root) or not script.is_file():
+                raise SlurmError("Expected a batch script in this workspace")
+            for line in script.read_text().splitlines():
+                if line.lstrip().startswith("#SBATCH") and re.search(
+                    r"\s(?:--clusters?\b|-M|hetjob\b)", line
+                ):
+                    raise SlurmError("Managed jobs must target one local Slurm cluster.")
+            job = self.submit(owner, script, key=payload["key"], stage=stage)
+        else:
+            job = next((j for j in self.jobs.values()
+                        if j["owner"] == owner and j["id"] == payload.get("id")), None)
+            if not job:
+                raise SlurmError("Unknown job for this worker")
+            if operation == "cancel":
+                self.cancel(owner=owner, key=job["key"])
+            elif operation == "status":
+                self.refresh(owner)
+            else:
+                raise SlurmError("Unsupported Slurm operation")
+        return {"id": job["id"], "state": job["state"], "done": job["done"],
+                "logs": str(self._directory(job).relative_to(self.root))}
+
+    def score(self, cwd, cmd, timeout):
+        try:
+            return self._score(cwd, cmd, timeout)
+        except (SlurmError, OSError, ValueError) as exc:
+            error = SlurmError(f"Native Slurm scorer unavailable: {exc}")
+            self.abort(error)
+            raise error from exc
+
+    def _score(self, cwd, cmd, timeout):
+        key = uuid4().hex
+        script = self.root / ".neurico" / "runs" / self.launch / "scorer" / (key + ".sh")
+        if script.resolve() != script:
+            raise SlurmError("Unexpected symlink in Slurm scorer path")
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/bash\nexec " + shlex.join(cmd) + "\n")
+        options = shlex.split(os.environ.get("NEURICO_DSI_SCORER_ARGS",
+                               "--partition=general --gres=gpu:1 --cpus-per-task=8 --mem=32G"))
+        if any(not re.fullmatch(r"--(partition|gres|cpus-per-task|mem|account|qos|constraint|time|exclude)=\S+", opt)
+               for opt in options):
+            raise SlurmError("Invalid NEURICO_DSI_SCORER_ARGS. Use --resource=value options.")
+        if not any(opt.startswith("--time=") for opt in options):
+            options.append(f"--time={max(1, ((timeout or 600) + 59) // 60)}")
+        try:
+            job = self.submit("scorer", script, key=key, stage="scorer", cwd=cwd, resources=options)
+            while not job["done"]:
+                if hitl_run_stop_requested():
+                    return {"stopped": True, "return_code": None}
+                self.refresh("scorer")
+                if not job["done"]:
+                    for _ in range(POLL_SECONDS * 4):
+                        if hitl_run_stop_requested():
+                            break
+                        time.sleep(0.25)
+            return {"return_code": 0 if job["state"] == "COMPLETED" else 1}
+        finally:
+            self.cancel(owner="scorer", key=key)
+
+
+def cleanup(work_dir, *, owner=None):
+    service = service_for(work_dir)
+    if service:
+        service.cancel(owner=owner)
+        if service.failure:
+            raise service.failure
+
+
+def check_scoring_interruption(work_dir):
+    """Leave the existing prepared scoring handoff intact for recovery."""
+    service = service_for(work_dir)
+    if service:
+        if service.failure:
+            raise service.failure
+        raise_if_hitl_run_stop_requested()
+
+
+@contextmanager
+def managed_compute(work_dir, launch_id, backend):
+    """Keep ownership through all worker and scoring threads under the run lease."""
+    root = Path(work_dir).resolve()
+    service = NativeSlurm(root, launch_id)
+    service.recover()
+    previous = compute_state(root).get("backend", "local")
+    if previous != backend and NATIVE in (previous, backend):
+        from core.hitl_runtime_state import HitlRuntimeState, worker_command_requires_resume
+
+        state = HitlRuntimeState(root)
+        if (state.worker_continuation() or worker_command_requires_resume(state.pending_worker_command())
+                or state.stage_planning_discussion_attachment()):
+            raise SlurmError("Finish the pending HITL work with its original compute backend first.")
+    if backend != NATIVE:
+        if previous == NATIVE:
+            atomic_write_json(hitl_run_control_dir(root) / "compute.json", {"backend": backend})
+        yield None
+        return
+    for binary in ("sbatch", "scontrol", "squeue", "scancel", "sacct"):
+        if not shutil.which(binary):
+            raise SlurmError(f"Native Slurm requires {binary} on the controller host")
+    if not service.cluster:
+        service.connect()
+    # Check controller access before launching a provider or modifying research files.
+    service.check_workspace()
+    service._publish()
+    _SERVICES[root] = service
+    try:
+        yield service
+    finally:
+        try:
+            service.close()
+        finally:
+            _SERVICES.pop(root, None)

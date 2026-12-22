@@ -689,7 +689,7 @@ Location: {run_dir}
 COMPUTE BACKEND: dsi-slurm-native
 ════════════════════════════════════════════════════════════════════════════════
 
-NeuriCo is running directly on the DSI cluster (login or head node). This
+NeuriCo is running directly on the DSI cluster (controller host). This
 workspace is on the cluster's shared filesystem, so Slurm jobs can read and
 write it in place. There is no remote workspace, no SSH hop, and no rsync.
 
@@ -697,7 +697,7 @@ Use the `{skill_root}/dsi-slurm-native/` skill for any training, evaluation,
 or batch execution. Before writing or submitting Slurm jobs, read
 `{dsi_native_skill_path}` and follow its guidance.
 
-This machine is a shared login node: do not run training, evaluation, model
+Keep the controller lightweight. Do not run training, evaluation, model
 selection, benchmarking, scored-output generation, smoke tests, or
 result-changing validation here. Local commands may inspect files, edit code,
 prepare scripts, package inputs, and verify results that jobs wrote.
@@ -901,8 +901,13 @@ and the general workflow, ALWAYS follow the user's instructions.
             code_workflow = "✓ Write Python scripts in src/ directory for experiments and analysis"
             code_reminder = "- Write Python scripts (.py) in src/ for experiments (NOT Jupyter notebooks)"
 
-        compute_backend_section = self._generate_compute_backend_section(
-            idea_spec or {}, mode="experiment", provider=provider
+        from core.native_slurm import WORKER_INSTRUCTIONS, service_for
+
+        compute_backend_section = (
+            WORKER_INSTRUCTIONS if service_for(Path(work_dir))
+            else self._generate_compute_backend_section(
+                idea_spec or {}, mode="experiment", provider=provider
+            )
         )
         try:
             max_directions = int((idea_spec or {}).get('max_directions', 3))

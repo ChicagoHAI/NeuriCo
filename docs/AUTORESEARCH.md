@@ -42,7 +42,7 @@ checkpoint, discards the incomplete attempt, and continues:
 When NeuriCo runs on the DSI cluster itself, use `--compute-backend
 dsi-slurm-native`. The agent submits each experiment as its own `sbatch` job
 from the workspace (on the shared filesystem), so no single job has to cover
-the whole AutoResearch run. Keep the controller alive on the login node (for
+the whole AutoResearch run. Keep the controller alive on the session node (for
 example in `tmux`), and if it is interrupted, resume with:
 
 ```bash
@@ -66,7 +66,7 @@ new attempt.
 
 With `dsi-slurm-native`, the sealed scorer (`scoring/eval.py`) also runs in a
 Slurm job (`srun`, default `--partition=general --gres=gpu:1 --cpus-per-task=8
---mem=32G`) rather than on the login node. Override the resources with
+--mem=32G`) rather than on the session node. Override the resources with
 `NEURICO_DSI_SCORER_SRUN_ARGS`. `--scorer-timeout` becomes the job's `--time`
 limit, and NeuriCo waits up to an extra `NEURICO_DSI_SCORER_QUEUE_WAIT`
 seconds (default 7200) for the job to be scheduled.

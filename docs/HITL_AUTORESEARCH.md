@@ -36,6 +36,55 @@ visible after an interruption.
 The Docker commands run both the manager and research workers in the container.
 The local commands run both through the local `uv` environment.
 
+## Native Slurm
+
+Run the local `uv` interface on a host that can submit Slurm jobs. At DSI, follow
+the [session node guidance](https://cluster-policy.ds.uchicago.edu/using-the-cluster/login-nodes/).
+Keep NeuriCo, the workspace, its parent directory and the research Python
+environment on shared storage visible at the same paths on compute nodes.
+Check your account, partition, file permissions, locking and Python environment
+with a small batch job before running a long experiment.
+
+Select **Compute → Native Slurm** in the web interface or enter
+`dsi-slurm-native` at the terminal `/run` compute prompt. Local is the initial
+default. The workspace remembers native selection on restart. Resolve pending
+work before switching backends. Both Auto and Full use the same mechanism for
+Ordinary research, AutoResearch and baseline construction.
+
+NeuriCo requires `sbatch`, `scontrol`, `squeue`, `sacct` and `scancel` on the
+controller. Jobs must support held submission, release and accounting. There
+is no SSH transfer or local fallback. Worker scripts select resources with
+`#SBATCH`. Managed scoring runs in its own batch job from the private scorer
+worktree. Its defaults are the general partition, one GPU, eight CPUs, 32 GB
+of memory and ten minutes when the managed scorer timeout is unset. To use
+a CPU-only profile, set the following before launching the interface, adjusting
+the partition and time for your site.
+
+```bash
+export NEURICO_DSI_SCORER_ARGS="--partition=general --cpus-per-task=4 --mem=8G --time=00:20:00"
+```
+
+Use `--option=value` for partition, account, qos, gres, cpus-per-task, mem,
+constraint, exclude or time. This variable replaces the resource defaults.
+Queue time counts toward a managed run budget. The runtime passes a limited
+environment to jobs. Configure dependencies explicitly in the shared environment.
+
+During authorized execution, workers use `hitl-slurm submit SCRIPT`, then
+`hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
+The helper returns a private log directory. Each submission has a `job.json`
+and separate output and error files under `.neurico/runs/<launch>/slurm/<submission>/`.
+Keep scientific outputs in the normal workspace locations.
+
+The runtime blocks phase finish while jobs are pending. Stop and budget expiry
+cancel managed jobs. After an unexpected interruption, launch the same workspace
+again. NeuriCo cancels verified outstanding jobs before existing HITL recovery.
+It does not adopt running allocations. If cleanup cannot be confirmed, check the
+reported job ID or `neurico-<submission>` tag with the same cluster account,
+restore scheduler access and retry. NeuriCo never cancels untracked jobs by
+directory alone. Direct shell submissions bypass tracking.
+
+See the [implementation plan and cluster checks](HITL_NATIVE_SLURM_DESIGN.md).
+
 ## Design Goals
 
 The HITL path is organized around five invariants:

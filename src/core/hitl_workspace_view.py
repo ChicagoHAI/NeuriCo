@@ -134,6 +134,7 @@ class HitlWorkspaceView:
             self._path_revision(self.work_dir / ".neurico" / "pipeline_state.json"),
             self._path_revision(hitl_launch_status_path(self.work_dir)),
             self._path_revision(hitl_run_control_dir(self.work_dir)),
+            self._path_revision(hitl_run_control_dir(self.work_dir) / "compute.json"),
             self._path_revision(self.root / "manager" / "inbox.json"),
             idea_revision,
             self._path_revision(self.root / "autoresearch_state.json"),
@@ -733,6 +734,9 @@ class HitlWorkspaceView:
         owner_checked: bool = False,
     ) -> Dict[str, Any]:
         """Interpret runtime facts once for every HITL user interface."""
+        from core.native_slurm import compute_state
+
+        compute = compute_state(self.work_dir)
         if not owner_checked:
             owner = active_hitl_workspace_run(self.work_dir)
         pipeline = self._pipeline_state()
@@ -913,6 +917,8 @@ class HitlWorkspaceView:
                 "focused_autoresearch": (
                     focused_autoresearch if operation == "research" else False
                 ),
+                "compute_backend": (owner or {}).get("compute_backend") or compute.get("backend", "local"),
+                "slurm_jobs": compute.get("jobs", {}),
                 "hitl_mode": hitl_mode if hitl_mode in {"full", "auto"} else "full",
                 "provider": provider,
                 "started_at": started_at,

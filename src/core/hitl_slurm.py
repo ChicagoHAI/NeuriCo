@@ -1,0 +1,39 @@
+"""Thin worker client. Only the controller may submit or cancel jobs."""
+import argparse
+import json
+import os
+import sys
+import time
+from uuid import uuid4
+
+from core.hitl_tool_client import HitlToolClientError, post_to_runtime, runtime_error
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="hitl-slurm")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    submit = commands.add_parser("submit")
+    submit.add_argument("script")
+    submit.add_argument("--key", default=uuid4().hex, help="Reuse this key after a lost response")
+    for name in ("status", "wait", "cancel"):
+        commands.add_parser(name).add_argument("id")
+    payload = vars(parser.parse_args(argv))
+    payload["owner"] = os.environ.get("NEURICO_SLURM_OWNER")
+    wait = payload["operation"] == "wait"
+    if wait:
+        payload["operation"] = "status"
+    try:
+        while True:
+            result = post_to_runtime("/slurm", payload)
+            if not wait or result["done"]:
+                print(json.dumps(result))
+                return int(wait and result["state"] != "COMPLETED")
+            time.sleep(15)
+    except HitlToolClientError as exc:
+        if "key" in payload:
+            print(f"Retry the same submission with --key {payload['key']}", file=sys.stderr)
+        return runtime_error("hitl-slurm", str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

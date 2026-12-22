@@ -91,6 +91,7 @@ from core.hitl_runtime_state import (
     HitlRuntimeStateError,
     worker_command_requires_resume,
 )
+from core.native_slurm import check_scoring_interruption
 from core.hitl_scoring_workspace import (
     discard_isolated_scoring_workspace,
     prepare_isolated_scoring_artifacts,
@@ -7881,6 +7882,7 @@ class HitlAutoResearchController:
                         artifact_snapshot_id=artifact_snapshot_id,
                     )
                 except Exception as exc:
+                    check_scoring_interruption(self.work_dir)
                     scorer_result = {
                         "success": False,
                         "error": f"AutoResearch isolated scorer raised an exception: {exc}",

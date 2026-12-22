@@ -237,9 +237,15 @@ def _with_hitl_workspace_run_ownership(method):
                 },
                 install_control=not bool(arguments.arguments["hitl_research"]),
             )
+            from core.native_slurm import managed_backend, managed_compute
             from core.pipeline_orchestrator import PipelineState
 
             PipelineState.require_compatible_workflow(work_dir, workflow)
+            backend = managed_backend(work_dir, arguments.arguments["compute_backend"])
+            arguments.arguments["compute_backend"] = backend
+            service = stack.enter_context(managed_compute(
+                work_dir, control.request_id if control else uuid4().hex, backend
+            ))
             if baseline_construction:
                 from core.hitl_autoresearch import (
                     managed_baseline_construction_eligibility,
@@ -264,6 +270,8 @@ def _with_hitl_workspace_run_ownership(method):
                 # Stop owned manager writers before recovery and lease release,
                 # even when startup or final status publication raises.
                 host_scope.close()
+                if service:
+                    service.close()
                 stopped = (
                     owns_control
                     and control is not None
@@ -449,7 +457,7 @@ class ResearchRunner:
         bootstrap_autoresearch_baseline: bool = False,
         hitl_bootstrap_autoresearch_baseline: bool = False,
         proposer_timeout: int = 900,
-        compute_backend: str = "local",
+        compute_backend: Optional[str] = None,
         hitl_research: Optional[str] = None,
         hitl_autoresearch: Optional[str] = None,
         hitl_continue_autoresearch: Optional[str] = None,
@@ -1966,6 +1974,11 @@ https://github.com/ChicagoHAI/neurico
                         remove_managed_skill(dst_skill_dir)
                         continue
 
+                    if skill_dir.name == "dsi-slurm-native":
+                        from core.native_slurm import service_for
+
+                        if service_for(work_dir):
+                            skill_dir = skills_src.parent / "hitl" / "dsi-slurm-native"
                     if install_managed_skill(skill_dir, dst_skill_dir, render):
                         copied += 1
                     else:
@@ -2081,6 +2094,9 @@ https://github.com/ChicagoHAI/neurico
             autoresearch: Preserve the scored checkpoint during publication
                 and keep dataset links out of the workspace README.
         """
+        from core.native_slurm import cleanup
+
+        cleanup(work_dir)
         publication: Optional[Dict[str, Any]] = None
 
         # Ordinary runs include the dataset link in their final GitHub commit.
@@ -2314,7 +2330,7 @@ def main():
     )
     parser.add_argument(
         "--compute-backend",
-        default="local",
+        default=None,
         choices=["local", "dsi-slurm", "dsi-slurm-native", "modal"],
         help="Compute backend for experiment/comment execution (default: local)",
     )

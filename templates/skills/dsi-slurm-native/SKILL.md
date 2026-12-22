@@ -1,6 +1,6 @@
 ---
 name: dsi-slurm-native
-description: Use the University of Chicago Data Science Institute Slurm cluster when NeuriCo itself is running on the cluster (login/head node, shared filesystem). Submit sbatch jobs directly from the workspace with no SSH or rsync, monitor Slurm safely, and keep all outputs in the workspace. Use only when NeuriCo is run with --compute-backend dsi-slurm-native.
+description: Use the University of Chicago Data Science Institute Slurm cluster when NeuriCo itself is running on the cluster (session node, shared filesystem). Submit sbatch jobs directly from the workspace with no SSH or rsync, monitor Slurm safely, and keep all outputs in the workspace. Use only when NeuriCo is run with --compute-backend dsi-slurm-native.
 tags:
   - compute-backend
   - training
@@ -39,7 +39,7 @@ If any prerequisite is missing, report the blocker instead of guessing.
 
 ## Core Rules
 
-- This machine is a shared login node. Do not run training, evaluation,
+- This machine hosts the controller. Do not run training, evaluation,
   selection, benchmarking, scored-output generation, heavy preprocessing, or
   any result-changing command here. Those must run inside Slurm jobs.
 - Local commands may inspect files, edit code, write sbatch scripts, and
