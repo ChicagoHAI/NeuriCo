@@ -615,6 +615,97 @@ def test_readme_link_added_before_github_push(tmp_path, workspace):
     assert "https://huggingface.co/datasets/alice/repo" in seen["readme"]
 
 
+@pytest.mark.parametrize("local_data", [False, True])
+def test_autoresearch_upload_preserves_checkpoint_and_continuation(
+    tmp_path, monkeypatch, capsys, local_data
+):
+    from git import Repo
+
+    from core.autoresearch import validate_continue_autoresearch_workspace
+    from core.github_manager import GitHubManager
+    from core.idea_manager import IdeaManager
+    from core.pipeline_orchestrator import ResearchPipelineOrchestrator
+
+    remote = Repo.init(tmp_path / "remote.git", bare=True)
+    ws = init_repo(tmp_path / "study", str(remote.git_dir))
+    readme = write(ws / "README.md", "# My Study\n")
+    write(ws / "results/metrics.json", '{"score": 1}')
+    for name in ("results.json", "interface.md", "eval.py"):
+        write(ws / "scoring" / name, "{}")
+
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, use_github=True)
+    runner.idea_manager = IdeaManager(tmp_path / "ideas")
+    idea = {"title": "My Study", "metadata": {"github_repo_name": "study"}}
+    if local_data:
+        source = write(tmp_path / "source.csv", "x\n1\n")
+        idea["local_resources"] = {"datasets": [{"path": str(source)}]}
+    idea_id = runner.idea_manager.submit_idea({"idea": idea}, validate=False)
+    runner.project_root = ROOT
+    runner._copy_workspace_resources = Mock()
+    runner.github_manager.get_workspace_path.return_value = ws
+    git_manager = GitHubManager.__new__(GitHubManager)
+    runner.github_manager.commit_and_push = git_manager.commit_and_push
+    monkeypatch.setattr(
+        ResearchPipelineOrchestrator, "run_pipeline", Mock(return_value={"success": True})
+    )
+
+    options = dict(write_paper=False, paper_style="default", autoresearch_iterations=0)
+    fresh = runner.run_research(idea_id, autoresearch=True, **options)
+    assert fresh["success"]
+    checkpoint = fresh["autoresearch"]["current_best_sha"]
+    assert readme.read_text() == "# My Study\n"
+    assert remote.commit("main").hexsha == checkpoint
+    assert validate_continue_autoresearch_workspace(ws) == checkpoint
+    assert api.card()
+    url = "https://huggingface.co/datasets/alice/study"
+    assert runner.idea_manager.get_idea(idea_id)["idea"]["metadata"]["hf_dataset_url"] == url
+    assert url in capsys.readouterr().out
+
+    resumed = runner.run_research(idea_id, continue_autoresearch=True, **options)
+    assert resumed["success"]
+    assert runner.hf_dataset_upload["status"] == "uploaded"
+    assert validate_continue_autoresearch_workspace(ws) == checkpoint
+    assert not Repo(ws).is_dirty(untracked_files=True)
+    assert remote.commit("main").hexsha == checkpoint
+
+
+def test_hitl_bootstrap_upload_preserves_selected_checkpoint(tmp_path, monkeypatch):
+    from core.autoresearch import CheckpointManager
+    from core.hitl_frontier import HitlFrontierStore
+
+    ws = init_repo(tmp_path / "study", "https://github.com/O/study.git")
+    readme = write(ws / "README.md", "# Baseline\n")
+    write(ws / "results/metrics.json", '{"score": 1}')
+    checkpoints = CheckpointManager(ws)
+    checkpoint = checkpoints.create_checkpoint("Baseline").sha
+    frontier = HitlFrontierStore(ws)
+    frontier.initialize_root(
+        node_sha=checkpoint,
+        plan_text="Plan",
+        objective_score={"score": 1},
+        reason_for_acceptance="Baseline",
+    )
+    node = SimpleNamespace(success=True, mode="bootstrap", current_best_sha=checkpoint, reason="")
+    monkeypatch.setattr(
+        "core.hitl_autoresearch.construct_bootstrap_hitl_baseline", Mock(return_value=node)
+    )
+    runner = make_runner(tmp_path, api=FakeHfApi(), use_github=True)
+    runner.project_root = ROOT
+    runner._copy_workspace_resources = Mock()
+    runner.github_manager.get_workspace_path.return_value = ws
+    runner.github_manager.commit_and_push.return_value = True
+
+    result = runner.run_research(
+        "idea_1", hitl_bootstrap_autoresearch_baseline=True, paper_style="default"
+    )
+    assert result["success"]
+    assert runner.hf_dataset_upload["status"] == "uploaded"
+    assert readme.read_text() == "# Baseline\n"
+    assert not checkpoints.repo.is_dirty(untracked_files=True)
+    assert checkpoints.current_sha() == frontier.state()["selected_frontier_node_sha"] == checkpoint
+
+
 def test_no_readme_link_without_github(tmp_path, workspace):
     runner = make_runner(tmp_path, api=FakeHfApi())
     before = (workspace / "README.md").read_text()

@@ -1033,7 +1033,14 @@ class ResearchRunner:
                     write_workspace_contract=not (hitl and not hitl_research),
                 )
             else:
-                stage_local_resources(work_dir, idea)
+                # Keep post-run publication metadata out of the scored idea.yaml
+                # when re-staging local resources for a published checkpoint.
+                published_dataset = (idea_spec.get("metadata") or {}).get("hf_dataset_url")
+                stage_local_resources(
+                    work_dir,
+                    idea,
+                    write_workspace_contract=not (continue_autoresearch and published_dataset),
+                )
 
         if hitl:
             from core.hitl_lock import select_hitl_manager_provider
@@ -1130,6 +1137,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                     publish_github=not hitl_stop_requested,
                 )
 
@@ -1214,6 +1222,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                     publish_github=not hitl_stop_requested,
                 )
 
@@ -1278,6 +1287,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                 )
 
             result = {
@@ -1488,6 +1498,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=not autoresearch,
                     publish_github=not hitl_stop_requested,
                 )
 
@@ -2018,6 +2029,8 @@ https://github.com/ChicagoHAI/neurico
         success: bool,
         push_existing: bool = False,
         publish_github: bool = True,
+        *,
+        update_readme: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Finalize research execution: commit to GitHub and update status.
@@ -2029,19 +2042,24 @@ https://github.com/ChicagoHAI/neurico
             title: Research title
             provider: AI provider used
             success: Whether research succeeded
-            push_existing: Push an already committed HITL checkpoint even when
+            push_existing: Push an already committed checkpoint even when
                 finalization has no new working-tree changes.
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
+            update_readme: Disable for AutoResearch so a dataset link cannot
+                move HEAD past the saved checkpoint.
         """
         publication: Optional[Dict[str, Any]] = None
 
-        # Publish datasets/ before the GitHub push so the README link to the
-        # Hub dataset is part of the pushed checkpoint. A stopped HITL run
-        # awaiting rollback publishes nothing.
+        # Ordinary runs include the dataset link in their final GitHub commit.
         self.hf_dataset_upload = None
         if publish_github:
-            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+            upload = self._publish_hf_dataset(
+                idea_id, work_dir, github_url, title, update_readme=update_readme
+            )
+            if not update_readme and upload and upload.get("status") == "uploaded":
+                # AutoResearch already committed the scored workspace.
+                push_existing = True
 
         # Commit and push to GitHub if enabled
         if publish_github and self.use_github and self.github_manager:
@@ -2130,12 +2148,14 @@ https://github.com/ChicagoHAI/neurico
         work_dir: Path,
         github_url: Optional[str],
         title: str,
+        *,
+        update_readme: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Upload the run's own data to the Hugging Face Hub when --hf-dataset is set.
 
         Never raises: a failed upload is reported and the run continues.
-        Records the dataset in the idea metadata and, when the run publishes
-        to GitHub, links it from the workspace README.md.
+        Records the dataset in the idea metadata and optionally links it
+        from the workspace README.md when publishing to GitHub.
         """
         self.hf_dataset_upload = None
         manager = getattr(self, "hf_manager", None)
@@ -2208,9 +2228,7 @@ https://github.com/ChicagoHAI/neurico
                 "   ⚠️  Could not record the dataset in the idea metadata: "
                 f"{sanitize_text(str(e))}"
             )
-        if github_url and getattr(self, "use_github", False) and getattr(
-            self, "github_manager", None
-        ):
+        if update_readme and github_url and self.use_github and self.github_manager:
             try:
                 if add_dataset_link_to_readme(Path(work_dir), upload["repo_id"], upload["url"]):
                     print("   Linked the dataset from README.md")

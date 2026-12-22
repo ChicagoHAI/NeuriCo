@@ -133,11 +133,14 @@ It also works with `--hitl-research` / `--hitl-autoresearch` started from
 `hitl-cli` `/run` do not upload; use `hf-upload` afterwards.
 
 The upload happens once, at the end of the run, before the final GitHub push.
-When the run publishes to GitHub, NeuriCo adds a "Data on Hugging Face" link
-to the workspace `README.md` so the push includes it. The dataset URL is
-printed and recorded in the idea's metadata as `hf_dataset_repo_id`,
-`hf_dataset_url`, `hf_dataset_private` and, with a collection,
-`hf_collection_url`.
+For ordinary research published to GitHub, NeuriCo adds a "Data on Hugging
+Face" link to the workspace `README.md`. For AutoResearch, including baseline
+construction and continuation, the uploader leaves the README unchanged
+to preserve the saved checkpoint.
+
+In both cases, NeuriCo prints the dataset URL and records the upload in the
+idea's metadata under `hf_dataset_repo_id`, `hf_dataset_url`,
+`hf_dataset_private` and, with a collection, `hf_collection_url`.
 
 A failed upload prints a warning and never fails the research run. A stopped
 HITL run does not upload. Large uploads are committed in batches of 500
