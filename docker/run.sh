@@ -1310,7 +1310,7 @@ format_status() {
         if [ "$is_secret" = "true" ]; then
             echo -e "${GREEN}[SET: $(mask_value "$val")]${NC}"
         else
-            echo -e "${GREEN}[SET: $val]${NC}"
+            printf '%b[SET: %s]%b\n' "$GREEN" "$val" "$NC"
         fi
     else
         echo -e "${DIM}[NOT SET]${NC}"
@@ -1322,12 +1322,15 @@ format_status() {
 config_set_env() {
     local var_name="$1"
     local value="$2"
+    # Escape sed replacement syntax and the delimiter only for in-place edits.
+    local escaped_value
+    escaped_value=$(printf '%s\n' "$value" | sed 's/[\\&|]/\\&/g')
     if grep -q "^${var_name}=" "$PROJECT_ROOT/.env" 2>/dev/null; then
-        sed_inplace "s|^${var_name}=.*|${var_name}=${value}|" "$PROJECT_ROOT/.env"
+        sed_inplace "s|^${var_name}=.*|${var_name}=${escaped_value}|" "$PROJECT_ROOT/.env"
     elif grep -q "^# *${var_name}=" "$PROJECT_ROOT/.env" 2>/dev/null; then
-        sed_inplace "s|^# *${var_name}=.*|${var_name}=${value}|" "$PROJECT_ROOT/.env"
+        sed_inplace "s|^# *${var_name}=.*|${var_name}=${escaped_value}|" "$PROJECT_ROOT/.env"
     else
-        echo "${var_name}=${value}" >> "$PROJECT_ROOT/.env"
+        printf '%s=%s\n' "$var_name" "$value" >> "$PROJECT_ROOT/.env"
     fi
 }
 
@@ -1406,7 +1409,7 @@ prompt_text() {
         echo -ne "    > ${DIM}[Enter to skip]${NC} "
     fi
     local value=""
-    read value < /dev/tty
+    read -r value < /dev/tty
 
     if [ -z "$value" ]; then
         REPLY="$default_val"
@@ -1915,7 +1918,7 @@ cmd_config() {
         # Hugging Face dataset upload (--hf-dataset / hf-upload); token is [9]
         echo -e "  ${BOLD}Hugging Face Datasets${NC}  ${DIM}— optional; org/collection for --hf-dataset and hf-upload (token: [9])${NC}"
         echo -e "    ${BOLD}[12]${NC} Hugging Face Org ....... $(format_status HF_ORG false)"
-        echo -e "    ${BOLD}[13]${NC} HF Collection .......... $(format_status HF_COLLECTION false)"
+        printf '    %b[13]%b HF Collection .......... %s\n' "$BOLD" "$NC" "$(format_status HF_COLLECTION false)"
         echo ""
 
         echo -e "    ${BOLD}[q]${NC}  Save & exit"
@@ -2014,7 +2017,7 @@ cmd_config() {
                     "Uploaded datasets are added to this collection (created if missing). Leave empty for none."
                 if [ -n "$REPLY" ]; then
                     config_set_env "HF_COLLECTION" "$REPLY"
-                    echo -e "    ${GREEN}[OK]${NC} HF_COLLECTION set to $REPLY"
+                    printf '    %b[OK]%b HF_COLLECTION set to %s\n' "$GREEN" "$NC" "$REPLY"
                 else
                     echo -e "    ${DIM}[SKIP]${NC} No change"
                 fi

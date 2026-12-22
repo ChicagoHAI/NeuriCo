@@ -367,6 +367,29 @@ def test_run_sh_syntax():
     subprocess.run(["bash", "-n", str(RUN_SH)], check=True)
 
 
+@pytest.mark.parametrize("entry", ["HF_COLLECTION=Old\n", "# HF_COLLECTION=Old\n", ""])
+@pytest.mark.parametrize("title", [
+    "Research & Development",
+    "Research | Development",
+    r"Research\Development",
+    "NeuriCo runs",
+    r"R&D | results\new\1",
+])
+def test_config_preserves_collection_title(tmp_path, entry, title):
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"HF_ORG=Team\n{entry}", encoding="utf-8")
+
+    status = _bash(
+        'PROJECT_ROOT="$PWD"\n'
+        f"config_set_env HF_COLLECTION {shlex.quote(title)}\n"
+        "GREEN= NC= format_status HF_COLLECTION false",
+        tmp_path,
+    )
+
+    assert status == f"[SET: {title}]\n"
+    assert env_file.read_text(encoding="utf-8") == f"HF_ORG=Team\nHF_COLLECTION={title}\n"
+
+
 @pytest.mark.parametrize("flags", [
     ["--submit", "--no-github"],
     ["--submit", "--run", "--hf-dataset", "--hf-collection", "Runs"],
