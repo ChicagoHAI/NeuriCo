@@ -89,7 +89,7 @@ validate_env() {
     # Check API keys (optional - CLIs use OAuth, but keys needed for some features)
     # OPENAI_API_KEY: Required for IdeaHub integration and paper-finder
     # GITHUB_TOKEN: Required for GitHub repo creation
-    # Note: Claude/Codex/Gemini CLIs use OAuth credentials from ~/.claude, ~/.codex, ~/.gemini
+    # Note: Claude/Codex/agy CLIs use OAuth credentials from ~/.claude, ~/.codex, ~/.gemini
 
     if [ -n "$OPENAI_API_KEY" ]; then
         echo -e "  ${GREEN}[OK]${NC} OPENAI_API_KEY configured (IdeaHub, paper-finder)"
@@ -224,7 +224,7 @@ show_help() {
     echo -e "    ${GREEN}python /app/src/core/runner.py <idea_id> [options]${NC}"
     echo ""
     echo "  Options for runner.py:"
-    echo "    --provider {claude|codex|gemini}  AI provider (default: claude)"
+    echo "    --provider {claude|codex|agy}     AI provider (default: claude)"
     echo "    --full-permissions                Skip permission prompts"
     echo "    --no-github                       Run locally without GitHub"
     echo "    --timeout SECONDS                 Execution timeout (default: 3600)"
@@ -252,7 +252,11 @@ check_gpu
 if [ "${NEURICO_UPDATE_TOOLS:-0}" = "1" ]; then
     if [ -w /usr/local/bin ]; then
         echo -e "${BLUE}Updating CLI tools (NEURICO_UPDATE_TOOLS=1)...${NC}"
-        npm install -g @openai/codex@latest @google/gemini-cli@latest 2>/dev/null || true
+        npm install -g @openai/codex@latest 2>/dev/null || true
+        # Install the new agy beside the old one and swap only once it runs.
+        if ! { . /app/docker/update-agy.sh && neurico_update_agy /usr/local/bin >/dev/null 2>&1; }; then
+            echo -e "${YELLOW}[WARN]${NC} agy update failed; keeping $(agy --version 2>/dev/null || echo 'the existing agy')"
+        fi
         curl -fsSL https://claude.ai/install.sh 2>/dev/null | bash 2>/dev/null || true
         cp ~/.local/bin/claude /usr/local/bin/claude 2>/dev/null || true
         echo ""

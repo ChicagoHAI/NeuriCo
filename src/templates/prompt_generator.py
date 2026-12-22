@@ -574,7 +574,7 @@ Location: {run_dir}
             work_dir: Workspace directory with experiment results
             style: Paper style (neurips, icml, acl, or any custom style)
             style_config: Style configuration dict with package_name, package_options, bib_style
-            provider: AI provider (claude, codex, gemini) for skill path resolution
+            provider: AI provider (claude, codex, agy) for skill path resolution
             domain: Research domain for template override lookup
 
         Returns:
@@ -1199,7 +1199,7 @@ RESEARCH DOMAIN:
                 template,
                 {
                     "hitl_runtime_completion": hitl_runtime_completion,
-                    "skill_root": f".{provider}/skills",
+                    "skill_root": provider_skill_root(provider),
                     "resource_workspace_mode": invocation_mode,
                 },
             )

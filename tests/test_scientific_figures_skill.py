@@ -13,27 +13,28 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from templates.prompt_generator import PromptGenerator  # noqa: E402
 
 SKILL_DIR = REPO_ROOT / "templates" / "skills" / "scientific-figures"
+PROVIDER_ROOTS = [("claude", ".claude/skills"), ("codex", ".codex/skills"), ("agy", ".agents/skills")]
 DOMAINS = ["general", "finance", "mathematics", "mathematics_lean"]
 
 
 @pytest.mark.parametrize("domain", DOMAINS)
-@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
-def test_paper_writer_prompt_points_to_figure_skill(tmp_path, provider, domain):
+@pytest.mark.parametrize(("provider", "skill_root"), PROVIDER_ROOTS)
+def test_paper_writer_prompt_points_to_figure_skill(tmp_path, provider, skill_root, domain):
     (tmp_path / "REPORT.md").write_text("# Report\n", encoding="utf-8")
     prompt = PromptGenerator().generate_paper_writer_prompt(
         tmp_path, provider=provider, domain=domain
     )
-    assert f".{provider}/skills/scientific-figures/SKILL.md" in prompt
+    assert f"{skill_root}/scientific-figures/SKILL.md" in prompt
     assert "figures_skill_path" not in prompt
     assert "paper_draft/figures/data/" in prompt
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex", "gemini"])
-def test_installed_plot_instructions_use_provider_paths(tmp_path, provider):
+@pytest.mark.parametrize(("provider", "skill_root"), PROVIDER_ROOTS)
+def test_installed_plot_instructions_use_provider_paths(tmp_path, provider, skill_root):
     from agents.paper_writer import _ensure_paper_writer_skills
 
     _ensure_paper_writer_skills(tmp_path, provider)
-    root = Path(f".{provider}/skills")
+    root = Path(skill_root)
     figures = root / "scientific-figures"
     writer = (tmp_path / root / "paper-writer/SKILL.md").read_text(encoding="utf-8")
     instructions = (tmp_path / figures / "SKILL.md").read_text(encoding="utf-8")
@@ -224,3 +225,31 @@ def test_dotted_figure_names_produce_distinct_files(tmp_path):
         assert pdf.name == f"{name}.pdf"
         assert png.name == f"{name}.png"
     assert len(list(tmp_path.glob("accuracy.*"))) == 4
+
+
+def test_managed_figure_skill_repairs_missing_script_and_preserves_edits(tmp_path):
+    from agents.paper_writer import _ensure_paper_writer_skills
+    from core.workspace_skills import managed_skill_files
+
+    _ensure_paper_writer_skills(tmp_path, "agy")
+    skill = tmp_path / ".agents/skills/scientific-figures"
+    script = skill / "scripts/plot_figure.py"
+    notes = skill / "SKILL.md"
+    assert "SKILL.md" in managed_skill_files(skill)
+    script.unlink()
+    notes.write_text("my instructions", encoding="utf-8")
+
+    _ensure_paper_writer_skills(tmp_path, "agy")
+    assert script.read_bytes() == (SKILL_DIR / "scripts/plot_figure.py").read_bytes()
+    assert notes.read_text(encoding="utf-8") == "my instructions"
+    assert "SKILL.md" not in managed_skill_files(skill)
+
+
+def test_standalone_skips_linked_provider_root(tmp_path):
+    from agents.paper_writer import _ensure_paper_writer_skills
+
+    external = tmp_path / "external"
+    external.mkdir()
+    (tmp_path / ".agents").symlink_to(external, target_is_directory=True)
+    _ensure_paper_writer_skills(tmp_path, "agy")
+    assert not list(external.iterdir())

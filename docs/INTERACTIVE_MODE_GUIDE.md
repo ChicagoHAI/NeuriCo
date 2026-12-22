@@ -115,7 +115,7 @@ works — that's how you see *what it believes and why*, not just what it's doin
 
 | Option | Default | What it does |
 |---|---|---|
-| `--provider {claude\|codex\|gemini}` | from config | Which AI runs the research agents |
+| `--provider {claude\|codex\|agy}` | from config | Which AI runs the research agents |
 | `--engagement {hands_off\|balanced\|hands_on}` | from config | How often the manager interrupts you |
 | `--cli` | off (web is default) | Use the **terminal** interface instead of the browser |
 | `--port N` | `7890` | Port for the web UI (auto-retries if taken) |

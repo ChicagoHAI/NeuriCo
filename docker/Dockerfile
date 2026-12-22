@@ -48,7 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Node.js 22 (required for Codex and Gemini CLIs)
+# Install Node.js 22 (required for the Codex CLI)
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
@@ -69,9 +69,12 @@ RUN uv python install 3.12
 RUN curl -fsSL https://claude.ai/install.sh | bash \
     && cp /root/.local/bin/claude /usr/local/bin/claude
 
-# Install Codex and Gemini via npm (no native Linux installer available)
-RUN npm install -g @openai/codex \
-    && npm install -g @google/gemini-cli
+# Install Codex via npm (no native Linux installer available)
+RUN npm install -g @openai/codex
+
+# Install Antigravity CLI (agy) via its native installer, straight into /usr/local/bin
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
+    && /usr/local/bin/agy --version
 
 # -----------------------------------------------------------------------------
 # Copy ALL code and build ALL environments inside Docker
@@ -132,12 +135,12 @@ COPY --from=builder /usr/lib/node_modules /usr/lib/node_modules
 RUN ln -sf /usr/lib/node_modules/npm/bin/npm-cli.js /usr/bin/npm \
     && ln -sf /usr/lib/node_modules/npm/bin/npx-cli.js /usr/bin/npx
 
-# Copy Claude Code native binary from builder
+# Copy Claude Code and Antigravity CLI (agy) native binaries from builder
 COPY --from=builder /usr/local/bin/claude /usr/local/bin/claude
+COPY --from=builder /usr/local/bin/agy /usr/local/bin/agy
 
-# Symlink Codex and Gemini CLI tools (COPY dereferences symlinks, breaking Node.js relative imports)
-RUN ln -sf /usr/lib/node_modules/@openai/codex/bin/codex.js /usr/bin/codex \
-    && ln -sf /usr/lib/node_modules/@google/gemini-cli/bundle/gemini.js /usr/bin/gemini
+# Symlink the Codex CLI (COPY dereferences symlinks, breaking Node.js relative imports)
+RUN ln -sf /usr/lib/node_modules/@openai/codex/bin/codex.js /usr/bin/codex
 
 # Copy uv (agents may need to create their own environments)
 COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /usr/local/bin/uv
@@ -174,15 +177,12 @@ WORKDIR /app
 # Configure git and CLI dirs for neurico user
 # .codex-container is the container-private CODEX_HOME (see entrypoint.sh).
 # .codex-host is the read-only mount target for the host's ~/.codex (see docker/run.sh).
+# .gemini holds agy's login and state (~/.gemini/antigravity-cli).
 RUN git config --global user.email "noreply@neurico.dev" \
     && git config --global user.name "NeuriCo" \
     && git config --global init.defaultBranch main \
     && mkdir -p ~/.claude ~/.codex ~/.codex-container ~/.codex-host ~/.gemini ~/.cache/uv \
     && echo 'PS1="neurico:\w\$ "' >> ~/.bashrc
-
-# Bypass Gemini CLI's trusted-folders check in headless container runs
-# (introduced ~April 2026; without this --yolo is forced back to "default").
-ENV GEMINI_CLI_TRUST_WORKSPACE=true
 
 # Set environment variable for workspace location
 ENV NEURICO_WORKSPACE=/workspaces

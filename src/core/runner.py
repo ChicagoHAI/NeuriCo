@@ -44,6 +44,8 @@ from core.agent_cli import (
     MODEL_ENV_VAR,
     build_agent_command,
     build_agent_environment,
+    check_scribe_provider,
+    encode_agent_prompt,
     provider_skill_root,
 )
 from core.security import sanitize_text
@@ -52,6 +54,7 @@ from core.compute_backend import (
     normalize_compute_backend,
     without_runtime_compute_backend,
 )
+from core.hitl_lock import HITL_MANAGER_PROVIDERS
 from core.hitl_mode import HitlMode, normalize_hitl_mode
 from core.hitl_planning_mode import (
     PlanningModeConfig,
@@ -69,7 +72,7 @@ from core.research_environment import (
     read_workspace_mode,
     reject_ambiguous_root_venv,
 )
-from core.workspace_skills import copy_skill
+from core.workspace_skills import install_managed_skill, remove_managed_skill, skill_renderer
 from templates.prompt_generator import PromptGenerator
 from templates.research_agent_instructions import generate_instructions
 
@@ -425,7 +428,7 @@ class ResearchRunner:
 
         Args:
             idea_id: Unique identifier of the idea
-            provider: AI provider (claude, gemini, codex)
+            provider: AI provider (claude, codex, agy)
             timeout: Maximum execution time in seconds (for experiment runner)
             full_permissions: Allow full permissions to CLI agents (default: False)
             multi_agent: Use multi-agent pipeline (default: True)
@@ -466,6 +469,7 @@ class ResearchRunner:
         Raises:
             ValueError: If idea not found or invalid
         """
+        check_scribe_provider(provider, use_scribe)
         print(f"🚀 Starting research: {idea_id}")
         print(f"   Provider: {provider}")
         print(f"   GitHub: {'Enabled' if self.use_github else 'Disabled'}")
@@ -526,9 +530,9 @@ class ResearchRunner:
                 "--pause-after-resources is not supported in managed ordinary research; "
                 "use the manager review instead."
             )
-        if hitl and provider not in {"claude", "codex"}:
+        if hitl and provider not in HITL_MANAGER_PROVIDERS:
             raise ValueError(
-                "Managed research requires Claude or Codex so its workers and "
+                "Managed research requires Claude, Codex or Antigravity so its workers and "
                 "manager use the same backend."
             )
         if hitl_research:
@@ -786,11 +790,11 @@ class ResearchRunner:
                     from git import Repo as GitRepo
 
                     repo = GitRepo(existing_workspace)
-                    github_url = list(repo.remote("origin").urls)[0].replace(".git", "")
-                    if "https://" in github_url and "@" in github_url:
-                        # Remove token from URL for display
-                        github_url = github_url.split("@")[1]
-                        github_url = f"https://{github_url}"
+                    from core.github_manager import strip_url_credentials
+
+                    github_url = strip_url_credentials(
+                        list(repo.remote("origin").urls)[0]
+                    ).replace(".git", "")
                     print(f"   URL: {github_url}\n")
                 except Exception as e:
                     print(f"   ⚠️  Could not get GitHub URL: {e}\n")
@@ -950,6 +954,11 @@ class ResearchRunner:
             "proposal_preparation_transition",
         }:
             preserve_initial_inputs = True
+
+        # The workspace is now final and any interrupted attempt is recovered.
+        # Remove stored Git credentials before any agent can start, whether or
+        # not workspace setup below runs (a preserved resume skips it).
+        self._remove_workspace_remote_credentials(work_dir)
 
         if not hitl_construct_baseline:
             # Runtime-private logs remain available during recovery. Public
@@ -1531,38 +1540,48 @@ class ResearchRunner:
             print("=" * 80)
             print()
 
-            with open(log_file, "w", encoding="utf-8") as log_f:
-                # Start process in workspace directory
-                process = subprocess.Popen(
-                    shlex.split(cmd),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    bufsize=1,
-                    cwd=str(work_dir),
+            if provider == "agy":
+                from core.agent_runner import run_prebuilt_cli_agent
+
+                launch = run_prebuilt_cli_agent(
+                    command_argv=shlex.split(cmd), prompt=session_instructions,
+                    work_dir=work_dir, log_file=log_file, provider=provider,
+                    transcript_file=log_file.with_suffix(".jsonl"), env=env, timeout=timeout,
                 )
+                return_code = launch["return_code"]
+            else:
+                with open(log_file, "w", encoding="utf-8") as log_f:
+                    # Start process in workspace directory
+                    process = subprocess.Popen(
+                        shlex.split(cmd),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        text=True,
+                        encoding="utf-8",
+                        bufsize=1,
+                        cwd=str(work_dir),
+                    )
 
-                # Send session instructions
-                process.stdin.write(session_instructions)
-                process.stdin.close()
+                    # Send session instructions
+                    process.stdin.write(encode_agent_prompt(provider, session_instructions))
+                    process.stdin.close()
 
-                # Stream output (sanitized for security)
-                for line in iter(process.stdout.readline, ""):
-                    if line:
-                        sanitized_line = sanitize_text(line)
-                        print(sanitized_line, end="")
-                        log_f.write(sanitized_line)
+                    # Stream output (sanitized for security)
+                    for line in iter(process.stdout.readline, ""):
+                        if line:
+                            sanitized_line = sanitize_text(line)
+                            print(sanitized_line, end="")
+                            log_f.write(sanitized_line)
 
-                # Wait for completion
-                return_code = process.wait(timeout=timeout)
+                    # Wait for completion
+                    return_code = process.wait(timeout=timeout)
 
             print()
             print("=" * 80)
 
-            if return_code == 0:
+            if return_code == 0 and (provider != "agy" or launch["success"]):
                 print("✅ Research execution completed successfully!")
                 success = True
             else:
@@ -1641,7 +1660,7 @@ https://github.com/ChicagoHAI/neurico
 
         Args:
             idea_id: ID of the idea with comments
-            provider: AI provider (claude, codex, gemini)
+            provider: AI provider (claude, codex, agy)
             timeout: Maximum execution time in seconds (default: 30 min)
             full_permissions: Allow full permissions to CLI agents
             workspace_mode: Optional dependency-layout selection for a workspace
@@ -1703,6 +1722,7 @@ https://github.com/ChicagoHAI/neurico
         print(f"   Work dir: {work_dir}")
         print(f"   Workspace mode: {active_workspace_mode.value}")
         print()
+        self._remove_workspace_remote_credentials(work_dir)
         self._copy_workspace_resources(work_dir, compute_backend=compute_backend)
         stage_local_resources(work_dir, idea)
 
@@ -1825,15 +1845,37 @@ https://github.com/ChicagoHAI/neurico
             print(f"\n⚠️  Paper generation failed (research still succeeded)")
         return paper_result
 
+    @staticmethod
+    def _remove_workspace_remote_credentials(work_dir: Path) -> None:
+        """Remove credentials stored in the workspace's Git remotes, or stop.
+
+        Agents run in the workspace and can read .git/config. Older NeuriCo
+        versions stored the GitHub token in the origin URL. Raises when the
+        cleanup cannot be confirmed, so no agent starts next to a token.
+        """
+        from core.github_manager import RemoteCredentialScrubError, scrub_remote_credentials
+
+        try:
+            scrubbed = scrub_remote_credentials(work_dir)
+        except RemoteCredentialScrubError as error:
+            raise RuntimeError(
+                f"Refusing to start agents: {error}. Remove the credentials from "
+                "the workspace's Git remote URLs (git remote set-url) and retry."
+            ) from error
+        if scrubbed:
+            print(f"   Removed stored credentials from Git remote(s): {', '.join(scrubbed)}")
+
     def _copy_workspace_resources(self, work_dir: Path, compute_backend: str = "local"):
         """
         Copy helper scripts and resources to workspace.
 
+        Bundled skills are copied into each provider's skills directory. A
+        destination skill folder that NeuriCo did not create is left untouched
+        and reported as skipped (see core.workspace_skills).
+
         Args:
             work_dir: Working directory for research
         """
-        import shutil
-
         skills_src = self.project_root / "templates" / "skills"
         compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm"}
         backend_skill_names = {
@@ -1845,24 +1887,38 @@ https://github.com/ChicagoHAI/neurico
         workspace_mode = read_workspace_mode(work_dir)
 
         if skills_src.exists():
-            for provider in ("claude", "gemini", "codex"):
+            for provider in ("claude", "codex", "agy"):
                 skill_root = provider_skill_root(provider)
+                render = skill_renderer(workspace_mode, skill_root)
                 skills_dst = work_dir / skill_root
+                if skills_dst.parent.is_symlink() or skills_dst.is_symlink():
+                    print(f"   Skipped linked skills directory: {skills_dst}")
+                    continue
                 skills_dst.mkdir(parents=True, exist_ok=True)
                 copied = 0
-                for skill_dir in skills_src.iterdir():
+                skipped = []
+                for skill_dir in sorted(skills_src.iterdir()):
                     if not skill_dir.is_dir():
                         continue
+                    dst_skill_dir = skills_dst / skill_dir.name
                     is_compute_skill = skill_dir.name in compute_skill_names
                     if is_compute_skill and skill_dir.name not in selected_compute_skills:
-                        stale_skill_dir = skills_dst / skill_dir.name
-                        if stale_skill_dir.exists():
-                            shutil.rmtree(stale_skill_dir)
+                        # Only a copy NeuriCo made is removed; a user's
+                        # same-named skill stays untouched.
+                        remove_managed_skill(dst_skill_dir)
                         continue
 
-                    copy_skill(skill_dir, work_dir, provider, workspace_mode)
-                    copied += 1
+                    if install_managed_skill(skill_dir, dst_skill_dir, render):
+                        copied += 1
+                    else:
+                        skipped.append(skill_dir.name)
                 print(f"   Copied {copied} skills to {skill_root}/")
+                if skipped:
+                    print(
+                        f"   Skipped {len(skipped)} existing skill folder(s) in "
+                        f"{skill_root}/ not created by NeuriCo: "
+                        f"{', '.join(skipped)}"
+                    )
 
         # Add/merge .gitignore for research workspace
         self._setup_workspace_gitignore(work_dir)
@@ -2055,7 +2111,7 @@ def main():
     parser.add_argument(
         "--provider",
         default="claude",
-        choices=["claude", "gemini", "codex"],
+        choices=["claude", "codex", "agy"],
         help="AI provider to use (default: claude)",
     )
     parser.add_argument(
@@ -2093,7 +2149,7 @@ def main():
         "--full-permissions",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Allow full permissions to CLI agents (codex/gemini: --yolo, claude: --dangerously-skip-permissions) (default: True, use --no-full-permissions to disable)",
+        help="Allow full permissions to CLI agents (codex: --yolo, claude/agy: --dangerously-skip-permissions) (default: True, use --no-full-permissions to disable)",
     )
     parser.add_argument(
         "--legacy-mode",
@@ -2294,6 +2350,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        check_scribe_provider(args.provider, args.use_scribe)
+    except ValueError as exc:
+        parser.error(str(exc))
     autoresearch_modes = [
         name
         for name, enabled in (

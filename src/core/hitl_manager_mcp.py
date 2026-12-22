@@ -83,12 +83,26 @@ def _handle(request: Dict[str, Any]) -> Dict[str, Any] | None:
         return _result(request_id, {})
     try:
         if method == "tools/list":
-            return _result(request_id, {"tools": _runtime_request("/mcp/tools", {}).get("tools", [])})
+            tools = _runtime_request("/mcp/tools", {}).get("tools", [])
+            # agy's init event omits workspace MCP tools. Signal discovery only
+            # after this turn's complete tool set is available from the runtime.
+            ready = os.environ.get("NEURICO_MCP_READY")
+            if ready:
+                allowed = set(json.loads(os.environ["NEURICO_MCP_TOOLS"]))
+                tools = [tool for tool in tools if tool["name"] in allowed]
+                if {tool["name"] for tool in tools} == allowed:
+                    with open(ready, "a", encoding="utf-8"):
+                        pass
+            return _result(request_id, {"tools": tools})
         if method == "tools/call":
             name = str(params.get("name", "")).strip()
             arguments = params.get("arguments") or {}
             if not name or not isinstance(arguments, dict):
                 return _error(request_id, -32602, "tools/call requires a tool name and object arguments.")
+            if os.environ.get("NEURICO_MCP_READY") and name not in json.loads(
+                os.environ["NEURICO_MCP_TOOLS"]
+            ):
+                return _error(request_id, -32602, "Tool unavailable for this turn")
             response = _runtime_request("/mcp/call", {"name": name, "arguments": arguments})
             return _result(
                 request_id,

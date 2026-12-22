@@ -17,7 +17,7 @@
     "autoresearch",
     "claude-code",
     "codex",
-    "gemini",
+    "agy",
     "latex",
     "docker",
     "multi-agent",
@@ -46,7 +46,7 @@
       "wandb-api-key"
     ]
   },
-  "supported_providers": ["claude-code", "codex", "gemini"],
+  "supported_providers": ["claude-code", "codex", "agy"],
   "input_format": "yaml",
   "output_artifacts": ["code", "results", "plots", "latex-paper", "github-repo", "report"]
 }

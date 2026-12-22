@@ -17,6 +17,7 @@ import yaml
 from core.config_loader import ConfigLoader
 from core.hitl_frontier import HitlFrontierStore
 from core.hitl_lock import (
+    HITL_MANAGER_PROVIDERS,
     HitlWorkspaceRunActiveError,
     active_hitl_workspace_run,
     select_hitl_manager_provider,
@@ -120,9 +121,9 @@ class HitlRunController:
         if operation != "research" and focus_supplied:
             raise ValueError("Focused mode is supported only for research runs.")
         provider = str(payload.get("provider", "")).strip().lower()
-        if provider not in {"claude", "codex"}:
+        if provider not in HITL_MANAGER_PROVIDERS:
             raise ValueError(
-                "Choose Claude or Codex for HITL research so the workers and manager "
+                "Choose Claude, Codex or Antigravity for HITL research so the workers and manager "
                 "can use the same backend."
             )
         iterations = 1

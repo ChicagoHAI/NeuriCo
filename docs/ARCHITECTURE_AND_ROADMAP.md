@@ -120,7 +120,7 @@ NeuriCo uses a **multi-stage pipeline architecture** that separates resource gat
 
 - **Workspace-first**: GitHub repos are created immediately on idea submission, providing a persistent home for all artifacts
 - **Pragmatic execution**: Agents create resources when they don't exist and always proceed rather than blocking
-- **Multi-provider support**: Works with Claude, Codex, and Gemini as agent backends
+- **Multi-provider support**: Works with Claude, Codex, and Antigravity (agy) as agent backends
 - **Resumable**: Pipeline state is tracked and can resume from the last completed stage
 
 ---
@@ -147,7 +147,7 @@ Manages the multi-stage execution:
 
 Autonomous literature review and resource gathering:
 - Generates specialized resource-finder prompt from idea specification
-- Launches CLI agent (Claude/Codex/Gemini) with stdin pipe
+- Launches CLI agent (Claude/Codex/agy) with stdin pipe
 - Monitors for completion marker (`.resource_finder_complete`)
 - Outputs: `papers/`, `datasets/`, `code/`, `literature_review.md`, `resources.md`
 
@@ -212,7 +212,7 @@ python src/core/runner.py <idea_id> --provider claude --timeout 3600 --full-perm
 ```
 
 Options:
-- `--provider` (claude|codex|gemini): AI backend
+- `--provider` (claude|codex|agy): AI backend
 - `--timeout`: Experiment runner timeout in seconds
 - `--full-permissions`: Allow autonomous execution
 - `--pause-after-resources`: Stop for human review after resource gathering
