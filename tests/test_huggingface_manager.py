@@ -745,7 +745,8 @@ def test_readme_link_added_before_github_push(tmp_path, workspace):
     )
     seen = {}
 
-    def push(work_dir, message, push_if_clean=False):
+    def push(work_dir, message, push_if_clean=False, *, preserve_checkpoint=False):
+        assert not preserve_checkpoint
         seen["readme"] = (Path(work_dir) / "README.md").read_text()
         return False
 

@@ -130,15 +130,14 @@ Rejected attempts remain available in the history directory for review.
 
 ### Publishing papers to GitHub
 
-AutoResearch excludes `paper/` and `paper_draft/` from experiment checkpoints.
-When publishing to GitHub, NeuriCo bypasses **all** `.git/info/exclude` rules
-for files in these two directories, including rules you added yourself.
-To keep untracked notes or build files out of the publication, use a
-`.gitignore` file or your global Git ignore file. Git continues to track
-files already committed even if you add an ignore rule later.
+AutoResearch leaves `paper/` and `paper_draft/` out of experiment checkpoints.
+They can appear as untracked files in `git status`. GitHub publication includes
+them using normal Git ignore rules and leaves the local experiment at its
+scored checkpoint so continuation can reuse the same attempt history.
 
-Paper publication leaves the local experiment at its scored checkpoint so
-a continued run can reuse the same attempt history.
+Older workspaces may already exclude these directories in `.git/info/exclude`.
+NeuriCo preserves those rules. Use `git check-ignore -v paper_draft/main.tex`
+to see which rule is keeping a draft out of publication.
 
 For human-guided iterative research, use HITL AutoResearch instead. See
 [`HITL_AUTORESEARCH.md`](HITL_AUTORESEARCH.md).

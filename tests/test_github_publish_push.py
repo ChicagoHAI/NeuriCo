@@ -51,12 +51,13 @@ def test_clean_tree_already_pushed_is_unchanged(tmp_path):
     assert remote.git.rev_parse("main") == repo.head.commit.hexsha
 
 
-def test_paper_hidden_by_checkpoint_exclude_is_published(tmp_path):
+def test_checkpoint_omits_papers_but_publication_includes_them(tmp_path):
     repo, work, remote = _workspace(tmp_path)
     (work / ".gitignore").write_text("*.aux\n")
     exclude = work / ".git" / "info" / "exclude"
-    CheckpointManager(work)
+    checkpoints = CheckpointManager(work)
     original = exclude.read_bytes()
+    assert not {b"paper/", b"paper_draft/"}.intersection(original.splitlines())
     (work / "paper_draft" / "sections").mkdir(parents=True)
     (work / "paper_draft" / "main.tex").write_text("\\documentclass{article}\n")
     (work / "paper_draft" / "sections" / "intro.tex").write_text("intro\n")
@@ -66,7 +67,10 @@ def test_paper_hidden_by_checkpoint_exclude_is_published(tmp_path):
     (work / "scoring").mkdir()
     (work / "scoring" / "eval.py").write_text("sealed\n")
 
-    assert _manager().commit_and_push(work, "final") is True
+    best = checkpoints.create_checkpoint("experiment").sha
+    assert not repo.git.ls_tree("-r", "--name-only", best, "paper", "paper_draft")
+    assert _manager().commit_and_push(work, "final", preserve_checkpoint=True)
+    assert repo.head.commit.hexsha == best
     assert exclude.read_bytes() == original
     files = set(remote.git.ls_tree("-r", "--name-only", "main").splitlines())
     assert {"paper_draft/main.tex", "paper_draft/sections/intro.tex",
@@ -100,7 +104,7 @@ def test_publish_continue_republish(tmp_path, recover):
         state.write_text(json.dumps({"current_best_sha": best}))
         paper.write_text(f"draft {iteration}")
         publication = runner._finalize_research(
-            "study", work, None, "Study", "test", True, publish_hf=False
+            "study", work, None, "Study", "test", True, publish_hf=False, autoresearch=True
         )
         published = remote.commit("main")
         assert publication["status"] == "succeeded"
@@ -108,9 +112,9 @@ def test_publish_continue_republish(tmp_path, recover):
         assert remote.is_ancestor(previous, published)
         assert remote.is_ancestor(remote.commit(best), published)
         assert remote.git.show("main:paper/main.tex") == paper.read_text()
-        assert not repo.is_dirty(untracked_files=True)
+        assert repo.git.status("--porcelain") == "?? paper/"
         assert validate_continue_autoresearch_workspace(work, auto_restore=recover) == best
-        assert not _manager().commit_and_push(work, "unchanged")
+        assert not _manager().commit_and_push(work, "unchanged", preserve_checkpoint=True)
         previous = published
 
 
@@ -126,16 +130,17 @@ def test_paper_publication_respects_global_ignores(tmp_path, monkeypatch, config
     ignores.parent.mkdir(parents=True, exist_ok=True)
     ignores.write_text("*.private\n")
     with (work / ".git/info/exclude").open("a") as f:
-        f.write("paper/\npaper_draft/\nother.md\n")
+        f.write("paper/notes.md\npaper_draft/notes.md\nother.md\n")
     (work / "other.md").write_text("local")
     for name in ("paper", "paper_draft"):
         folder = work / name
         folder.mkdir()
         (folder / "main.tex").write_text("draft")
+        (folder / "notes.md").write_text("local")
         (folder / "notes.private").write_text("private")
         (folder / ".gitignore").write_text("*.aux\n")
         (folder / "main.aux").write_text("build")
-    assert _manager().commit_and_push(work, "publish")
+    assert _manager().commit_and_push(work, "publish", preserve_checkpoint=True)
     files = set(remote.git.ls_tree("-r", "--name-only", "main").splitlines())
     assert files == {
         "README.md", "paper/main.tex", "paper_draft/main.tex",
@@ -152,32 +157,55 @@ def test_failed_paper_push_can_retry_and_remove_paper(tmp_path):
     paper.write_text("draft")
     repo.remote().set_url(str(tmp_path / "missing.git"))
     with pytest.raises(RuntimeError):
-        _manager().commit_and_push(work, "publish")
+        _manager().commit_and_push(work, "publish", preserve_checkpoint=True)
     assert repo.head.commit == best
-    assert not repo.is_dirty(untracked_files=True)
+    assert repo.git.status("--porcelain") == "?? paper/"
 
     repo.remote().set_url(remote.git_dir)
-    assert _manager().commit_and_push(work, "retry")
+    assert _manager().commit_and_push(work, "retry", preserve_checkpoint=True)
     published = remote.commit("main")
     assert remote.git.show("main:paper/main.tex") == "draft"
     paper.unlink()
-    assert _manager().commit_and_push(work, "remove")
+    assert _manager().commit_and_push(work, "remove", preserve_checkpoint=True)
     assert remote.is_ancestor(published, remote.commit("main"))
     assert remote.commit("main").tree == best.tree
-    assert not _manager().commit_and_push(work, "unchanged")
+    assert not _manager().commit_and_push(work, "unchanged", preserve_checkpoint=True)
 
 
-def test_only_paper_paths_bypass_info_exclude(tmp_path):
+def test_existing_paper_exclusions_are_respected(tmp_path):
     repo, work, remote = _workspace(tmp_path)
-    with (work / ".git/info/exclude").open("a") as f:
-        f.write("*.md\n")
-    (work / "paper").mkdir()
-    (work / "paper/outline.md").write_text("outline")
-    (work / "local.md").write_text("local")
-    assert _manager().commit_and_push(work, "publish")
-    assert remote.git.ls_tree("-r", "--name-only", "main").splitlines() == [
-        "README.md", "paper/outline.md",
-    ]
+    exclude = work / ".git/info/exclude"
+    with exclude.open("a") as f:
+        f.write("# AutoResearch checkpoint excludes\npaper/\npaper_draft/\n")
+    checkpoints = CheckpointManager(work)
+    for name in ("paper", "paper_draft"):
+        (work / name).mkdir()
+        (work / name / "main.tex").write_text("excluded")
+    (work / "result").write_text("public")
+    checkpoints.create_checkpoint("experiment")
+    assert _manager().commit_and_push(work, "publish", preserve_checkpoint=True)
+    assert not remote.git.ls_tree("-r", "--name-only", "main", "paper", "paper_draft")
+    assert {"paper/", "paper_draft/"} <= set(exclude.read_text().splitlines())
+
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_first_checkpoint_and_cleanup_leave_draft_alone(tmp_path, preserve):
+    checkpoints = CheckpointManager(tmp_path)
+    (tmp_path / "result").write_text("public")
+    draft = tmp_path / "paper_draft/main.tex"
+    draft.parent.mkdir()
+    draft.write_text("existing draft")
+    checkpoints.repo.git.add("paper_draft/main.tex")
+    best = checkpoints.create_checkpoint("initial").sha
+    assert checkpoints.repo.git.ls_tree("-r", "--name-only", best) == "result"
+    assert checkpoints.create_checkpoint("unchanged").sha == best
+    scratch = tmp_path / "scratch"
+    scratch.write_text("temporary")
+    checkpoints.restore_checkpoint(
+        best, clean_untracked_public=True, preserve_paper_outputs=preserve
+    )
+    assert draft.read_text() == "existing draft"
+    assert not scratch.exists()
 
 
 def test_ordinary_paper_uses_normal_commit(tmp_path):

@@ -1146,7 +1146,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
-                    update_readme=False,
+                    autoresearch=True,
                     publish_github=not hitl_stop_requested,
                 )
 
@@ -1228,7 +1228,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
-                    update_readme=False,
+                    autoresearch=True,
                     publish_github=not hitl_stop_requested,
                 )
 
@@ -1289,7 +1289,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
-                    update_readme=False,
+                    autoresearch=True,
                 )
 
             result = self._research_result(work_dir, github_url, success)
@@ -1498,7 +1498,7 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
-                    update_readme=not autoresearch,
+                    autoresearch=autoresearch,
                     publish_github=not hitl_stop_requested,
                     publish_hf=not pause_after_resources or review.get("approved") is True,
                 )
@@ -2060,7 +2060,7 @@ https://github.com/ChicagoHAI/neurico
         publish_github: bool = True,
         *,
         publish_hf: bool = True,
-        update_readme: bool = True,
+        autoresearch: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         Finalize research execution: commit to GitHub and update status.
@@ -2077,8 +2077,8 @@ https://github.com/ChicagoHAI/neurico
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
             publish_hf: Skip the dataset upload when a required review lacks approval.
-            update_readme: Disable for AutoResearch so a dataset link cannot
-                move HEAD past the saved checkpoint.
+            autoresearch: Preserve the scored checkpoint during publication
+                and keep dataset links out of the workspace README.
         """
         publication: Optional[Dict[str, Any]] = None
 
@@ -2086,9 +2086,9 @@ https://github.com/ChicagoHAI/neurico
         self.hf_dataset_upload = None
         if publish_github and publish_hf:
             upload = self._publish_hf_dataset(
-                idea_id, work_dir, github_url, title, update_readme=update_readme
+                idea_id, work_dir, github_url, title, update_readme=not autoresearch
             )
-            if not update_readme and upload and upload.get("status") == "uploaded":
+            if autoresearch and upload and upload.get("status") == "uploaded":
                 # AutoResearch already committed the scored workspace.
                 push_existing = True
 
@@ -2116,6 +2116,7 @@ https://github.com/ChicagoHAI/neurico
                     work_dir,
                     commit_msg,
                     push_if_clean=push_existing,
+                    preserve_checkpoint=autoresearch,
                 )
 
                 if not pushed:

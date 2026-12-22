@@ -43,8 +43,6 @@ except ImportError:
 
 from .config_loader import ConfigLoader
 
-PAPER_DIRECTORIES = ("paper", "paper_draft")
-
 
 def strip_url_credentials(url: str) -> str:
     """Return ``url`` without any ``user[:password]@`` part.
@@ -481,7 +479,8 @@ class GitHubManager:
                        repo_path: Path,
                        commit_message: str,
                        branch: str = "main",
-                       push_if_clean: bool = False) -> bool:
+                       push_if_clean: bool = False,
+                       *, preserve_checkpoint: bool = False) -> bool:
         """
         Commit all changes and push to GitHub.
 
@@ -491,9 +490,8 @@ class GitHubManager:
             branch: Branch name (default: main)
             push_if_clean: Push even when the selected commit is already
                 present in the remote-tracking branch.
-
-        AutoResearch paper snapshots use a separate ref so publishing leaves
-        the local experiment at its scored checkpoint.
+            preserve_checkpoint: Publish a snapshot without moving the scored
+                experiment's HEAD or modifying its index.
 
         Returns:
             True if successful
@@ -522,18 +520,17 @@ class GitHubManager:
                 if sanitized_count > 0:
                     print(f"   ✓ Sanitized {sanitized_count} log file(s)")
 
-            paper_files = self._checkpoint_paper_files(repo)
             publication_ref = Reference(repo, f"refs/neurico/publications/{branch}")
             previous = publication_ref.commit if publication_ref.is_valid() else None
             source = "HEAD"
-            if repo.head.is_valid() and (paper_files or previous):
+            if repo.head.is_valid() and (preserve_checkpoint or previous):
                 # A paper is a publication artifact, not a scored experiment.
                 # Keep both HEAD and the real index at the continuation checkpoint.
                 with tempfile.TemporaryDirectory() as tmp, repo.git.custom_environment(
                     GIT_INDEX_FILE=str(Path(tmp) / "index")
                 ):
                     repo.git.read_tree("HEAD")
-                    self._stage_publication(repo, repo_path, paper_files)
+                    self._stage_publication(repo, repo_path)
                     tree = repo.git.write_tree()
                 snapshot = self._publication_commit(repo, tree, previous, commit_message)
                 if snapshot is not None:
@@ -541,7 +538,7 @@ class GitHubManager:
                     source = publication_ref.path
                 has_changes = False
             else:
-                self._stage_publication(repo, repo_path, paper_files)
+                self._stage_publication(repo, repo_path)
                 has_changes = repo.is_dirty(untracked_files=True)
                 if has_changes:
                     repo.index.commit(commit_message)
@@ -590,11 +587,9 @@ class GitHubManager:
         except GitCommandError as e:
             raise RuntimeError(f"Failed to commit and push: {e}")
 
-    def _stage_publication(self, repo: 'Repo', repo_path: Path, paper_files: list) -> None:
+    def _stage_publication(self, repo: 'Repo', repo_path: Path) -> None:
         # Add all files
         repo.git.add(A=True)
-        if paper_files:
-            repo.git.add("--force", "--", *(f":(literal){path}" for path in paper_files))
 
         # Redact API key values in every staged text file, not only logs:
         # agents can write a key into code, notes or result files.
@@ -637,30 +632,6 @@ class GitHubManager:
         return Commit.create_from_tree(
             repo, repo.tree(tree), message, parent_commits=parents, head=False
         )
-
-    @staticmethod
-    def _checkpoint_paper_files(repo: 'Repo') -> list:
-        """Return extra paper files hidden by info/exclude, regardless of rule ownership.
-
-        Git still applies per-directory .gitignore files and the effective global
-        ignore file. Leave files already handled by git add -A on the normal path.
-        """
-        root = Path(repo.working_tree_dir)
-        paths = [name for name in PAPER_DIRECTORIES if (root / name).is_dir()]
-        if not paths:
-            return []
-
-        configured = repo.git.config(
-            "--path", "--get", "core.excludesFile", with_exceptions=False
-        )
-        config_home = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-        global_path = root / configured if configured else Path(config_home) / "git/ignore"
-        flags = [f"--exclude-from={global_path}"] if global_path.is_file() else []
-        eligible = repo.git.ls_files(
-            "--others", *flags, "--exclude-per-directory=.gitignore", "-z", "--", *paths
-        )
-        ordinary = repo.git.ls_files("--others", "--exclude-standard", "-z", "--", *paths)
-        return sorted(set(eligible.split("\0")) - set(ordinary.split("\0")))
 
     @staticmethod
     def _has_unpushed_commits(repo: 'Repo', branch: str, source: str = 'HEAD') -> bool:
