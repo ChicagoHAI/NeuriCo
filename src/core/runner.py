@@ -2123,12 +2123,13 @@ https://github.com/ChicagoHAI/neurico
                         raise RuntimeError("GitHub publication did not push a checkpoint.")
                     publication["status"] = "unchanged"
                 else:
-                    from git import Repo as GitRepo
+                    from git import RemoteReference, Repo as GitRepo
 
-                    publication.update(
-                        status="succeeded",
-                        commit_sha=GitRepo(work_dir).head.commit.hexsha,
-                    )
+                    # Paper snapshots leave the scored checkpoint at HEAD.
+                    repo = GitRepo(work_dir)
+                    remote = RemoteReference(repo, "refs/remotes/origin/main")
+                    published = remote.commit if remote.is_valid() else repo.head.commit
+                    publication.update(status="succeeded", commit_sha=published.hexsha)
 
                     print(f"\n🎉 Results published to GitHub!")
                     if github_url:
