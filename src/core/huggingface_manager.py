@@ -305,6 +305,8 @@ def resolve_dataset_visibility(
 
 def record_hf_publication(metadata: Dict[str, Any], result: Dict[str, Any]) -> None:
     """Persist where the run's data was published on the Hugging Face Hub."""
+    if metadata.get("hf_dataset_repo_id") != result["repo_id"]:
+        metadata.pop("hf_collection_url", None)
     metadata["hf_dataset_repo_id"] = result["repo_id"]
     metadata["hf_dataset_url"] = result["url"]
     metadata["hf_dataset_private"] = bool(result["private"])

@@ -502,6 +502,40 @@ def test_collection_failure_is_non_fatal(workspace):
     assert result["collection"]["status"] == "failed"
 
 
+@pytest.mark.parametrize(
+    "repo_id, collection, expected_url",
+    [
+        ("alice/run", None, "https://huggingface.co/collections/alice/old"),
+        ("alice/other", None, None),
+        ("ChicagoHAI/run", {"status": "failed"}, None),
+        (
+            "alice/other",
+            {"status": "added", "url": "https://huggingface.co/collections/alice/new"},
+            "https://huggingface.co/collections/alice/new",
+        ),
+    ],
+)
+def test_record_hf_publication_on_republish(repo_id, collection, expected_url):
+    metadata = {
+        "hf_dataset_repo_id": "alice/run",
+        "hf_collection_url": "https://huggingface.co/collections/alice/old",
+    }
+    result = {
+        "repo_id": repo_id,
+        "url": f"https://huggingface.co/datasets/{repo_id}",
+        "private": True,
+        "collection": collection,
+    }
+
+    hf.record_hf_publication(metadata, result)
+
+    assert metadata["hf_dataset_repo_id"] == repo_id
+    if expected_url is None:
+        assert "hf_collection_url" not in metadata
+    else:
+        assert metadata["hf_collection_url"] == expected_url
+
+
 def test_readme_link_is_idempotent(tmp_path):
     assert add_dataset_link_to_readme(tmp_path, "o/r", "https://h/o/r") is False
     write(tmp_path / "README.md", "# Title\n")
