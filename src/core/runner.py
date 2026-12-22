@@ -1332,6 +1332,7 @@ class ResearchRunner:
             success = False
             hitl_stop_requested = False
             github_publication: Optional[Dict[str, Any]] = None
+            pipeline_result = {}
 
             # If resuming into an existing workspace, check which stages already completed
             # and skip them — read pipeline_state.json directly rather than relying on
@@ -1479,7 +1480,8 @@ class ResearchRunner:
                 success = False
                 # Don't raise - let finally block handle cleanup
             finally:
-                # GitHub integration and status updates
+                # A declined or interrupted resource review must not publish data.
+                review = pipeline_result.get("stages", {}).get("human_review", {})
                 github_publication = self._finalize_research(
                     idea_id,
                     work_dir,
@@ -1490,6 +1492,7 @@ class ResearchRunner:
                     push_existing=hitl_work_dir is not None,
                     update_readme=not autoresearch,
                     publish_github=not hitl_stop_requested,
+                    publish_hf=not pause_after_resources or review.get("approved") is True,
                 )
 
             # Return result info
@@ -2020,6 +2023,7 @@ https://github.com/ChicagoHAI/neurico
         push_existing: bool = False,
         publish_github: bool = True,
         *,
+        publish_hf: bool = True,
         update_readme: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
@@ -2036,6 +2040,7 @@ https://github.com/ChicagoHAI/neurico
                 finalization has no new working-tree changes.
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
+            publish_hf: Skip the dataset upload when a required review lacks approval.
             update_readme: Disable for AutoResearch so a dataset link cannot
                 move HEAD past the saved checkpoint.
         """
@@ -2043,7 +2048,7 @@ https://github.com/ChicagoHAI/neurico
 
         # Ordinary runs include the dataset link in their final GitHub commit.
         self.hf_dataset_upload = None
-        if publish_github:
+        if publish_github and publish_hf:
             upload = self._publish_hf_dataset(
                 idea_id, work_dir, github_url, title, update_readme=update_readme
             )

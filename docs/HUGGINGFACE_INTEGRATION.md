@@ -137,6 +137,10 @@ It also works with `--hitl-research` / `--hitl-autoresearch` started from
 `submit-local` and `fetch`. Runs launched from the HITL web portal or
 `hitl-cli` `/run` do not upload; use `hf-upload` afterwards.
 
+With `--pause-after-resources`, automatic upload requires a “yes” at the
+resource review prompt. Declining or interrupting the review skips the
+upload. After approval, a failed experiment can still publish its outputs.
+
 The upload happens once, at the end of the run, before the final GitHub push.
 For ordinary research published to GitHub, NeuriCo adds a "Data on Hugging
 Face" link to the workspace `README.md`. For AutoResearch, including baseline

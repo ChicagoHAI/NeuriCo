@@ -843,6 +843,46 @@ def test_no_readme_link_without_github(tmp_path, workspace):
     assert (workspace / "README.md").read_text() == before
 
 
+@pytest.mark.parametrize("autoresearch", [False, True])
+@pytest.mark.parametrize("answer", ["no", "yes", None], ids=["declined", "approved", "interrupted"])
+def test_upload_requires_resource_review_approval(tmp_path, monkeypatch, autoresearch, answer):
+    from core.pipeline_orchestrator import ResearchPipelineOrchestrator
+
+    ws = init_repo(tmp_path / "study", "https://github.com/O/study.git")
+    write(ws / "datasets/measurements.csv", "value\n1\n")
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, use_github=True)
+    runner.project_root = ROOT
+    runner._copy_workspace_resources = Mock()
+    runner.github_manager.get_workspace_path.return_value = ws
+    runner.github_manager.github.get_repo.return_value = SimpleNamespace(private=False)
+    runner.github_manager.commit_and_push.return_value = False
+
+    prompt = Mock(return_value=answer, side_effect=EOFError if answer is None else None)
+    monkeypatch.setattr("builtins.input", prompt)
+    # A later stage failure must not undo explicit approval.
+    next_stage = Mock(return_value={"success": False})
+    stage = "_run_rule_maker" if autoresearch else "_run_experiment_runner"
+    monkeypatch.setattr(ResearchPipelineOrchestrator, stage, next_stage)
+
+    result = runner.run_research(
+        "idea_1", autoresearch=autoresearch, skip_resource_finder=True,
+        pause_after_resources=True, write_paper=False, paper_style="default",
+    )
+
+    prompt.assert_called_once()
+    runner.github_manager.commit_and_push.assert_called_once()
+    assert not result["success"]
+    if answer == "yes":
+        next_stage.assert_called_once()
+        assert result["hf_dataset"]["status"] == "uploaded"
+        assert "datasets/measurements.csv" in api.uploaded_paths()
+    else:
+        next_stage.assert_not_called()
+        assert "hf_dataset" not in result
+        assert api.created == [] and api.commits == []
+
+
 def test_stopped_hitl_run_does_not_upload(tmp_path, workspace):
     api = FakeHfApi()
     runner = make_runner(tmp_path, api=api)
