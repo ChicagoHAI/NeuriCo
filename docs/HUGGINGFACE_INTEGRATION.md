@@ -41,6 +41,11 @@ Everywhere, hidden files and directories, Python and Hugging Face caches,
 `.env`-style files, symlinks that leave the directory and non-data files
 (checkpoints, code, binaries) are skipped.
 
+The uploader skips linked `README.md`, `REPORT.md` and `resources.md` files,
+including links to files inside the workspace and documents under linked
+directories. If the workspace README is a symlink, NeuriCo leaves it
+untouched and tries `REPORT.md` for the dataset description.
+
 ### Credential scanning
 
 Every candidate file is scanned for credentials, with the same patterns and

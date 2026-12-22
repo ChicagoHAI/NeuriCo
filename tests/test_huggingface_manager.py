@@ -218,6 +218,78 @@ def test_hidden_cache_and_symlinks_are_skipped(tmp_path):
     assert skipped["results/link.json"] == "symlink outside the directory"
 
 
+@pytest.mark.parametrize("external", [True, False])
+def test_linked_readme_is_neither_quoted_nor_modified(tmp_path, external):
+    ws = tmp_path / "study"
+    write(ws / "results/metrics.json", "{}")
+    target = write((tmp_path if external else ws) / "template.md", "Unrelated project notes.\n")
+    readme = ws / "README.md"
+    readme.symlink_to(target)
+    write(ws / "REPORT.md", "Summary from this run.\n")
+
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, use_github=True)
+    runner.github_manager.commit_and_push.return_value = False
+    runner._finalize_research(
+        "idea_1", ws, "https://github.com/O/study", "My Study", "claude", True
+    )
+
+    assert runner.hf_dataset_upload["status"] == "uploaded"
+    assert "Summary from this run." in api.card()
+    assert "Unrelated project notes." not in api.card()
+    assert readme.is_symlink()
+    assert target.read_text() == "Unrelated project notes.\n"
+
+
+def test_linked_documentation_cannot_supply_descriptions_or_sources(tmp_path):
+    ws = tmp_path / "study"
+    write(ws / "datasets/generated/rows.csv", "a,b\n")
+    notes = write(tmp_path / "notes.md", "Unrelated source huggingface:other/project\n")
+    for name in ("REPORT.md", "resources.md", "datasets/README.md"):
+        (ws / name).symlink_to(notes)
+
+    plan = plan_run_upload(ws)
+
+    assert plan.sources == []
+    assert "other/project" not in plan.card
+    assert plan.repo_paths == ["datasets/generated/rows.csv"]
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_linked_datasets_directory_cannot_supply_sources(tmp_path, external):
+    ws = tmp_path / "study"
+    write(ws / "results/metrics.json", "{}")
+    target = (tmp_path if external else ws) / "other"
+    write(target / "README.md", "huggingface:other/project")
+    (ws / "datasets").symlink_to(target, target_is_directory=True)
+
+    plan = plan_run_upload(ws)
+
+    assert plan.sources == []
+    assert plan.repo_paths == ["results/metrics.json"]
+
+
+def test_nested_linked_readme_is_skipped_as_documentation_and_data(tmp_path):
+    dataset = tmp_path / "datasets/generated"
+    write(dataset / "rows.csv", "a,b\n")
+    notes = write(dataset / ".notes", "huggingface:other/project")
+    (dataset / "README.md").symlink_to(notes)
+
+    plan = plan_run_upload(tmp_path)
+
+    assert plan.repo_paths == ["datasets/generated/rows.csv"]
+    assert "datasets/generated/README.md" in dict(plan.skipped)
+
+
+def test_readme_link_loop_is_skipped(tmp_path):
+    readme = tmp_path / "README.md"
+    readme.symlink_to(readme)
+    write(tmp_path / "REPORT.md", "Summary from this run.\n")
+
+    assert "Summary from this run." in plan_run_upload(tmp_path).card
+    assert not add_dataset_link_to_readme(tmp_path, "o/r", "https://h/o/r")
+
+
 def test_source_detection_patterns():
     text = (
         "huggingface:open-thoughts/OpenThoughts-114k, "

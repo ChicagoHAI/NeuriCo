@@ -28,12 +28,14 @@ import io
 import lzma
 import os
 import re
+import stat
 import subprocess
 import zipfile
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, TextIO, Tuple
 from urllib.parse import urlparse
 
 import yaml
@@ -299,10 +301,35 @@ def record_hf_publication(metadata: Dict[str, Any], result: Dict[str, Any]) -> N
 # Source datasets and descriptions
 # ---------------------------------------------------------------------------
 
-def _read_text(path: Path) -> str:
+@contextmanager
+def _workspace_document(
+    work_dir: Path, path: Path, *, edit: bool = False
+) -> Iterator[Optional[TextIO]]:
+    """Open a regular document without following links below the workspace root."""
     try:
-        if path.is_file() and path.stat().st_size <= MAX_SCAN_BYTES:
-            return path.read_text(encoding="utf-8", errors="replace")
+        expected = work_dir.resolve(strict=True) / path.parent.relative_to(work_dir)
+        info = path.lstat() if path.parent.resolve(strict=True) == expected else None
+    except (OSError, RuntimeError, ValueError):
+        info = None
+    if info is None or not stat.S_ISREG(info.st_mode):
+        yield None
+        return
+
+    # Verify the open file is the one we checked, and keep it open through edits.
+    errors = "strict" if edit else "replace"
+    with path.open("r+" if edit else "r", encoding="utf-8", errors=errors) as f:
+        opened = os.fstat(f.fileno())
+        if not os.path.samestat(info, opened) or (not edit and opened.st_size > MAX_SCAN_BYTES):
+            yield None
+            return
+        yield f
+
+
+def _read_text(work_dir: Path, path: Path) -> str:
+    try:
+        with _workspace_document(work_dir, path) as f:
+            if f is not None:
+                return f.read()
     except OSError:
         pass
     return ""
@@ -380,8 +407,9 @@ def summarize_markdown(text: str, limit: int = 1200) -> str:
 
 def workspace_description(work_dir: Path) -> str:
     """Short description from the workspace README.md, else REPORT.md."""
-    for name in ("README.md", "REPORT.md"):
-        summary = summarize_markdown(_read_text(Path(work_dir) / name))
+    work_dir = Path(work_dir)
+    for name in (README_NAME, "REPORT.md"):
+        summary = summarize_markdown(_read_text(work_dir, work_dir / name))
         if summary:
             return summary
     return ""
@@ -707,6 +735,9 @@ def _walk_data_files(
                 plan.skipped.append((repo_path, "not a data file"))
                 continue
             if path.is_symlink():
+                if name.casefold() in {"readme.md", "report.md", "resources.md"}:
+                    plan.skipped.append((repo_path, "symlinked documentation"))
+                    continue
                 try:
                     path.resolve(strict=True).relative_to(root_resolved)
                 except (OSError, ValueError):
@@ -752,7 +783,10 @@ def _select_created_dataset_files(
             elif _has_hf_download_cache(entry):
                 reason = "downloaded (contains a Hugging Face download cache)"
             elif find_source_datasets(
-                *(_read_text(path) for path in entry.glob("**/README.md"))
+                *(
+                    _read_text(datasets_dir.parent, path)
+                    for path in entry.glob("**/README.md")
+                )
             ):
                 reason = "downloaded (its README names a Hugging Face source)"
             elif _matches_source(name, plan.sources):
@@ -860,7 +894,8 @@ def plan_run_upload(
     sizes: Dict[str, int] = {}
     datasets_dir = work_dir / "datasets"
     documentation = "\n".join(
-        _read_text(path) for path in (datasets_dir / README_NAME, work_dir / "resources.md")
+        _read_text(work_dir, path)
+        for path in (datasets_dir / README_NAME, work_dir / "resources.md")
     )
     plan.sources = find_source_datasets(documentation)
 
@@ -907,10 +942,7 @@ def add_dataset_link_to_readme(work_dir: Path, repo_id: str, url: str) -> bool:
     creating a placeholder here would pre-empt theirs. Returns True when the
     file changed.
     """
-    readme = Path(work_dir) / README_NAME
-    if not readme.is_file():
-        return False
-    text = readme.read_text(encoding="utf-8")
+    work_dir = Path(work_dir)
     block = (
         f"{README_LINK_START}\n"
         "## Data on Hugging Face\n\n"
@@ -921,14 +953,20 @@ def add_dataset_link_to_readme(work_dir: Path, repo_id: str, url: str) -> bool:
     pattern = re.compile(
         re.escape(README_LINK_START) + r".*?" + re.escape(README_LINK_END), re.DOTALL
     )
-    if pattern.search(text):
-        updated = pattern.sub(lambda _: block, text, count=1)
-    else:
-        updated = text.rstrip("\n") + "\n\n" + block + "\n"
-    if updated == text:
-        return False
-    readme.write_text(updated, encoding="utf-8")
-    return True
+    with _workspace_document(work_dir, work_dir / README_NAME, edit=True) as readme:
+        if readme is None:
+            return False
+        text = readme.read()
+        if pattern.search(text):
+            updated = pattern.sub(lambda _: block, text, count=1)
+        else:
+            updated = text.rstrip("\n") + "\n\n" + block + "\n"
+        if updated == text:
+            return False
+        readme.seek(0)
+        readme.write(updated)
+        readme.truncate()
+        return True
 
 
 # ---------------------------------------------------------------------------
