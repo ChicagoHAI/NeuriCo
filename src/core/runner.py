@@ -314,9 +314,8 @@ class ResearchRunner:
             github_org: GitHub organization name (empty string = personal account)
             github_required: Fail instead of falling back when requested GitHub
                 storage is unavailable. Used by detached HITL launches.
-            hf_dataset: Upload the run's own data (results/ and run-created
-                datasets/ files) to a Hugging Face dataset repository after
-                the run (opt-in, non-fatal).
+            hf_dataset: Upload selected files from results/ and datasets/
+                to Hugging Face after the run (opt-in, non-fatal).
             hf_org: Hugging Face organization (empty string = token owner).
             hf_collection: Title of a Hugging Face collection in the target
                 namespace to add the dataset to (empty string = none).
@@ -2127,7 +2126,7 @@ https://github.com/ChicagoHAI/neurico
         None (the default lookup, using GITHUB_TOKEN) when the run has no client.
         """
         manager = getattr(self, "github_manager", None)
-        client = getattr(manager, "github", None) if getattr(self, "use_github", False) else None
+        client = getattr(manager, "github", None)
         if client is None:
             return None
 
@@ -2146,7 +2145,7 @@ https://github.com/ChicagoHAI/neurico
         *,
         update_readme: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        """Upload the run's own data to the Hugging Face Hub when --hf-dataset is set.
+        """Upload selected workspace data to the Hugging Face Hub when --hf-dataset is set.
 
         Never raises: a failed upload is reported and the run continues.
         Records the dataset in the idea metadata and optionally links it
@@ -2164,14 +2163,17 @@ https://github.com/ChicagoHAI/neurico
             idea_spec = idea.get("idea", {}) if isinstance(idea, dict) else {}
             metadata = dict(idea_spec.get("metadata") or {})
             repo_name = dataset_repo_name_for_run(idea_id, metadata, Path(work_dir))
-            recorded = metadata.get("github_repo_private")
-            private, reason = resolve_dataset_visibility(
-                Path(work_dir),
-                lookup=self._github_lookup_for_hf(),
-                recorded_private=recorded if isinstance(recorded, bool) else None,
-                recorded_url=metadata.get("github_repo_url"),
-                recorded_name=metadata.get("github_repo_name"),
-            )
+            if self.use_github:
+                recorded = metadata.get("github_repo_private")
+                private, reason = resolve_dataset_visibility(
+                    Path(work_dir),
+                    lookup=self._github_lookup_for_hf(),
+                    recorded_private=recorded if isinstance(recorded, bool) else None,
+                    recorded_url=metadata.get("github_repo_url"),
+                    recorded_name=metadata.get("github_repo_name"),
+                )
+            else:
+                private, reason = True, "GitHub integration is disabled"
             print(f"   Dataset visibility: {'Private' if private else 'Public'} ({reason})")
             upload = manager.publish_run(
                 Path(work_dir),
@@ -2285,7 +2287,7 @@ def main():
         "--timeout", type=int, default=3600, help="Timeout in seconds (default: 3600; 0 = no limit)"
     )
     parser.add_argument(
-        "--no-github", action="store_true", help="Disable GitHub integration (run locally only)"
+        "--no-github", action="store_true", help="Disable GitHub integration for this run"
     )
     parser.add_argument(
         "--github-org",
@@ -2298,9 +2300,9 @@ def main():
     parser.add_argument(
         "--hf-dataset",
         action="store_true",
-        help="After the run, upload its own data (results/ and datasets the run created, "
-        "not downloaded ones) to a Hugging Face dataset repository (requires HF_TOKEN; "
-        "private unless the GitHub repo is public)",
+        help="Upload selected files from results/ and datasets/ to Hugging Face after the run. "
+        "The filter can miss downloads in datasets/. Requires HF_TOKEN. "
+        "Uploads are private unless GitHub integration is enabled and the repo is public.",
     )
     parser.add_argument(
         "--hf-org",

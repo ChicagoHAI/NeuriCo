@@ -588,14 +588,17 @@ def make_runner(tmp_path, *, api=None, metadata=None, use_github=False, collecti
     ],
 )
 def test_finalize_uploads_with_github_visibility_and_records_metadata(
-    tmp_path, workspace, monkeypatch,
+    tmp_path, workspace,
     metadata, github_url, github_private, expected_private, expected_name,
 ):
+    api = FakeHfApi()
+    runner = make_runner(
+        tmp_path, api=api, metadata=metadata, use_github=bool(github_url), collection="Runs"
+    )
     if github_url:
         init_repo(workspace, github_url + ".git")
-    monkeypatch.setattr(hf, "github_visibility", lambda owner, name: github_private)
-    api = FakeHfApi()
-    runner = make_runner(tmp_path, api=api, metadata=metadata, collection="Runs")
+        runner.github_manager.github.get_repo.return_value = SimpleNamespace(private=github_private)
+        runner.github_manager.commit_and_push.return_value = False
     runner._finalize_research("idea_1", workspace, github_url, "My Study", "claude", True)
 
     assert api.created == [(f"alice/{expected_name}", expected_private)]
@@ -606,6 +609,19 @@ def test_finalize_uploads_with_github_visibility_and_records_metadata(
     assert stored["hf_collection_url"].startswith("https://huggingface.co/collections/alice/")
     assert runner.hf_dataset_upload["status"] == "uploaded"
     assert runner.idea_manager.statuses == ["completed"]
+
+
+def test_github_disabled_keeps_dataset_private_with_public_origin(tmp_path, workspace, monkeypatch):
+    init_repo(workspace, "https://github.com/O/study.git")
+    lookup = Mock(return_value=False)
+    monkeypatch.setattr(hf, "github_visibility", lookup)
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, use_github=False)
+
+    runner._finalize_research("idea_1", workspace, None, "My Study", "claude", True)
+
+    assert api.created == [("alice/study", True)]
+    lookup.assert_not_called()
 
 
 def test_visibility_queried_from_github_when_not_recorded(tmp_path, workspace):
@@ -1146,14 +1162,26 @@ def test_second_batch_failure_reports_partial_upload(tmp_path, monkeypatch):
     assert HF_TOKEN not in str(error)
 
 
-def test_runner_reports_partial_upload_with_url(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("failure", ["prepare", "commit"])
+def test_runner_reports_partial_upload_with_url(tmp_path, monkeypatch, capsys, failure):
     monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 2)
     ws = tmp_path / "ws"
     _five_result_files(ws)
-    api = FakeHfApi(fail_commit_at=2)
+    api = FakeHfApi(fail_commit_at=2 if failure == "commit" else None)
+    if failure == "prepare":
+        prepare = hf._commit_operation
+
+        def prepare_file(path, content):
+            if path == "results/2.json":
+                raise FileNotFoundError(content)
+            return prepare(path, content)
+
+        monkeypatch.setattr(hf, "_commit_operation", prepare_file)
     runner = make_runner(tmp_path, api=api)
     runner._finalize_research("idea_1", ws, None, "My Study", "claude", True)
     out = capsys.readouterr().out
+    assert len(api.commits) == 1
+    assert "no data files were uploaded" not in out
     assert "https://huggingface.co/datasets/alice/idea_1" in out
     assert "2 of 5 files" in out
     assert "may be incomplete" in out

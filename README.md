@@ -193,9 +193,10 @@ GitHub; `GITHUB_ORG` is optional (uses the personal account if empty)
 | `GITHUB_TOKEN` | Yes | GitHub Classic Personal Access Token ([create here](https://github.com/settings/tokens/new), select `repo` scope) |
 | `GITHUB_ORG` | No | GitHub org name (default: personal account) |
 
-**Hugging Face data upload** — optional; used by `--hf-dataset` and
-`hf-upload` to publish a run's own data
-([Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md))
+**Hugging Face data upload** is optional. Use `--hf-dataset` or `hf-upload`
+to publish selected workspace files. The filter can miss downloads in
+`datasets/`. Preview the selection with `./neurico hf-upload <idea_id> --dry-run`.
+[Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md)
 
 | Variable | Required | Description |
 | --- | --- | --- |
@@ -295,8 +296,8 @@ when you want one complete pass without iterative improvement.
 | `--no-full-permissions` | full permissions | Restore normal provider permission prompts |
 | `--no-write-paper` | paper enabled | Skip paper generation |
 | `--paper-style neurips\|icml\|acl\|ams` | domain default | Select the paper template |
-| `--no-github` | GitHub when configured | Keep the run local |
-| `--hf-dataset` | off | Upload the run's own data to a Hugging Face dataset ([details](docs/HUGGINGFACE_INTEGRATION.md)) |
+| `--no-github` | GitHub when configured | Disable GitHub publishing. If `--hf-dataset` is enabled, the dataset must be private. |
+| `--hf-dataset` | off | Upload selected workspace files to a Hugging Face dataset ([details](docs/HUGGINGFACE_INTEGRATION.md)) |
 | `--force-fresh` | reuse workspace | Ignore an existing workspace and start again |
 
 <details>

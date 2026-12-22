@@ -1,20 +1,17 @@
 """
-Hugging Face Manager - Publishes a run's own data to the Hugging Face Hub
+Hugging Face Manager - Publishes selected workspace data to the Hugging Face Hub
 
 This module manages the optional ``--hf-dataset`` publication step (and the
 standalone ``src/cli/hf_upload.py`` command):
 1. Resolving the target namespace (an organization or the token owner)
 2. Deriving a valid dataset repository name for the run
-3. Selecting the data the run produced: data files under ``results/`` and
-   files in ``datasets/`` that the run created rather than downloaded
+3. Selecting data files under ``results/`` and ``datasets/``
 4. Writing a dataset card that credits every detected source dataset
 5. Creating (or reusing) the dataset repository and uploading the files
 6. Optionally adding the dataset to a Hub collection
 
-Workspaces' ``datasets/`` directories are mostly subsets of other
-organizations' public Hub datasets. Those are never re-uploaded: they are
-linked from the card's "Source datasets" section instead. When it is unclear
-whether a file was downloaded, it is excluded and the reason is logged.
+Download detection in ``datasets/`` is heuristic. Unrecognized downloads
+can be included. Use ``hf-upload --dry-run`` to review the file list.
 
 Requires the HF_TOKEN environment variable. The token is never printed: every
 message that may echo an exception is passed through ``sanitize_text``.
@@ -771,7 +768,7 @@ def _select_created_dataset_files(
     sizes: Dict[str, int],
     documentation: str,
 ) -> None:
-    """Add files in datasets/ that the run created rather than downloaded."""
+    """Select data files in datasets/ after filtering out detected downloads."""
     if (datasets_dir / ".cache").exists():
         plan.skipped.append((
             "datasets/",
@@ -863,9 +860,9 @@ def build_dataset_card(
     heading = " ".join(str(title or "").split()) or "NeuriCo research data"
     lines = [f"---\n{front}---", "", f"# {heading}", ""]
     lines.append(
-        "Data produced by an automated [NeuriCo](https://github.com/ChicagoHAI/NeuriCo) "
-        "research run: result files and datasets the run created. Datasets the run "
-        "downloaded are not re-uploaded; see **Source datasets** below."
+        "Selected files from an automated [NeuriCo](https://github.com/ChicagoHAI/NeuriCo) "
+        "research run. NeuriCo filters out recognized downloads in `datasets/`, "
+        "but may include unrecognized downloads. See **Source datasets** below."
     )
     lines.append("")
     if description:
@@ -901,7 +898,7 @@ def plan_run_upload(
     hypothesis: Optional[str] = None,
     github_url: Optional[str] = None,
 ) -> UploadPlan:
-    """Select the run's own data under ``work_dir`` and build its card."""
+    """Select data under ``work_dir`` and build its card."""
     work_dir = Path(work_dir)
     plan = UploadPlan()
     sizes: Dict[str, int] = {}
@@ -987,7 +984,7 @@ def add_dataset_link_to_readme(work_dir: Path, repo_id: str, url: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class PartialUploadError(RuntimeError):
-    """A commit failed after the dataset repository was created.
+    """Preparing or committing a batch failed after the dataset repository was created.
 
     Earlier batches may already be on the Hub, so the dataset can be
     incomplete. ``uploaded`` counts data files in batches the Hub confirmed.
@@ -1117,7 +1114,7 @@ class HuggingFaceManager:
         github_url: Optional[str] = None,
         collection: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Publish the run's own data as a Hub dataset repository.
+        """Publish selected workspace files as a Hub dataset repository.
 
         Returns a dictionary with ``status`` (``uploaded`` or ``skipped``) and,
         for uploads, ``repo_id``, ``url``, ``private``, ``files`` and
@@ -1134,7 +1131,7 @@ class HuggingFaceManager:
         if not plan.files:
             return {
                 "status": "skipped",
-                "reason": "no publishable data in results/ or run-created datasets/",
+                "reason": "no publishable data in results/ or datasets/",
             }
 
         result = self.upload_plan(plan, repo_name, private)
@@ -1174,15 +1171,15 @@ class HuggingFaceManager:
         total = len(batches)
         uploaded = 0
         for index, batch in enumerate(batches, start=1):
-            operations = [
-                _commit_operation(repo_path, str(path)) for repo_path, path in batch
-            ]
-            if index == total:
-                operations.append(_commit_operation(README_NAME, card.encode("utf-8")))
             message = "Upload data from NeuriCo research run"
             if total > 1:
                 message += f" (part {index}/{total})"
             try:
+                operations = [
+                    _commit_operation(repo_path, str(path)) for repo_path, path in batch
+                ]
+                if index == total:
+                    operations.append(_commit_operation(README_NAME, card.encode("utf-8")))
                 self.api.create_commit(
                     repo_id=repo_id,
                     repo_type="dataset",

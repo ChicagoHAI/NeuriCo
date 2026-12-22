@@ -1,9 +1,8 @@
-"""Upload a finished research workspace's own data to a Hugging Face dataset.
+"""Upload selected files from a finished workspace to a Hugging Face dataset.
 
-Publishes the same data as ``runner.py --hf-dataset`` without rerunning the
-research: data files under ``results/`` plus the files in ``datasets/`` that
-the run created (downloaded third-party datasets are credited in the dataset
-card, not re-uploaded).
+Uses the same file selection as ``runner.py --hf-dataset`` without rerunning
+the research. The heuristic filter can miss downloads in ``datasets/``.
+Use ``--dry-run`` to preview the files and dataset card.
 
 Examples:
     uv run python src/cli/hf_upload.py <idea_id> --dry-run
@@ -129,7 +128,7 @@ def _record(idea_manager, idea_id: Optional[str], result: Dict[str, Any]) -> Non
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Upload a finished workspace's own data to a Hugging Face dataset."
+        description="Upload selected files from a finished workspace to a Hugging Face dataset."
     )
     parser.add_argument("target", help="Idea id or path to a research workspace")
     parser.add_argument(
@@ -161,10 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="List the files that would be uploaded (and every skipped path with its "
-        "reason) and print the dataset card; contacts no Hugging Face API. "
-        "Recommended before publishing: datasets/ downloads are identified "
-        "heuristically, so review the list",
+        help="Preview selected files, skipped paths and the dataset card without contacting "
+        "Hugging Face. Review the list for downloads the filter may have missed in datasets/.",
     )
     return parser
 

@@ -1,27 +1,26 @@
 # Hugging Face Integration
 
 Hugging Face dataset upload is optional and off by default. With
-`--hf-dataset`, NeuriCo publishes the data a research run produced to a
+`--hf-dataset`, NeuriCo publishes selected workspace files to a
 Hugging Face **dataset** repository after the run finishes. The
 `hf-upload` command publishes an already finished workspace without
 rerunning the research.
 
 ## What gets uploaded
 
-Only the run's own data is published, at the same relative paths it has in
-the workspace:
+NeuriCo selects data files from two directories and preserves their
+workspace-relative paths.
 
 - **`results/`** — data files (`.json`, `.jsonl`, `.parquet`, `.csv`, `.tsv`,
   `.md`, `.txt`, `.yaml`, `.npy`, `.npz`, `.arrow`, `.h5`, ...; compressed
   variants such as `.jsonl.gz` too).
-- **`datasets/`** — only the files the run *created*. Downloaded data is not
-  re-uploaded.
+- **`datasets/`** — data files that pass the download and file filters below.
 
-NeuriCo identifies downloads in `datasets/` **heuristically**, from the
-signals below. A downloaded file that matches none of them (for example, one
-saved under a new name and not mentioned in `datasets/README.md` or
-`resources.md`) is treated as run output and **can be uploaded**. Always run
-`--dry-run` first (see below) and review the file list before publishing.
+NeuriCo uses heuristics to identify downloads in `datasets/`. **Unrecognized
+downloads can be uploaded.** For example, NeuriCo may include a CSV saved
+under a new name if the download notes omit it. To review the files before
+publishing, finish the run without `--hf-dataset` and use
+`./neurico hf-upload <idea_id> --dry-run`.
 
 A `datasets/` entry is treated as downloaded, and skipped, when it:
 
@@ -184,15 +183,16 @@ Hub rules (letters, digits, `-`, `_`, `.`, at most 96 characters, no `--`
 or `..`). If the repository already exists in the namespace, NeuriCo adds
 a new commit to it.
 
-At upload time, NeuriCo asks GitHub for the **current** visibility of the
-workspace's own repository. The dataset is public only when GitHub confirms
-that the repository is public right now:
+When GitHub integration is disabled (including `--no-github`), the runner
+requests a **private** dataset even if the workspace has a public remote.
+Otherwise the runner and standalone `hf-upload` command use the current
+visibility of the workspace's own repository by default.
 
 | GitHub repository, checked at upload time | Dataset visibility |
 | --- | --- |
 | Public | Public |
 | Private (even if it was public at submission) | Private |
-| None (`--no-github`, or no `origin` on GitHub) | Private |
+| No GitHub `origin` in the workspace | Private |
 | Recorded repository differs from `origin` or its URL is missing or invalid | Private |
 | Lookup failed or visibility unknown | Private |
 

@@ -527,7 +527,8 @@ def main():
     parser.add_argument(
         "--hf-dataset",
         action="store_true",
-        help="With --run: upload the run's own data (results/, run-created datasets) to a Hugging Face dataset repository after the run"
+        help="With --run, upload selected files from results/ and datasets/ to Hugging Face. "
+        "The filter can miss downloads in datasets/."
     )
     parser.add_argument(
         "--hf-org",
