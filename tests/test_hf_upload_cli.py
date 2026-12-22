@@ -1,6 +1,7 @@
 """CLI wiring for Hugging Face uploads: runner flags, hf_upload.py, docker/run.sh."""
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -284,6 +285,30 @@ def _bash(script: str, tmp_path: Path) -> str:
 
 def test_run_sh_syntax():
     subprocess.run(["bash", "-n", str(RUN_SH)], check=True)
+
+
+@pytest.mark.parametrize("flags", [
+    ["--submit", "--no-github"],
+    ["--submit", "--run", "--hf-dataset", "--hf-collection", "Runs"],
+    ["--submit", "--run", "--hf-dataset", "--hf-org", "MyOrg", "--hf-collection", "NeuriCo runs"],
+    ["--submit", "--run", "--hf-dataset", "--hf-collection=NeuriCo runs"],
+])
+def test_fetch_preserves_arguments(tmp_path, flags):
+    args = ["https://ideahub.example.com/idea/123", *flags]
+    out = _bash(
+        "ensure_directories() { :; }; check_env_file() { :; }; warn_if_outdated() { :; }\n"
+        "get_gpu_flags() { echo '--gpus all'; }; get_user_flags() { :; }\n"
+        "get_cli_credential_mounts() { echo '-v \"/tmp/test mount:/config:ro\"'; }\n"
+        "get_workspace_dir() { echo '/tmp/test workspace'; }; get_tty_flag() { echo -i; }\n"
+        'docker() { printf "ARG:%s\\n" "$@"; }\n'
+        f"cmd_fetch {shlex.join(args)}\n",
+        tmp_path,
+    )
+    argv = [line[4:] for line in out.splitlines() if line.startswith("ARG:")]
+    assert argv[argv.index("/app/src/cli/fetch_from_ideahub.py") + 1:] == args
+    assert argv[argv.index("--gpus") + 1] == "all"
+    assert "/tmp/test mount:/config:ro" in argv
+    assert "/tmp/test workspace:/workspaces" in argv
 
 
 def test_hf_upload_container_target(tmp_path):
