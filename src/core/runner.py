@@ -87,6 +87,15 @@ try:
 except ImportError:
     GITHUB_AVAILABLE = False
 
+from core.huggingface_manager import (
+    HuggingFaceManager,
+    PartialUploadError,
+    add_dataset_link_to_readme,
+    dataset_repo_name_for_run,
+    record_hf_publication,
+    resolve_dataset_visibility,
+)
+
 
 def _recorded_github_repository(metadata: Dict[str, Any]) -> Optional[tuple[str, str]]:
     """Return the exact owner/name encoded by a recorded GitHub URL."""
@@ -294,6 +303,9 @@ class ResearchRunner:
         use_github: bool = True,
         github_org: str = "",
         github_required: bool = False,
+        hf_dataset: bool = False,
+        hf_org: str = "",
+        hf_collection: str = "",
     ):
         """
         Initialize research runner.
@@ -305,6 +317,11 @@ class ResearchRunner:
             github_org: GitHub organization name (empty string = personal account)
             github_required: Fail instead of falling back when requested GitHub
                 storage is unavailable. Used by detached HITL launches.
+            hf_dataset: Upload selected files from results/ and datasets/
+                to Hugging Face after the run (opt-in, non-fatal).
+            hf_org: Hugging Face organization (empty string = token owner).
+            hf_collection: Title of a Hugging Face collection in the target
+                namespace to add the dataset to (empty string = none).
         """
         if github_required and not use_github:
             raise ValueError("github_required requires use_github=True.")
@@ -358,6 +375,35 @@ class ResearchRunner:
                         ) from e
                     print(f"⚠️  GitHub integration failed: {e}")
                     self.use_github = False
+
+        # Hugging Face dataset publication (opt-in)
+        self.hf_dataset = hf_dataset
+        self.hf_collection = (hf_collection or "").strip()
+        self.hf_manager = None
+        if hf_dataset:
+            if not os.getenv("HF_TOKEN"):
+                print("⚠️  Hugging Face dataset upload disabled: HF_TOKEN not set")
+                print("   Set HF_TOKEN in .env (./neurico config) to enable --hf-dataset")
+                self.hf_dataset = False
+            else:
+                try:
+                    self.hf_manager = HuggingFaceManager(org_name=hf_org or None)
+                    if self.hf_manager.use_personal_account:
+                        print(
+                            "✅ Hugging Face dataset upload enabled "
+                            f"(personal namespace: {self.hf_manager.namespace})"
+                        )
+                    else:
+                        print(
+                            "✅ Hugging Face dataset upload enabled "
+                            f"(org: {self.hf_manager.namespace})"
+                        )
+                except Exception as e:
+                    print(
+                        "⚠️  Hugging Face dataset upload disabled: "
+                        f"{sanitize_text(str(e))}"
+                    )
+                    self.hf_dataset = False
 
     def _hitl_workspace_for_run_ownership(self, idea_id: str, *, force_fresh: bool) -> Path:
         idea = self.idea_manager.get_idea(idea_id)
@@ -465,6 +511,7 @@ class ResearchRunner:
             - work_dir: Path where research was conducted
             - github_url: GitHub repo URL (if GitHub enabled)
             - success: Boolean indicating if execution succeeded
+            - hf_dataset: Upload outcome when Hugging Face publication was attempted
 
         Raises:
             ValueError: If idea not found or invalid
@@ -995,7 +1042,14 @@ class ResearchRunner:
                     write_workspace_contract=not (hitl and not hitl_research),
                 )
             else:
-                stage_local_resources(work_dir, idea)
+                # Keep post-run publication metadata out of the scored idea.yaml
+                # when re-staging local resources for a published checkpoint.
+                published_dataset = (idea_spec.get("metadata") or {}).get("hf_dataset_url")
+                stage_local_resources(
+                    work_dir,
+                    idea,
+                    write_workspace_contract=not (continue_autoresearch and published_dataset),
+                )
 
         if hitl:
             from core.hitl_lock import select_hitl_manager_provider
@@ -1092,16 +1146,14 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                     publish_github=not hitl_stop_requested,
                 )
 
-            return {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "construct_baseline": baseline_result,
-                "github_publication": github_publication,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["construct_baseline"] = baseline_result
+            result["github_publication"] = github_publication
+            return result
 
         if continue_autoresearch:
             success = False
@@ -1176,15 +1228,12 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                     publish_github=not hitl_stop_requested,
                 )
 
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "autoresearch": pipeline_result.get("autoresearch"),
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["autoresearch"] = pipeline_result.get("autoresearch")
             if hitl:
                 result["github_publication"] = github_publication
             return result
@@ -1240,14 +1289,11 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                 )
 
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "bootstrap_autoresearch_baseline": baseline_result,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["bootstrap_autoresearch_baseline"] = baseline_result
             if hitl:
                 result["github_publication"] = github_publication
             return result
@@ -1294,6 +1340,7 @@ class ResearchRunner:
             success = False
             hitl_stop_requested = False
             github_publication: Optional[Dict[str, Any]] = None
+            pipeline_result = {}
 
             # If resuming into an existing workspace, check which stages already completed
             # and skip them — read pipeline_state.json directly rather than relying on
@@ -1441,7 +1488,8 @@ class ResearchRunner:
                 success = False
                 # Don't raise - let finally block handle cleanup
             finally:
-                # GitHub integration and status updates
+                # A declined or interrupted resource review must not publish data.
+                review = pipeline_result.get("stages", {}).get("human_review", {})
                 github_publication = self._finalize_research(
                     idea_id,
                     work_dir,
@@ -1450,16 +1498,14 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=not autoresearch,
                     publish_github=not hitl_stop_requested,
+                    publish_hf=not pause_after_resources or review.get("approved") is True,
                 )
 
             # Return result info
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "pipeline_result": pipeline_result,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["pipeline_result"] = pipeline_result
             if hitl:
                 result["github_publication"] = github_publication
             if "autoresearch_initial_node" in pipeline_result:
@@ -1599,6 +1645,8 @@ class ResearchRunner:
             raise
 
         finally:
+            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+
             # Commit and push to GitHub if enabled
             if self.use_github and self.github_manager:
                 try:
@@ -1640,8 +1688,17 @@ https://github.com/ChicagoHAI/neurico
             if github_url:
                 print(f"   GitHub: {github_url}")
 
-        # Return result info
-        return {"work_dir": work_dir, "github_url": github_url, "success": success}
+        return self._research_result(work_dir, github_url, success)
+
+    def _research_result(
+        self, work_dir: Path, github_url: Optional[str], success: bool
+    ) -> Dict[str, Any]:
+        """Return the fields shared by all research modes after publication."""
+        result = {"work_dir": work_dir, "github_url": github_url, "success": success}
+        upload = getattr(self, "hf_dataset_upload", None)
+        if upload is not None:
+            result["hf_dataset"] = upload
+        return result
 
     def run_comment_mode(
         self,
@@ -2001,6 +2058,9 @@ https://github.com/ChicagoHAI/neurico
         success: bool,
         push_existing: bool = False,
         publish_github: bool = True,
+        *,
+        publish_hf: bool = True,
+        update_readme: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Finalize research execution: commit to GitHub and update status.
@@ -2012,12 +2072,25 @@ https://github.com/ChicagoHAI/neurico
             title: Research title
             provider: AI provider used
             success: Whether research succeeded
-            push_existing: Push an already committed HITL checkpoint even when
+            push_existing: Push an already committed checkpoint even when
                 finalization has no new working-tree changes.
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
+            publish_hf: Skip the dataset upload when a required review lacks approval.
+            update_readme: Disable for AutoResearch so a dataset link cannot
+                move HEAD past the saved checkpoint.
         """
         publication: Optional[Dict[str, Any]] = None
+
+        # Ordinary runs include the dataset link in their final GitHub commit.
+        self.hf_dataset_upload = None
+        if publish_github and publish_hf:
+            upload = self._publish_hf_dataset(
+                idea_id, work_dir, github_url, title, update_readme=update_readme
+            )
+            if not update_readme and upload and upload.get("status") == "uploaded":
+                # AutoResearch already committed the scored workspace.
+                push_existing = True
 
         # Commit and push to GitHub if enabled
         if publish_github and self.use_github and self.github_manager:
@@ -2078,8 +2151,124 @@ https://github.com/ChicagoHAI/neurico
         print(f"   Location: {work_dir}")
         if github_url:
             print(f"   GitHub: {github_url}")
+        upload = getattr(self, "hf_dataset_upload", None)
+        if upload and upload.get("status") == "uploaded":
+            print(f"   Hugging Face dataset: {upload['url']}")
 
         return publication
+
+    def _github_lookup_for_hf(self):
+        """GitHub visibility lookup through the run's authenticated client.
+
+        None (the default lookup, using GITHUB_TOKEN) when the run has no client.
+        """
+        manager = getattr(self, "github_manager", None)
+        client = getattr(manager, "github", None)
+        if client is None:
+            return None
+
+        def lookup(owner: str, name: str) -> Optional[bool]:
+            private = getattr(client.get_repo(f"{owner}/{name}"), "private", None)
+            return private if isinstance(private, bool) else None
+
+        return lookup
+
+    def _publish_hf_dataset(
+        self,
+        idea_id: str,
+        work_dir: Path,
+        github_url: Optional[str],
+        title: str,
+        *,
+        update_readme: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Upload selected workspace data to the Hugging Face Hub when --hf-dataset is set.
+
+        Never raises: a failed upload is reported and the run continues.
+        Records the dataset in the idea metadata and optionally links it
+        from the workspace README.md when publishing to GitHub.
+        """
+        self.hf_dataset_upload = None
+        manager = getattr(self, "hf_manager", None)
+        if not (getattr(self, "hf_dataset", False) and manager):
+            return None
+
+        print()
+        print("🤗 Uploading run data to Hugging Face...")
+        try:
+            idea = self.idea_manager.get_idea(idea_id) or {}
+            idea_spec = idea.get("idea", {}) if isinstance(idea, dict) else {}
+            metadata = dict(idea_spec.get("metadata") or {})
+            repo_name = dataset_repo_name_for_run(idea_id, metadata, Path(work_dir))
+            if self.use_github:
+                recorded = metadata.get("github_repo_private")
+                private, reason = resolve_dataset_visibility(
+                    Path(work_dir),
+                    lookup=self._github_lookup_for_hf(),
+                    recorded_private=recorded if isinstance(recorded, bool) else None,
+                    recorded_url=metadata.get("github_repo_url"),
+                    recorded_name=metadata.get("github_repo_name"),
+                )
+            else:
+                private, reason = True, "GitHub integration is disabled"
+            print(f"   Dataset visibility: {'Private' if private else 'Public'} ({reason})")
+            upload = manager.publish_run(
+                Path(work_dir),
+                repo_name=repo_name,
+                private=private,
+                title=title,
+                hypothesis=idea_spec.get("hypothesis"),
+                github_url=github_url,
+                collection=getattr(self, "hf_collection", "") or None,
+            )
+        except PartialUploadError as e:
+            print(f"\n⚠️  Failed to upload data to Hugging Face: {e.reason}")
+            print(f"   {e.summary()}")
+            print("   The research run is unaffected.")
+            retry = e.retry_command(idea_id, org_name=manager.org_name, collection=self.hf_collection)
+            print(f"   Retry: {retry}")
+            self.hf_dataset_upload = e.as_result()
+            return self.hf_dataset_upload
+        except Exception as e:
+            message = sanitize_text(str(e).strip() or e.__class__.__name__)
+            print(f"\n⚠️  Failed to upload data to Hugging Face: {message}")
+            print("   The research run is unaffected; no data files were uploaded")
+            self.hf_dataset_upload = {"status": "failed", "message": message}
+            return self.hf_dataset_upload
+
+        self.hf_dataset_upload = upload
+        if upload.get("status") != "uploaded":
+            print(f"   Skipped: {upload.get('reason', 'nothing to upload')}")
+            return upload
+
+        print("\n🎉 Run data published to Hugging Face!")
+        print(f"   {upload['url']}")
+        try:
+            idea_path = self.idea_manager.get_idea_path(idea_id)
+            with open(idea_path, "r", encoding="utf-8") as f:
+                stored = yaml.safe_load(f) or {}
+            stored.setdefault("idea", {})
+            stored["idea"].setdefault("metadata", {})
+            record_hf_publication(stored["idea"]["metadata"], upload)
+            with open(idea_path, "w", encoding="utf-8") as f:
+                yaml.dump(
+                    without_runtime_compute_backend(stored),
+                    f,
+                    default_flow_style=False,
+                    sort_keys=False,
+                )
+        except Exception as e:
+            print(
+                "   ⚠️  Could not record the dataset in the idea metadata: "
+                f"{sanitize_text(str(e))}"
+            )
+        if update_readme and github_url and self.use_github and self.github_manager:
+            try:
+                if add_dataset_link_to_readme(Path(work_dir), upload["repo_id"], upload["url"]):
+                    print("   Linked the dataset from README.md")
+            except Exception as e:
+                print(f"   ⚠️  Could not link the dataset from README.md: {e}")
+        return upload
 
 
 def main():
@@ -2135,7 +2324,7 @@ def main():
         "--timeout", type=int, default=3600, help="Timeout in seconds (default: 3600; 0 = no limit)"
     )
     parser.add_argument(
-        "--no-github", action="store_true", help="Disable GitHub integration (run locally only)"
+        "--no-github", action="store_true", help="Disable GitHub integration for this run"
     )
     parser.add_argument(
         "--github-org",
@@ -2144,6 +2333,25 @@ def main():
     )
     parser.add_argument(
         "--private", action="store_true", help="Create private GitHub repository (default: public)"
+    )
+    parser.add_argument(
+        "--hf-dataset",
+        action="store_true",
+        help="Upload selected files from results/ and datasets/ to Hugging Face after the run. "
+        "The filter can miss downloads in datasets/. Requires HF_TOKEN. "
+        "Uploads are private unless GitHub integration is enabled and the repo is public.",
+    )
+    parser.add_argument(
+        "--hf-org",
+        default=os.getenv("HF_ORG", ""),
+        help="Hugging Face organization for --hf-dataset (default: from HF_ORG env var, "
+        "or the token owner's namespace if not set)",
+    )
+    parser.add_argument(
+        "--hf-collection",
+        default=os.getenv("HF_COLLECTION", ""),
+        help="With --hf-dataset: add the dataset to this Hugging Face collection (by title) "
+        "in the target namespace, creating it if missing (default: HF_COLLECTION env var)",
     )
     parser.add_argument(
         "--full-permissions",
@@ -2382,7 +2590,13 @@ def main():
         # Every stage builds its provider command from this run-wide override.
         os.environ[MODEL_ENV_VAR] = args.model
         print(f"   Model: {args.model}")
-    runner = ResearchRunner(use_github=not args.no_github, github_org=args.github_org)
+    runner = ResearchRunner(
+        use_github=not args.no_github,
+        github_org=args.github_org,
+        hf_dataset=args.hf_dataset,
+        hf_org=args.hf_org,
+        hf_collection=args.hf_collection,
+    )
 
     # Handle comment mode separately
     if args.comment_mode:
@@ -2466,6 +2680,18 @@ def main():
         print(f"Location: {result['work_dir']}")
         if result.get("github_url"):
             print(f"GitHub: {result['github_url']}")
+        hf_upload = result.get("hf_dataset") or {}
+        if hf_upload.get("status") == "uploaded":
+            print(f"Hugging Face dataset: {hf_upload['url']}")
+            collection = hf_upload.get("collection") or {}
+            if collection.get("status") == "added":
+                print(f"Hugging Face collection: {collection['url']}")
+        elif hf_upload.get("url"):
+            print(
+                f"Hugging Face dataset (incomplete): {hf_upload['url']} "
+                f"({hf_upload.get('uploaded_files', 0)} of {hf_upload.get('files', 0)} "
+                "files uploaded)"
+            )
         print("=" * 80)
 
     except HitlRunStopRequested as stop:
