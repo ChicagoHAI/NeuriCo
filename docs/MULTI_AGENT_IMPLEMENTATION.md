@@ -14,7 +14,7 @@ The system has been refactored from a single monolithic agent to a multi-agent p
 
 ### 1. Resource Finder Agent (CLI-based)
 - **Purpose**: Literature review, resource gathering, and data collection
-- **Technology**: Direct CLI agent (Claude Code, Codex, or Gemini) without scribe
+- **Technology**: Direct CLI agent (Claude Code, Codex, or Antigravity (agy)) without scribe
 - **Duration**: ~45 minutes (configurable)
 - **Outputs**:
   - `literature_review.md`: Comprehensive synthesis of research papers
@@ -144,7 +144,7 @@ The Resource Finder agent uses direct CLI commands (not scribe):
 |----------|---------|----------------------|
 | Claude   | `claude` | `--dangerously-skip-permissions` |
 | Codex    | `codex` | `--yolo` |
-| Gemini   | `gemini` | `--yolo` |
+| agy      | `agy` | `--dangerously-skip-permissions` |
 
 The Experiment Runner continues to use scribe for Jupyter integration:
 
@@ -267,7 +267,7 @@ Before merging to main, test the following scenarios:
 5. ✓ Error handling (resource finder timeout, experiment runner failure)
 6. ✓ Resume capability
 7. ✓ GitHub integration with multi-agent pipeline
-8. ✓ Different providers (Claude, Codex, Gemini)
+8. ✓ Different providers (Claude, Codex, agy)
 
 ## Migration Guide
 

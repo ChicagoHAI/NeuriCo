@@ -29,6 +29,7 @@ from core.autoresearch_common import (
 from core.hitl_util import atomic_write_json, utc_now
 from core.hitl_paths import HITL_RELATIVE_ROOT
 from core.research_environment import WORKSPACE_MODE_STATE_RELATIVE_PATH
+from core.workspace_skills import managed_skill_paths
 from core.whiteboard import (
     Whiteboard,
     clear_current_attempt_marker,
@@ -62,7 +63,9 @@ AUTORESEARCH_LOG_PATTERNS = (
 )
 AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
-AGENT_LOCAL_PATTERNS = (".claude/", ".gemini/", ".codex/")
+# .gemini/ held the retired Gemini CLI provider's workspace files; existing
+# workspaces may still have it, so it stays excluded alongside .agents/.
+AGENT_LOCAL_PATTERNS = (".claude/", ".agents/", ".gemini/", ".codex/")
 PRIVATE_RUNTIME_PATTERNS = (
     f"{HITL_RELATIVE_ROOT.as_posix()}/",
     ".neurico/hitl-artifacts/",
@@ -71,14 +74,14 @@ PRIVATE_RUNTIME_PATTERNS = (
     ".experiment_runner_plan_complete",
     ".experiment_runner_complete",
 )
-PAPER_OUTPUT_PATTERNS = (
-    "paper/",
-    "paper_draft/",
+PAPER_DIRECTORIES = ("paper/", "paper_draft/")
+PAPER_WRITER_INTERNALS = (
     "templates/paper_writing/",
     "logs/paper_writer_prompt.txt",
     "logs/paper_writer_*.log",
     "logs/paper_writer_*.jsonl",
 )
+PAPER_OUTPUT_PATTERNS = PAPER_DIRECTORIES + PAPER_WRITER_INTERNALS
 # Transient dsi-slurm compute state: the remote-workspace contract file and any
 # pulled-back cluster artifacts. Both are normally cleared or archived before a
 # checkpoint; excluding them keeps a stale contract or transient artifacts out
@@ -98,7 +101,7 @@ CHECKPOINT_EXCLUDE_PATTERNS = (
     + BOOTSTRAP_BASELINE_STATE_PATTERNS
     + AGENT_LOCAL_PATTERNS
     + PRIVATE_RUNTIME_PATTERNS
-    + PAPER_OUTPUT_PATTERNS
+    + PAPER_WRITER_INTERNALS
     + DSI_SLURM_TRANSIENT_PATTERNS
 )
 
@@ -373,6 +376,9 @@ class CheckpointManager:
         removed from checkpoint commits for existing repositories.
         """
         self.repo.git.add(A=True)
+        # Papers are publishable. Omit them only from the checkpoint index,
+        # including files staged before the first checkpoint.
+        self.repo.git.rm("-r", "--cached", "--ignore-unmatch", "--", *PAPER_DIRECTORIES)
 
         if self.has_commits:
             self._remove_checkpoint_excludes_from_index()
@@ -413,7 +419,8 @@ class CheckpointManager:
         try:
             self.repo.git.reset("--hard", sha)
             if clean_untracked_public:
-                self.repo.git.clean("-fd")
+                # A stopped paper writer may have started with an existing draft.
+                self.repo.git.clean("-fd", *(f"--exclude=/{path}" for path in PAPER_DIRECTORIES))
             if remove_hidden_scoring:
                 self._remove_workspace_paths(HIDDEN_SCORING_PATTERNS)
         finally:
@@ -443,6 +450,8 @@ class CheckpointManager:
     def _checkpoint_excludes_present_or_tracked(self) -> Iterable[str]:
         seen = set()
         for pattern in CHECKPOINT_EXCLUDE_PATTERNS:
+            if pattern in AGENT_LOCAL_PATTERNS:
+                continue
             if pattern.endswith("/"):
                 root = self.work_dir / pattern.rstrip("/")
                 if root.exists():
@@ -454,16 +463,46 @@ class CheckpointManager:
             if (self.work_dir / pattern).exists():
                 seen.add(pattern)
 
+        non_agent_patterns = [
+            pattern for pattern in CHECKPOINT_EXCLUDE_PATTERNS
+            if pattern not in AGENT_LOCAL_PATTERNS
+        ]
         if self.has_commits:
             try:
-                tracked = self.repo.git.ls_files(*CHECKPOINT_EXCLUDE_PATTERNS)
+                tracked = self.repo.git.ls_files(*non_agent_patterns)
                 for line in tracked.splitlines():
                     if line.strip():
                         seen.add(line.strip())
             except GitCommandError:
                 pass
 
+        seen.update(self._agent_local_paths_to_unstage())
         return sorted(seen)
+
+    def _agent_local_paths_to_unstage(self) -> Iterable[str]:
+        """Provider-local paths to keep out of the checkpoint index.
+
+        Untracked provider-local files are already ignored through
+        .git/info/exclude. Files the user committed under these directories
+        (for example their own skill in .agents/skills/) stay tracked, so a
+        checkpoint never records them as deleted. Only the skill copies
+        NeuriCo itself installed, and anything staged that is not in HEAD,
+        are removed from the index.
+        """
+        roots = [pattern.rstrip("/") for pattern in AGENT_LOCAL_PATTERNS]
+        head_tracked: set[str] = set()
+        if self.has_commits:
+            # A failed lookup cannot safely be interpreted as an empty HEAD.
+            listing = self.repo.git.ls_tree("-rz", "--name-only", "HEAD", "--", *roots)
+            head_tracked = set(filter(None, listing.split("\0")))
+        staged = set(filter(None, self.repo.git.ls_files("-z", "--", *roots).split("\0")))
+
+        managed = managed_skill_paths(
+            self.work_dir, [f"{root}/skills" for root in roots]
+        )
+        unstage = {path for path in staged if path not in head_tracked}
+        unstage.update(path for path in head_tracked | staged if path in managed)
+        return unstage
 
     def _has_staged_changes(self) -> bool:
         try:

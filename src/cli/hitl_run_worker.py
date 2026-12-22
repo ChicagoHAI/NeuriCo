@@ -18,7 +18,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from core.config_loader import ConfigLoader  # noqa: E402
 from core.hitl_paths import hitl_launch_requests_dir, hitl_launch_status_path  # noqa: E402
-from core.hitl_lock import HitlWorkspaceRunActiveError, hitl_workspace_run_lease  # noqa: E402
+from core.hitl_lock import HITL_MANAGER_PROVIDERS, HitlWorkspaceRunActiveError, hitl_workspace_run_lease  # noqa: E402
 from core.hitl_mode import normalize_hitl_mode  # noqa: E402
 from core.hitl_planning_mode import (  # noqa: E402
     COLLABORATIVE_PLANNING_MODE,
@@ -87,7 +87,7 @@ def _load_request(path: Path) -> Dict[str, Any]:
     )
     if any(not str(value.get(key, "")).strip() for key in required):
         raise ValueError("HITL launch request is incomplete.")
-    if value["provider"] not in {"claude", "codex"}:
+    if value["provider"] not in HITL_MANAGER_PROVIDERS:
         raise ValueError("HITL launch request has an unsupported provider.")
     if value["mode"] not in {"fresh", "continue"}:
         raise ValueError("HITL launch request has an unsupported mode.")

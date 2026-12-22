@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -25,8 +26,15 @@ import time
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core.agent_runner import finish_cli_process
 from core.security import sanitize_text
-from core.agent_cli import CLI_COMMANDS, build_agent_command, build_agent_environment
+from core.agent_cli import (
+    CLI_COMMANDS,
+    build_agent_command,
+    build_agent_environment,
+    agy_final_response,
+    encode_agent_prompt,
+)
 
 # NOTE: unlike rule_maker / autoresearch_proposer (which only need the
 # transcript for human debugging), the trimmer must PARSE the agent's
@@ -34,6 +42,8 @@ from core.agent_cli import CLI_COMMANDS, build_agent_command, build_agent_enviro
 # per-event envelopes whose first object is a system-init message --
 # our JSON extractor would grab that and fail validation. Plain text
 # mode prints only the final response, which is exactly what we need.
+# agy has no plain text stdin mode, so its stream-json output is unwrapped
+# by agy_final_response before JSON extraction.
 TRANSCRIPT_FLAGS: dict[str, str] = {}
 
 
@@ -155,16 +165,23 @@ def run_manifest_trimmer(
             encoding="utf-8",
             bufsize=1,
             cwd=str(work_dir),
+            start_new_session=os.name == "posix",
         )
 
         captured_lines: list[str] = []
         transcript_file = transcript_path.open("w", encoding="utf-8") if transcript_path else None
 
         try:
-            process.stdin.write(prompt)
-            process.stdin.close()
+            if provider == "agy":
+                # Apply the timeout to input and output, including a stalled CLI.
+                output, _ = process.communicate(input=encode_agent_prompt(provider, prompt), timeout=timeout)
+                lines = output.splitlines(keepends=True)
+            else:
+                process.stdin.write(encode_agent_prompt(provider, prompt))
+                process.stdin.close()
+                lines = iter(process.stdout.readline, "")
 
-            for line in iter(process.stdout.readline, ""):
+            for line in lines:
                 if not line:
                     continue
                 clean = sanitize_text(line)
@@ -177,7 +194,7 @@ def run_manifest_trimmer(
             if transcript_file is not None:
                 transcript_file.close()
     except subprocess.TimeoutExpired:
-        process.kill()
+        finish_cli_process(process, terminate=True)
         raise TimeoutError(f"Manifest trimmer timed out after {timeout}s")
 
     elapsed = time.time() - start
@@ -188,6 +205,8 @@ def run_manifest_trimmer(
             f"Manifest trimmer exited with code {return_code} after {elapsed:.1f}s"
         )
 
+    if provider == "agy":
+        raw_output = agy_final_response(raw_output, require_text=True)
     payload = _extract_json_object(raw_output)
     print(f"✅ Trimmer returned in {elapsed:.1f}s")
     return payload

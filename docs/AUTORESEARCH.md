@@ -18,7 +18,7 @@ iterations:
 | `./neurico run <idea_id> --provider claude --no-github --full-permissions --autoresearch --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --autoresearch --autoresearch-iterations 3` |
 
 Omit `--no-github` when the idea has a configured GitHub repository. Replace
-`claude` with `codex` or `gemini` after authenticating that provider.
+`claude` with `codex` or `agy` after authenticating that provider.
 
 ## Continue AutoResearch
 
@@ -161,6 +161,17 @@ Rejected attempts remain available in the history directory for review.
   `logs/experiment-autoresearch/<parent_sha>/attempt-<n>/`.
 - Per-attempt artifacts: proposal, results, and accept/reject decision.
 - Optional paper: `paper_draft/` when `--write-paper` is enabled.
+
+### Publishing papers to GitHub
+
+AutoResearch leaves `paper/` and `paper_draft/` out of experiment checkpoints.
+They can appear as untracked files in `git status`. GitHub publication includes
+them using normal Git ignore rules and leaves the local experiment at its
+scored checkpoint so continuation can reuse the same attempt history.
+
+Older workspaces may already exclude these directories in `.git/info/exclude`.
+NeuriCo preserves those rules. Use `git check-ignore -v paper_draft/main.tex`
+to see which rule is keeping a draft out of publication.
 
 For human-guided iterative research, use HITL AutoResearch instead. See
 [`HITL_AUTORESEARCH.md`](HITL_AUTORESEARCH.md).
