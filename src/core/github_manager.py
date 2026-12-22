@@ -14,6 +14,7 @@ import base64
 import os
 import subprocess
 import shlex
+import tempfile
 from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
@@ -33,7 +34,7 @@ except ImportError:
     print("Warning: PyGithub not installed. Install with: pip install PyGithub")
 
 try:
-    from git import Repo, GitCommandError
+    from git import Commit, GitCommandError, Reference, Repo
     from git.remote import PushInfo
     GITPYTHON_AVAILABLE = True
 except ImportError:
@@ -478,7 +479,8 @@ class GitHubManager:
                        repo_path: Path,
                        commit_message: str,
                        branch: str = "main",
-                       push_if_clean: bool = False) -> bool:
+                       push_if_clean: bool = False,
+                       *, preserve_checkpoint: bool = False) -> bool:
         """
         Commit all changes and push to GitHub.
 
@@ -486,9 +488,10 @@ class GitHubManager:
             repo_path: Path to local repository
             commit_message: Commit message
             branch: Branch name (default: main)
-            push_if_clean: Push the existing HEAD even when there is no new
-                commit. Used when publishing an independently checkpointed
-                HITL workspace.
+            push_if_clean: Push even when the selected commit is already
+                present in the remote-tracking branch.
+            preserve_checkpoint: Publish a snapshot without moving the scored
+                experiment's HEAD or modifying its index.
 
         Returns:
             True if successful
@@ -517,43 +520,32 @@ class GitHubManager:
                 if sanitized_count > 0:
                     print(f"   ✓ Sanitized {sanitized_count} log file(s)")
 
-            # Add all files
-            repo.git.add(A=True)
+            publication_ref = Reference(repo, f"refs/neurico/publications/{branch}")
+            previous = publication_ref.commit if publication_ref.is_valid() else None
+            source = "HEAD"
+            if repo.head.is_valid() and (preserve_checkpoint or previous):
+                # A paper is a publication artifact, not a scored experiment.
+                # Keep both HEAD and the real index at the continuation checkpoint.
+                with tempfile.TemporaryDirectory() as tmp, repo.git.custom_environment(
+                    GIT_INDEX_FILE=str(Path(tmp) / "index")
+                ):
+                    repo.git.read_tree("HEAD")
+                    self._stage_publication(repo, repo_path)
+                    tree = repo.git.write_tree()
+                snapshot = self._publication_commit(repo, tree, previous, commit_message)
+                if snapshot is not None:
+                    repo.git.update_ref(publication_ref.path, snapshot.hexsha)
+                    source = publication_ref.path
+                has_changes = False
+            else:
+                self._stage_publication(repo, repo_path)
+                has_changes = repo.is_dirty(untracked_files=True)
+                if has_changes:
+                    repo.index.commit(commit_message)
+                    print(f"   ✓ Committed: {commit_message}")
 
-            # Redact API key values in every staged text file, not only logs:
-            # agents can write a key into code, notes or result files.
-            staged = [f for f in repo.git.diff("--cached", "--name-only", "--diff-filter=AM", "-z").split("\0") if f]
-            redacted = sanitize_files(Path(repo_path), staged)
-            if redacted:
-                repo.git.add("--", *redacted)
-                print(f"   ✓ Redacted API keys in {len(redacted)} file(s): {', '.join(redacted[:10])}")
-            # Binary files that hold a key (core dumps carry the whole process
-            # environment) cannot be redacted; keep them out of the commit.
-            leaking = binary_files_with_secrets(Path(repo_path), staged)
-            if leaking:
-                repo.git.reset("--", *leaking)
-                print(f"   ⚠️  Excluded {len(leaking)} binary file(s) containing API keys or core dumps: "
-                      f"{', '.join(leaking[:10])}")
-
-            # Unstage files over the publish size limit
-            large_files = self._unstage_large_files(repo, repo_path)
-            if large_files:
-                for lf_path, lf_size in large_files:
-                    size_mb = lf_size / (1024 * 1024)
-                    print(f"   ⚠️  Skipped large file ({size_mb:.1f}MB > {MAX_FILE_SIZE // (1024 * 1024)}MB limit): {lf_path}")
-                print(f"   ⚠️  {len(large_files)} file(s) excluded from commit due to the {MAX_FILE_SIZE // (1024 * 1024)}MB file size limit.")
-                print(f"      These files remain in your local workspace but are not pushed to GitHub.")
-
-            # Check if there are changes to commit. HITL checkpoints may have
-            # already committed the complete workspace, but that existing HEAD
-            # still needs to reach its external storage remote.
-            has_changes = repo.is_dirty(untracked_files=True)
-            if has_changes:
-                # Commit
-                repo.index.commit(commit_message)
-                print(f"   ✓ Committed: {commit_message}")
-
-            if has_changes or push_if_clean:
+            unpushed = not has_changes and self._has_unpushed_commits(repo, branch, source)
+            if has_changes or push_if_clean or unpushed:
                 # Authenticate only the Git process. Never persist a token in
                 # the workspace's remote URL where a later agent could read it,
                 # and remove one left there by older NeuriCo versions.
@@ -562,10 +554,10 @@ class GitHubManager:
                 origin_url = list(repo.remote('origin').urls)[0]
                 git_environment = self._git_auth_environment(origin_url)
 
-                # Push using refspec HEAD:refs/heads/{branch} so it works even if
+                # Push with an explicit destination so it works even if
                 # the local branch name differs (e.g., "master" vs "main" on older git)
                 with repo.git.custom_environment(**git_environment):
-                    push_results = origin.push(f"HEAD:refs/heads/{branch}")
+                    push_results = origin.push(f"{source}:refs/heads/{branch}")
                 if not push_results:
                     raise RuntimeError("GitHub push returned no status.")
 
@@ -594,6 +586,72 @@ class GitHubManager:
 
         except GitCommandError as e:
             raise RuntimeError(f"Failed to commit and push: {e}")
+
+    def _stage_publication(self, repo: 'Repo', repo_path: Path) -> None:
+        # Add all files
+        repo.git.add(A=True)
+
+        # Redact API key values in every staged text file, not only logs:
+        # agents can write a key into code, notes or result files.
+        staged = [f for f in repo.git.diff("--cached", "--name-only", "--diff-filter=AM", "-z").split("\0") if f]
+        redacted = sanitize_files(Path(repo_path), staged)
+        if redacted:
+            repo.git.add("--", *redacted)
+            print(f"   ✓ Redacted API keys in {len(redacted)} file(s): {', '.join(redacted[:10])}")
+        # Binary files that hold a key (core dumps carry the whole process
+        # environment) cannot be redacted; keep them out of the commit.
+        leaking = binary_files_with_secrets(Path(repo_path), staged)
+        if leaking:
+            repo.git.reset("--", *leaking)
+            print(f"   ⚠️  Excluded {len(leaking)} binary file(s) containing API keys or core dumps: "
+                  f"{', '.join(leaking[:10])}")
+
+        # Unstage files over the publish size limit
+        large_files = self._unstage_large_files(repo, repo_path)
+        if large_files:
+            for lf_path, lf_size in large_files:
+                size_mb = lf_size / (1024 * 1024)
+                print(f"   ⚠️  Skipped large file ({size_mb:.1f}MB > {MAX_FILE_SIZE // (1024 * 1024)}MB limit): {lf_path}")
+            print(f"   ⚠️  {len(large_files)} file(s) excluded from commit due to the {MAX_FILE_SIZE // (1024 * 1024)}MB file size limit.")
+            print(f"      These files remain in your local workspace but are not pushed to GitHub.")
+
+    @staticmethod
+    def _publication_commit(repo: 'Repo', tree: str, previous, message: str) -> Optional['Commit']:
+        """Link successive snapshots without merging remote edits into the experiment."""
+        head = repo.head.commit
+        parents = [head]
+        if previous is not None:
+            if repo.is_ancestor(head, previous):
+                if previous.tree.hexsha == tree:
+                    return previous
+                parents = [previous]
+            elif not repo.is_ancestor(previous, head):
+                parents.append(previous)
+        if parents == [head] and tree == head.tree.hexsha:
+            return None
+        return Commit.create_from_tree(
+            repo, repo.tree(tree), message, parent_commits=parents, head=False
+        )
+
+    @staticmethod
+    def _has_unpushed_commits(repo: 'Repo', branch: str, source: str = 'HEAD') -> bool:
+        """Whether the publication source has commits that origin's ``branch`` does not.
+
+        Uses the remote-tracking ref, which a successful push updates. A
+        missing ref (nothing pushed yet, or no origin) counts as unpushed
+        when there is any commit and an origin to push to.
+        """
+        try:
+            repo.head.commit
+            repo.remote("origin")
+        except (ValueError, IndexError):
+            return False
+        tracking = f"refs/remotes/origin/{branch}"
+        try:
+            repo.git.rev_parse("--verify", "--quiet", tracking)
+        except GitCommandError:
+            return True
+        return int(repo.git.rev_list("--count", f"{tracking}..{source}")) > 0
 
     def _unstage_large_files(self, repo: 'Repo', repo_path: Path) -> list:
         """

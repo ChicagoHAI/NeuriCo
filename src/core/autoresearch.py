@@ -74,13 +74,13 @@ PRIVATE_RUNTIME_PATTERNS = (
     ".experiment_runner_plan_complete",
     ".experiment_runner_complete",
 )
-PAPER_OUTPUT_PATTERNS = (
-    "paper/",
-    "paper_draft/",
+PAPER_DIRECTORIES = ("paper/", "paper_draft/")
+PAPER_WRITER_INTERNALS = (
     "templates/paper_writing/",
     "logs/paper_writer_prompt.txt",
     "logs/paper_writer_*.log",
 )
+PAPER_OUTPUT_PATTERNS = PAPER_DIRECTORIES + PAPER_WRITER_INTERNALS
 # Transient dsi-slurm compute state: the remote-workspace contract file and any
 # pulled-back cluster artifacts. Both are normally cleared or archived before a
 # checkpoint; excluding them keeps a stale contract or transient artifacts out
@@ -98,7 +98,7 @@ CHECKPOINT_EXCLUDE_PATTERNS = (
     + BOOTSTRAP_BASELINE_STATE_PATTERNS
     + AGENT_LOCAL_PATTERNS
     + PRIVATE_RUNTIME_PATTERNS
-    + PAPER_OUTPUT_PATTERNS
+    + PAPER_WRITER_INTERNALS
     + DSI_SLURM_TRANSIENT_PATTERNS
 )
 
@@ -373,6 +373,9 @@ class CheckpointManager:
         removed from checkpoint commits for existing repositories.
         """
         self.repo.git.add(A=True)
+        # Papers are publishable. Omit them only from the checkpoint index,
+        # including files staged before the first checkpoint.
+        self.repo.git.rm("-r", "--cached", "--ignore-unmatch", "--", *PAPER_DIRECTORIES)
 
         if self.has_commits:
             self._remove_checkpoint_excludes_from_index()
@@ -413,7 +416,8 @@ class CheckpointManager:
         try:
             self.repo.git.reset("--hard", sha)
             if clean_untracked_public:
-                self.repo.git.clean("-fd")
+                # A stopped paper writer may have started with an existing draft.
+                self.repo.git.clean("-fd", *(f"--exclude=/{path}" for path in PAPER_DIRECTORIES))
             if remove_hidden_scoring:
                 self._remove_workspace_paths(HIDDEN_SCORING_PATTERNS)
         finally:
