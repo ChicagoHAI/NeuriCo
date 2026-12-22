@@ -26,6 +26,8 @@ Before writing any content, you MUST complete these steps:
    - Look at tables/*.tex for table formatting
    - Look at commands/*.tex for macro usage
 4. VERIFY COMMAND TEMPLATES: Command templates (math.tex, general.tex, macros.tex) are pre-copied to paper_draft/commands/
+5. READ THE FIGURE SKILL: Review the scientific-figures skill at {{ figures_skill_path }}
+   before making any plot. Every data figure in the paper must follow it.
 
 CRITICAL: Reference example papers for FORMATTING and LANGUAGE STYLE only.
 Do NOT copy content, phrasing, or narrative structure from the example papers.
@@ -123,12 +125,13 @@ paper_draft/
 │   ├── results.tex       # Results section
 │   ├── discussion.tex    # Discussion section
 │   └── conclusion.tex    # Conclusion section
-├── figures/              # Directory for any generated figures
+├── figures/              # Figure PDFs (+ PNG previews)
+│   └── data/             # JSON data behind each data figure
 ├── tables/               # Directory for complex standalone tables
 └── appendix/             # Directory for appendix sections (if needed)
 
 INSTRUCTIONS:
-1. First, create the directory structure above (mkdir -p paper_draft/sections paper_draft/figures paper_draft/tables paper_draft/appendix)
+1. First, create the directory structure above (mkdir -p paper_draft/sections paper_draft/figures/data paper_draft/tables paper_draft/appendix)
 2. Write main.tex using the EXACT preamble for {{ style }}:
 
    \documentclass{article}
@@ -236,18 +239,32 @@ Follow these lab-specific conventions to match our paper style:
    - Use 0.32\textwidth for 3-column subfigures
    - Use 0.95\linewidth for full-width figures
    - Use \input{figures/legend} for shared legends
-   - Write self-contained captions explaining key observations
+   - Write self-contained captions explaining key observations and what
+     error bars or shaded bands show
 
-9. RESULTS PRESENTATION:
+9. DATA FIGURES (follow {{ figures_skill_path }}):
+   - Take every plotted number from the experiment outputs (results/, logs,
+     metrics files, REPORT.md). Never invent or estimate values; if the data
+     for a figure is missing, use a table or leave the figure out.
+   - Save each figure's data to paper_draft/figures/data/<name>.json and
+     render it with the skill's plot_figure.py (or a script that follows every
+     style rule) to paper_draft/figures/<name>.pdf and <name>.png. Set figsize
+     for the figure's LaTeX placement as the skill describes.
+   - Regenerate plots from their data instead of copying experiment-stage
+     images, so every paper figure has the same style.
+   - Include the PDF in LaTeX. Then open the PNG and run the skill's Final
+     Visual Check; fix and re-render until it passes.
+
+10. RESULTS PRESENTATION:
    - Define \increase and \decrease for colored arrows (green up, red down)
    - Bold best results in tables
    - Report confidence intervals when available
 
-10. ALGORITHM STYLING:
+11. ALGORITHM STYLING:
     - Use algpseudocode with [noend]
     - Use \triangleright for comments
 
-11. HYPERLINKS (REQUIRED):
+12. HYPERLINKS (REQUIRED):
     - Always use \usepackage[hidelinks]{hyperref} or with colored links
     - All citations, section refs, figure refs, table refs must be clickable
     - This is essential for reader navigation
@@ -260,6 +277,7 @@ Before calling finish, you MUST complete these review steps:
 
 1. REVIEW RESOURCES (at the start):
    - Read {{ skill_path }} for detailed guidance
+   - Read {{ figures_skill_path }} before plotting
    - Study templates/paper_writing/lab_style_guide.md for style conventions
    - Browse paper_examples/ for formatting and language patterns
 
@@ -277,6 +295,8 @@ Before calling finish, you MUST complete these review steps:
    - [ ] Do tables use booktabs (no vertical lines)?
    - [ ] Are best results bolded in tables?
    - [ ] Are figures/tables properly captioned?
+   - [ ] Is every data figure rendered from paper_draft/figures/data/ in the
+         scientific-figures style, and did you look at each PNG?
 
    STRUCTURE CHECK:
    - [ ] Does introduction follow: hook → importance → gap → approach → preview → contributions?

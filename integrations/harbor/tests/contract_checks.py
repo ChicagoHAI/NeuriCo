@@ -1065,6 +1065,16 @@ def test_trace_export_preserves_research_records_and_excludes_live_secrets(
     kube_config = workspace / ".kube" / "config"
     kube_config.parent.mkdir()
     kube_config.write_text("opaque-mounted-kube-credential\n", encoding="utf-8")
+    # Workspace setup copies skills into every provider's directory, so even a
+    # Codex run has .agents/skills/ alongside .codex/ and .claude/.
+    provider_skill_files = [
+        f"{provider_dir}/skills/data-analysis/SKILL.md"
+        for provider_dir in (".agents", ".claude", ".codex", ".gemini")
+    ]
+    for relative in provider_skill_files:
+        skill_file = workspace / relative
+        skill_file.parent.mkdir(parents=True)
+        skill_file.write_text("# Bundled skill\n", encoding="utf-8")
 
     managed_attempt = logs / "experiment-autoresearch" / "parent-sha" / "attempt_1"
     managed_attempt.mkdir(parents=True)
@@ -1166,6 +1176,8 @@ def test_trace_export_preserves_research_records_and_excludes_live_secrets(
     assert not (artifact_dir / "workspace/files/.envrc").exists()
     assert not (artifact_dir / "workspace/files/.direnv/environment").exists()
     assert not (artifact_dir / "workspace/files/.kube/config").exists()
+    for relative in provider_skill_files:
+        assert not (artifact_dir / "workspace/files" / relative).exists()
     for relative in managed_records:
         assert (
             artifact_dir / "workspace/files" / managed_attempt.relative_to(workspace) / relative
