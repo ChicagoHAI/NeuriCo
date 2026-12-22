@@ -128,5 +128,17 @@ Rejected attempts remain available in the history directory for review.
 - Per-attempt artifacts: proposal, results, and accept/reject decision.
 - Optional paper: `paper_draft/` when `--write-paper` is enabled.
 
+### Publishing papers to GitHub
+
+AutoResearch excludes `paper/` and `paper_draft/` from experiment checkpoints.
+When publishing to GitHub, NeuriCo bypasses **all** `.git/info/exclude` rules
+for files in these two directories, including rules you added yourself.
+To keep untracked notes or build files out of the publication, use a
+`.gitignore` file or your global Git ignore file. Git continues to track
+files already committed even if you add an ignore rule later.
+
+Paper publication leaves the local experiment at its scored checkpoint so
+a continued run can reuse the same attempt history.
+
 For human-guided iterative research, use HITL AutoResearch instead. See
 [`HITL_AUTORESEARCH.md`](HITL_AUTORESEARCH.md).

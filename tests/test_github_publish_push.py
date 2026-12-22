@@ -114,21 +114,33 @@ def test_publish_continue_republish(tmp_path, recover):
         previous = published
 
 
-@pytest.mark.parametrize("managed", [False, True])
-def test_publication_respects_local_and_global_exclusions(tmp_path, managed):
+@pytest.mark.parametrize("configured", [False, True])
+def test_paper_publication_respects_global_ignores(tmp_path, monkeypatch, configured):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     repo, work, remote = _workspace(tmp_path)
-    if managed:
-        CheckpointManager(work)
-    with (work / ".git/info/exclude").open("a") as f:
-        f.write("paper/local.md\n")
-    ignores = tmp_path / "global-ignore"
+    ignores = tmp_path / "config/git/ignore"
+    if configured:
+        ignores = tmp_path / "custom ignores"
+        repo.git.config("--global", "core.excludesFile", str(ignores))
+    ignores.parent.mkdir(parents=True, exist_ok=True)
     ignores.write_text("*.private\n")
-    repo.git.config("core.excludesFile", str(ignores))
-    (work / "paper").mkdir()
-    for name in ("local.md", "notes.private", "main.tex"):
-        (work / "paper" / name).write_text("notes")
+    with (work / ".git/info/exclude").open("a") as f:
+        f.write("paper/\npaper_draft/\nother.md\n")
+    (work / "other.md").write_text("local")
+    for name in ("paper", "paper_draft"):
+        folder = work / name
+        folder.mkdir()
+        (folder / "main.tex").write_text("draft")
+        (folder / "notes.private").write_text("private")
+        (folder / ".gitignore").write_text("*.aux\n")
+        (folder / "main.aux").write_text("build")
     assert _manager().commit_and_push(work, "publish")
-    assert remote.git.ls_tree("-r", "--name-only", "main", "paper") == "paper/main.tex"
+    files = set(remote.git.ls_tree("-r", "--name-only", "main").splitlines())
+    assert files == {
+        "README.md", "paper/main.tex", "paper_draft/main.tex",
+        "paper/.gitignore", "paper_draft/.gitignore",
+    }
 
 
 def test_failed_paper_push_can_retry_and_remove_paper(tmp_path):
@@ -155,15 +167,23 @@ def test_failed_paper_push_can_retry_and_remove_paper(tmp_path):
     assert not _manager().commit_and_push(work, "unchanged")
 
 
-def test_user_excluded_paper_directory_stays_private(tmp_path):
+def test_only_paper_paths_bypass_info_exclude(tmp_path):
     repo, work, remote = _workspace(tmp_path)
     with (work / ".git/info/exclude").open("a") as f:
-        f.write("paper/\n")
-    CheckpointManager(work)
-    for directory in ("paper", "paper_draft"):
-        (work / directory).mkdir()
-        (work / directory / "main.tex").write_text("draft")
+        f.write("*.md\n")
+    (work / "paper").mkdir()
+    (work / "paper/outline.md").write_text("outline")
+    (work / "local.md").write_text("local")
     assert _manager().commit_and_push(work, "publish")
-    assert remote.git.ls_tree("-r", "--name-only", "main", "paper", "paper_draft") == (
-        "paper_draft/main.tex"
-    )
+    assert remote.git.ls_tree("-r", "--name-only", "main").splitlines() == [
+        "README.md", "paper/outline.md",
+    ]
+
+
+def test_ordinary_paper_uses_normal_commit(tmp_path):
+    repo, work, remote = _workspace(tmp_path)
+    (work / "paper").mkdir()
+    (work / "paper/main.tex").write_text("draft")
+    assert _manager().commit_and_push(work, "publish")
+    assert repo.head.commit.hexsha == remote.commit("main").hexsha
+    assert not repo.is_dirty(untracked_files=True)

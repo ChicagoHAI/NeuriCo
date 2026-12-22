@@ -43,8 +43,7 @@ except ImportError:
 
 from .config_loader import ConfigLoader
 
-# Only these rules in the AutoResearch checkpoint block are publication exceptions.
-PUBLISH_DESPITE_CHECKPOINT_EXCLUDE = (b"paper/", b"paper_draft/")
+PAPER_DIRECTORIES = ("paper", "paper_draft")
 
 
 def strip_url_credentials(url: str) -> str:
@@ -531,7 +530,7 @@ class GitHubManager:
                 # A paper is a publication artifact, not a scored experiment.
                 # Keep both HEAD and the real index at the continuation checkpoint.
                 with tempfile.TemporaryDirectory() as tmp, repo.git.custom_environment(
-                    GIT_INDEX_FILE=str(Path(tmp) / "index"), GIT_LITERAL_PATHSPECS="1"
+                    GIT_INDEX_FILE=str(Path(tmp) / "index")
                 ):
                     repo.git.read_tree("HEAD")
                     self._stage_publication(repo, repo_path, paper_files)
@@ -595,7 +594,7 @@ class GitHubManager:
         # Add all files
         repo.git.add(A=True)
         if paper_files:
-            repo.git.add("--force", "--", *paper_files)
+            repo.git.add("--force", "--", *(f":(literal){path}" for path in paper_files))
 
         # Redact API key values in every staged text file, not only logs:
         # agents can write a key into code, notes or result files.
@@ -641,55 +640,27 @@ class GitHubManager:
 
     @staticmethod
     def _checkpoint_paper_files(repo: 'Repo') -> list:
-        """Skip only paper rules inserted by CheckpointManager, keeping other ignores."""
+        """Return extra paper files hidden by info/exclude, regardless of rule ownership.
+
+        Git still applies per-directory .gitignore files and the effective global
+        ignore file. Leave files already handled by git add -A on the normal path.
+        """
         root = Path(repo.working_tree_dir)
-        exclude = Path(repo.git_dir) / "info" / "exclude"
-        if not exclude.is_file():
-            return []
-        lines = exclude.read_bytes().splitlines(keepends=True)
-        marker = b"# AutoResearch checkpoint excludes"
-        if not any(line.rstrip(b"\r\n") == marker for line in lines):
-            return []
-
-        from .autoresearch import CHECKPOINT_EXCLUDE_PATTERNS
-
-        checkpoint_rules = {pattern.encode() for pattern in CHECKPOINT_EXCLUDE_PATTERNS}
-        managed = False
-        paths = []
-        retained = []
-        for line in lines:
-            rule = line.rstrip(b"\r\n")
-            if rule == marker:
-                managed = True
-            elif rule not in checkpoint_rules:
-                managed = False
-            elif managed and rule in PUBLISH_DESPITE_CHECKPOINT_EXCLUDE:
-                name = rule[:-1].decode()
-                if name not in paths and (root / name).is_dir():
-                    paths.append(name)
-                    continue
-            retained.append(line)
+        paths = [name for name in PAPER_DIRECTORIES if (root / name).is_dir()]
         if not paths:
             return []
 
-        # Supply the same ignore sources as --exclude-standard with a filtered
-        # copy of info/exclude. Never edit live rules while a checkpoint may run.
-        global_file = repo.git.config(
+        configured = repo.git.config(
             "--path", "--get", "core.excludesFile", with_exceptions=False
         )
         config_home = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-        global_path = Path(global_file) if global_file else Path(config_home) / "git/ignore"
-        if not global_path.is_absolute():
-            global_path = root / global_path
+        global_path = root / configured if configured else Path(config_home) / "git/ignore"
         flags = [f"--exclude-from={global_path}"] if global_path.is_file() else []
-        with tempfile.NamedTemporaryFile() as filtered:
-            filtered.writelines(retained)
-            filtered.flush()
-            files = repo.git.ls_files(
-                "--others", *flags, f"--exclude-from={filtered.name}",
-                "--exclude-per-directory=.gitignore", "-z", "--", *paths
-            )
-        return [name for name in files.split("\0") if name]
+        eligible = repo.git.ls_files(
+            "--others", *flags, "--exclude-per-directory=.gitignore", "-z", "--", *paths
+        )
+        ordinary = repo.git.ls_files("--others", "--exclude-standard", "-z", "--", *paths)
+        return sorted(set(eligible.split("\0")) - set(ordinary.split("\0")))
 
     @staticmethod
     def _has_unpushed_commits(repo: 'Repo', branch: str, source: str = 'HEAD') -> bool:
