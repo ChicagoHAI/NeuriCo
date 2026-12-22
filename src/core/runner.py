@@ -44,7 +44,9 @@ from core.agent_cli import (
     MODEL_ENV_VAR,
     build_agent_command,
     build_agent_environment,
-    provider_workspace_root,
+    check_scribe_provider,
+    encode_agent_prompt,
+    provider_skill_root,
 )
 from core.security import sanitize_text
 from core.compute_backend import (
@@ -52,6 +54,7 @@ from core.compute_backend import (
     normalize_compute_backend,
     without_runtime_compute_backend,
 )
+from core.hitl_lock import HITL_MANAGER_PROVIDERS
 from core.hitl_mode import HitlMode, normalize_hitl_mode
 from core.hitl_planning_mode import (
     PlanningModeConfig,
@@ -68,8 +71,8 @@ from core.research_environment import (
     configure_workspace_mode,
     read_workspace_mode,
     reject_ambiguous_root_venv,
-    render_research_environment_placeholders,
 )
+from core.workspace_skills import install_managed_skill, remove_managed_skill, skill_renderer
 from templates.prompt_generator import PromptGenerator
 from templates.research_agent_instructions import generate_instructions
 
@@ -83,6 +86,15 @@ try:
     GITHUB_AVAILABLE = True
 except ImportError:
     GITHUB_AVAILABLE = False
+
+from core.huggingface_manager import (
+    HuggingFaceManager,
+    PartialUploadError,
+    add_dataset_link_to_readme,
+    dataset_repo_name_for_run,
+    record_hf_publication,
+    resolve_dataset_visibility,
+)
 
 
 def _recorded_github_repository(metadata: Dict[str, Any]) -> Optional[tuple[str, str]]:
@@ -291,6 +303,9 @@ class ResearchRunner:
         use_github: bool = True,
         github_org: str = "",
         github_required: bool = False,
+        hf_dataset: bool = False,
+        hf_org: str = "",
+        hf_collection: str = "",
     ):
         """
         Initialize research runner.
@@ -302,6 +317,11 @@ class ResearchRunner:
             github_org: GitHub organization name (empty string = personal account)
             github_required: Fail instead of falling back when requested GitHub
                 storage is unavailable. Used by detached HITL launches.
+            hf_dataset: Upload selected files from results/ and datasets/
+                to Hugging Face after the run (opt-in, non-fatal).
+            hf_org: Hugging Face organization (empty string = token owner).
+            hf_collection: Title of a Hugging Face collection in the target
+                namespace to add the dataset to (empty string = none).
         """
         if github_required and not use_github:
             raise ValueError("github_required requires use_github=True.")
@@ -355,6 +375,35 @@ class ResearchRunner:
                         ) from e
                     print(f"⚠️  GitHub integration failed: {e}")
                     self.use_github = False
+
+        # Hugging Face dataset publication (opt-in)
+        self.hf_dataset = hf_dataset
+        self.hf_collection = (hf_collection or "").strip()
+        self.hf_manager = None
+        if hf_dataset:
+            if not os.getenv("HF_TOKEN"):
+                print("⚠️  Hugging Face dataset upload disabled: HF_TOKEN not set")
+                print("   Set HF_TOKEN in .env (./neurico config) to enable --hf-dataset")
+                self.hf_dataset = False
+            else:
+                try:
+                    self.hf_manager = HuggingFaceManager(org_name=hf_org or None)
+                    if self.hf_manager.use_personal_account:
+                        print(
+                            "✅ Hugging Face dataset upload enabled "
+                            f"(personal namespace: {self.hf_manager.namespace})"
+                        )
+                    else:
+                        print(
+                            "✅ Hugging Face dataset upload enabled "
+                            f"(org: {self.hf_manager.namespace})"
+                        )
+                except Exception as e:
+                    print(
+                        "⚠️  Hugging Face dataset upload disabled: "
+                        f"{sanitize_text(str(e))}"
+                    )
+                    self.hf_dataset = False
 
     def _hitl_workspace_for_run_ownership(self, idea_id: str, *, force_fresh: bool) -> Path:
         idea = self.idea_manager.get_idea(idea_id)
@@ -425,7 +474,7 @@ class ResearchRunner:
 
         Args:
             idea_id: Unique identifier of the idea
-            provider: AI provider (claude, gemini, codex)
+            provider: AI provider (claude, codex, agy)
             timeout: Maximum execution time in seconds (for experiment runner)
             full_permissions: Allow full permissions to CLI agents (default: False)
             multi_agent: Use multi-agent pipeline (default: True)
@@ -462,10 +511,12 @@ class ResearchRunner:
             - work_dir: Path where research was conducted
             - github_url: GitHub repo URL (if GitHub enabled)
             - success: Boolean indicating if execution succeeded
+            - hf_dataset: Upload outcome when Hugging Face publication was attempted
 
         Raises:
             ValueError: If idea not found or invalid
         """
+        check_scribe_provider(provider, use_scribe)
         print(f"🚀 Starting research: {idea_id}")
         print(f"   Provider: {provider}")
         print(f"   GitHub: {'Enabled' if self.use_github else 'Disabled'}")
@@ -526,9 +577,9 @@ class ResearchRunner:
                 "--pause-after-resources is not supported in managed ordinary research; "
                 "use the manager review instead."
             )
-        if hitl and provider not in {"claude", "codex"}:
+        if hitl and provider not in HITL_MANAGER_PROVIDERS:
             raise ValueError(
-                "Managed research requires Claude or Codex so its workers and "
+                "Managed research requires Claude, Codex or Antigravity so its workers and "
                 "manager use the same backend."
             )
         if hitl_research:
@@ -786,11 +837,11 @@ class ResearchRunner:
                     from git import Repo as GitRepo
 
                     repo = GitRepo(existing_workspace)
-                    github_url = list(repo.remote("origin").urls)[0].replace(".git", "")
-                    if "https://" in github_url and "@" in github_url:
-                        # Remove token from URL for display
-                        github_url = github_url.split("@")[1]
-                        github_url = f"https://{github_url}"
+                    from core.github_manager import strip_url_credentials
+
+                    github_url = strip_url_credentials(
+                        list(repo.remote("origin").urls)[0]
+                    ).replace(".git", "")
                     print(f"   URL: {github_url}\n")
                 except Exception as e:
                     print(f"   ⚠️  Could not get GitHub URL: {e}\n")
@@ -951,6 +1002,11 @@ class ResearchRunner:
         }:
             preserve_initial_inputs = True
 
+        # The workspace is now final and any interrupted attempt is recovered.
+        # Remove stored Git credentials before any agent can start, whether or
+        # not workspace setup below runs (a preserved resume skips it).
+        self._remove_workspace_remote_credentials(work_dir)
+
         if not hitl_construct_baseline:
             # Runtime-private logs remain available during recovery. Public
             # workspace scaffolding must not change a reviewed boundary.
@@ -986,7 +1042,14 @@ class ResearchRunner:
                     write_workspace_contract=not (hitl and not hitl_research),
                 )
             else:
-                stage_local_resources(work_dir, idea)
+                # Keep post-run publication metadata out of the scored idea.yaml
+                # when re-staging local resources for a published checkpoint.
+                published_dataset = (idea_spec.get("metadata") or {}).get("hf_dataset_url")
+                stage_local_resources(
+                    work_dir,
+                    idea,
+                    write_workspace_contract=not (continue_autoresearch and published_dataset),
+                )
 
         if hitl:
             from core.hitl_lock import select_hitl_manager_provider
@@ -1083,16 +1146,14 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                     publish_github=not hitl_stop_requested,
                 )
 
-            return {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "construct_baseline": baseline_result,
-                "github_publication": github_publication,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["construct_baseline"] = baseline_result
+            result["github_publication"] = github_publication
+            return result
 
         if continue_autoresearch:
             success = False
@@ -1167,15 +1228,12 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                     publish_github=not hitl_stop_requested,
                 )
 
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "autoresearch": pipeline_result.get("autoresearch"),
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["autoresearch"] = pipeline_result.get("autoresearch")
             if hitl:
                 result["github_publication"] = github_publication
             return result
@@ -1231,14 +1289,11 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=False,
                 )
 
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "bootstrap_autoresearch_baseline": baseline_result,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["bootstrap_autoresearch_baseline"] = baseline_result
             if hitl:
                 result["github_publication"] = github_publication
             return result
@@ -1285,6 +1340,7 @@ class ResearchRunner:
             success = False
             hitl_stop_requested = False
             github_publication: Optional[Dict[str, Any]] = None
+            pipeline_result = {}
 
             # If resuming into an existing workspace, check which stages already completed
             # and skip them — read pipeline_state.json directly rather than relying on
@@ -1432,7 +1488,8 @@ class ResearchRunner:
                 success = False
                 # Don't raise - let finally block handle cleanup
             finally:
-                # GitHub integration and status updates
+                # A declined or interrupted resource review must not publish data.
+                review = pipeline_result.get("stages", {}).get("human_review", {})
                 github_publication = self._finalize_research(
                     idea_id,
                     work_dir,
@@ -1441,16 +1498,14 @@ class ResearchRunner:
                     provider,
                     success,
                     push_existing=hitl_work_dir is not None,
+                    update_readme=not autoresearch,
                     publish_github=not hitl_stop_requested,
+                    publish_hf=not pause_after_resources or review.get("approved") is True,
                 )
 
             # Return result info
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "pipeline_result": pipeline_result,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["pipeline_result"] = pipeline_result
             if hitl:
                 result["github_publication"] = github_publication
             if "autoresearch_initial_node" in pipeline_result:
@@ -1531,38 +1586,48 @@ class ResearchRunner:
             print("=" * 80)
             print()
 
-            with open(log_file, "w", encoding="utf-8") as log_f:
-                # Start process in workspace directory
-                process = subprocess.Popen(
-                    shlex.split(cmd),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    bufsize=1,
-                    cwd=str(work_dir),
+            if provider == "agy":
+                from core.agent_runner import run_prebuilt_cli_agent
+
+                launch = run_prebuilt_cli_agent(
+                    command_argv=shlex.split(cmd), prompt=session_instructions,
+                    work_dir=work_dir, log_file=log_file, provider=provider,
+                    transcript_file=log_file.with_suffix(".jsonl"), env=env, timeout=timeout,
                 )
+                return_code = launch["return_code"]
+            else:
+                with open(log_file, "w", encoding="utf-8") as log_f:
+                    # Start process in workspace directory
+                    process = subprocess.Popen(
+                        shlex.split(cmd),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                        text=True,
+                        encoding="utf-8",
+                        bufsize=1,
+                        cwd=str(work_dir),
+                    )
 
-                # Send session instructions
-                process.stdin.write(session_instructions)
-                process.stdin.close()
+                    # Send session instructions
+                    process.stdin.write(encode_agent_prompt(provider, session_instructions))
+                    process.stdin.close()
 
-                # Stream output (sanitized for security)
-                for line in iter(process.stdout.readline, ""):
-                    if line:
-                        sanitized_line = sanitize_text(line)
-                        print(sanitized_line, end="")
-                        log_f.write(sanitized_line)
+                    # Stream output (sanitized for security)
+                    for line in iter(process.stdout.readline, ""):
+                        if line:
+                            sanitized_line = sanitize_text(line)
+                            print(sanitized_line, end="")
+                            log_f.write(sanitized_line)
 
-                # Wait for completion
-                return_code = process.wait(timeout=timeout)
+                    # Wait for completion
+                    return_code = process.wait(timeout=timeout)
 
             print()
             print("=" * 80)
 
-            if return_code == 0:
+            if return_code == 0 and (provider != "agy" or launch["success"]):
                 print("✅ Research execution completed successfully!")
                 success = True
             else:
@@ -1580,6 +1645,8 @@ class ResearchRunner:
             raise
 
         finally:
+            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+
             # Commit and push to GitHub if enabled
             if self.use_github and self.github_manager:
                 try:
@@ -1621,8 +1688,17 @@ https://github.com/ChicagoHAI/neurico
             if github_url:
                 print(f"   GitHub: {github_url}")
 
-        # Return result info
-        return {"work_dir": work_dir, "github_url": github_url, "success": success}
+        return self._research_result(work_dir, github_url, success)
+
+    def _research_result(
+        self, work_dir: Path, github_url: Optional[str], success: bool
+    ) -> Dict[str, Any]:
+        """Return the fields shared by all research modes after publication."""
+        result = {"work_dir": work_dir, "github_url": github_url, "success": success}
+        upload = getattr(self, "hf_dataset_upload", None)
+        if upload is not None:
+            result["hf_dataset"] = upload
+        return result
 
     def run_comment_mode(
         self,
@@ -1641,7 +1717,7 @@ https://github.com/ChicagoHAI/neurico
 
         Args:
             idea_id: ID of the idea with comments
-            provider: AI provider (claude, codex, gemini)
+            provider: AI provider (claude, codex, agy)
             timeout: Maximum execution time in seconds (default: 30 min)
             full_permissions: Allow full permissions to CLI agents
             workspace_mode: Optional dependency-layout selection for a workspace
@@ -1703,6 +1779,7 @@ https://github.com/ChicagoHAI/neurico
         print(f"   Work dir: {work_dir}")
         print(f"   Workspace mode: {active_workspace_mode.value}")
         print()
+        self._remove_workspace_remote_credentials(work_dir)
         self._copy_workspace_resources(work_dir, compute_backend=compute_backend)
         stage_local_resources(work_dir, idea)
 
@@ -1825,20 +1902,38 @@ https://github.com/ChicagoHAI/neurico
             print(f"\n⚠️  Paper generation failed (research still succeeded)")
         return paper_result
 
+    @staticmethod
+    def _remove_workspace_remote_credentials(work_dir: Path) -> None:
+        """Remove credentials stored in the workspace's Git remotes, or stop.
+
+        Agents run in the workspace and can read .git/config. Older NeuriCo
+        versions stored the GitHub token in the origin URL. Raises when the
+        cleanup cannot be confirmed, so no agent starts next to a token.
+        """
+        from core.github_manager import RemoteCredentialScrubError, scrub_remote_credentials
+
+        try:
+            scrubbed = scrub_remote_credentials(work_dir)
+        except RemoteCredentialScrubError as error:
+            raise RuntimeError(
+                f"Refusing to start agents: {error}. Remove the credentials from "
+                "the workspace's Git remote URLs (git remote set-url) and retry."
+            ) from error
+        if scrubbed:
+            print(f"   Removed stored credentials from Git remote(s): {', '.join(scrubbed)}")
+
     def _copy_workspace_resources(self, work_dir: Path, compute_backend: str = "local"):
         """
         Copy helper scripts and resources to workspace.
 
+        Bundled skills are copied into each provider's skills directory. A
+        destination skill folder that NeuriCo did not create is left untouched
+        and reported as skipped (see core.workspace_skills).
+
         Args:
             work_dir: Working directory for research
         """
-        import shutil
-
         skills_src = self.project_root / "templates" / "skills"
-        provider_skill_roots = [
-            provider_workspace_root(provider)
-            for provider in ("claude", "gemini", "codex")
-        ]
         compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm"}
         backend_skill_names = {
             "local": set(),
@@ -1849,39 +1944,38 @@ https://github.com/ChicagoHAI/neurico
         workspace_mode = read_workspace_mode(work_dir)
 
         if skills_src.exists():
-            for provider_root in provider_skill_roots:
-                skills_dst = work_dir / provider_root / "skills"
+            for provider in ("claude", "codex", "agy"):
+                skill_root = provider_skill_root(provider)
+                render = skill_renderer(workspace_mode, skill_root)
+                skills_dst = work_dir / skill_root
+                if skills_dst.parent.is_symlink() or skills_dst.is_symlink():
+                    print(f"   Skipped linked skills directory: {skills_dst}")
+                    continue
                 skills_dst.mkdir(parents=True, exist_ok=True)
                 copied = 0
-                for skill_dir in skills_src.iterdir():
+                skipped = []
+                for skill_dir in sorted(skills_src.iterdir()):
                     if not skill_dir.is_dir():
                         continue
+                    dst_skill_dir = skills_dst / skill_dir.name
                     is_compute_skill = skill_dir.name in compute_skill_names
                     if is_compute_skill and skill_dir.name not in selected_compute_skills:
-                        stale_skill_dir = skills_dst / skill_dir.name
-                        if stale_skill_dir.exists():
-                            shutil.rmtree(stale_skill_dir)
+                        # Only a copy NeuriCo made is removed; a user's
+                        # same-named skill stays untouched.
+                        remove_managed_skill(dst_skill_dir)
                         continue
 
-                    dst_skill_dir = skills_dst / skill_dir.name
-                    if dst_skill_dir.exists():
-                        shutil.rmtree(dst_skill_dir)
-                    shutil.copytree(skill_dir, dst_skill_dir)
-                    for copied_path in dst_skill_dir.rglob("*"):
-                        if not copied_path.is_file():
-                            continue
-                        try:
-                            source_text = copied_path.read_text(encoding="utf-8")
-                        except (OSError, UnicodeDecodeError):
-                            continue
-                        rendered_text = render_research_environment_placeholders(
-                            source_text,
-                            workspace_mode,
-                        )
-                        if rendered_text != source_text:
-                            copied_path.write_text(rendered_text, encoding="utf-8")
-                    copied += 1
-                print(f"   Copied {copied} skills to {provider_root}/skills/")
+                    if install_managed_skill(skill_dir, dst_skill_dir, render):
+                        copied += 1
+                    else:
+                        skipped.append(skill_dir.name)
+                print(f"   Copied {copied} skills to {skill_root}/")
+                if skipped:
+                    print(
+                        f"   Skipped {len(skipped)} existing skill folder(s) in "
+                        f"{skill_root}/ not created by NeuriCo: "
+                        f"{', '.join(skipped)}"
+                    )
 
         # Add/merge .gitignore for research workspace
         self._setup_workspace_gitignore(work_dir)
@@ -1964,6 +2058,9 @@ https://github.com/ChicagoHAI/neurico
         success: bool,
         push_existing: bool = False,
         publish_github: bool = True,
+        *,
+        publish_hf: bool = True,
+        update_readme: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Finalize research execution: commit to GitHub and update status.
@@ -1975,12 +2072,25 @@ https://github.com/ChicagoHAI/neurico
             title: Research title
             provider: AI provider used
             success: Whether research succeeded
-            push_existing: Push an already committed HITL checkpoint even when
+            push_existing: Push an already committed checkpoint even when
                 finalization has no new working-tree changes.
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
+            publish_hf: Skip the dataset upload when a required review lacks approval.
+            update_readme: Disable for AutoResearch so a dataset link cannot
+                move HEAD past the saved checkpoint.
         """
         publication: Optional[Dict[str, Any]] = None
+
+        # Ordinary runs include the dataset link in their final GitHub commit.
+        self.hf_dataset_upload = None
+        if publish_github and publish_hf:
+            upload = self._publish_hf_dataset(
+                idea_id, work_dir, github_url, title, update_readme=update_readme
+            )
+            if not update_readme and upload and upload.get("status") == "uploaded":
+                # AutoResearch already committed the scored workspace.
+                push_existing = True
 
         # Commit and push to GitHub if enabled
         if publish_github and self.use_github and self.github_manager:
@@ -2041,8 +2151,124 @@ https://github.com/ChicagoHAI/neurico
         print(f"   Location: {work_dir}")
         if github_url:
             print(f"   GitHub: {github_url}")
+        upload = getattr(self, "hf_dataset_upload", None)
+        if upload and upload.get("status") == "uploaded":
+            print(f"   Hugging Face dataset: {upload['url']}")
 
         return publication
+
+    def _github_lookup_for_hf(self):
+        """GitHub visibility lookup through the run's authenticated client.
+
+        None (the default lookup, using GITHUB_TOKEN) when the run has no client.
+        """
+        manager = getattr(self, "github_manager", None)
+        client = getattr(manager, "github", None)
+        if client is None:
+            return None
+
+        def lookup(owner: str, name: str) -> Optional[bool]:
+            private = getattr(client.get_repo(f"{owner}/{name}"), "private", None)
+            return private if isinstance(private, bool) else None
+
+        return lookup
+
+    def _publish_hf_dataset(
+        self,
+        idea_id: str,
+        work_dir: Path,
+        github_url: Optional[str],
+        title: str,
+        *,
+        update_readme: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Upload selected workspace data to the Hugging Face Hub when --hf-dataset is set.
+
+        Never raises: a failed upload is reported and the run continues.
+        Records the dataset in the idea metadata and optionally links it
+        from the workspace README.md when publishing to GitHub.
+        """
+        self.hf_dataset_upload = None
+        manager = getattr(self, "hf_manager", None)
+        if not (getattr(self, "hf_dataset", False) and manager):
+            return None
+
+        print()
+        print("🤗 Uploading run data to Hugging Face...")
+        try:
+            idea = self.idea_manager.get_idea(idea_id) or {}
+            idea_spec = idea.get("idea", {}) if isinstance(idea, dict) else {}
+            metadata = dict(idea_spec.get("metadata") or {})
+            repo_name = dataset_repo_name_for_run(idea_id, metadata, Path(work_dir))
+            if self.use_github:
+                recorded = metadata.get("github_repo_private")
+                private, reason = resolve_dataset_visibility(
+                    Path(work_dir),
+                    lookup=self._github_lookup_for_hf(),
+                    recorded_private=recorded if isinstance(recorded, bool) else None,
+                    recorded_url=metadata.get("github_repo_url"),
+                    recorded_name=metadata.get("github_repo_name"),
+                )
+            else:
+                private, reason = True, "GitHub integration is disabled"
+            print(f"   Dataset visibility: {'Private' if private else 'Public'} ({reason})")
+            upload = manager.publish_run(
+                Path(work_dir),
+                repo_name=repo_name,
+                private=private,
+                title=title,
+                hypothesis=idea_spec.get("hypothesis"),
+                github_url=github_url,
+                collection=getattr(self, "hf_collection", "") or None,
+            )
+        except PartialUploadError as e:
+            print(f"\n⚠️  Failed to upload data to Hugging Face: {e.reason}")
+            print(f"   {e.summary()}")
+            print("   The research run is unaffected.")
+            retry = e.retry_command(idea_id, org_name=manager.org_name, collection=self.hf_collection)
+            print(f"   Retry: {retry}")
+            self.hf_dataset_upload = e.as_result()
+            return self.hf_dataset_upload
+        except Exception as e:
+            message = sanitize_text(str(e).strip() or e.__class__.__name__)
+            print(f"\n⚠️  Failed to upload data to Hugging Face: {message}")
+            print("   The research run is unaffected; no data files were uploaded")
+            self.hf_dataset_upload = {"status": "failed", "message": message}
+            return self.hf_dataset_upload
+
+        self.hf_dataset_upload = upload
+        if upload.get("status") != "uploaded":
+            print(f"   Skipped: {upload.get('reason', 'nothing to upload')}")
+            return upload
+
+        print("\n🎉 Run data published to Hugging Face!")
+        print(f"   {upload['url']}")
+        try:
+            idea_path = self.idea_manager.get_idea_path(idea_id)
+            with open(idea_path, "r", encoding="utf-8") as f:
+                stored = yaml.safe_load(f) or {}
+            stored.setdefault("idea", {})
+            stored["idea"].setdefault("metadata", {})
+            record_hf_publication(stored["idea"]["metadata"], upload)
+            with open(idea_path, "w", encoding="utf-8") as f:
+                yaml.dump(
+                    without_runtime_compute_backend(stored),
+                    f,
+                    default_flow_style=False,
+                    sort_keys=False,
+                )
+        except Exception as e:
+            print(
+                "   ⚠️  Could not record the dataset in the idea metadata: "
+                f"{sanitize_text(str(e))}"
+            )
+        if update_readme and github_url and self.use_github and self.github_manager:
+            try:
+                if add_dataset_link_to_readme(Path(work_dir), upload["repo_id"], upload["url"]):
+                    print("   Linked the dataset from README.md")
+            except Exception as e:
+                print(f"   ⚠️  Could not link the dataset from README.md: {e}")
+        return upload
 
 
 def main():
@@ -2074,7 +2300,7 @@ def main():
     parser.add_argument(
         "--provider",
         default="claude",
-        choices=["claude", "gemini", "codex"],
+        choices=["claude", "codex", "agy"],
         help="AI provider to use (default: claude)",
     )
     parser.add_argument(
@@ -2098,7 +2324,7 @@ def main():
         "--timeout", type=int, default=3600, help="Timeout in seconds (default: 3600; 0 = no limit)"
     )
     parser.add_argument(
-        "--no-github", action="store_true", help="Disable GitHub integration (run locally only)"
+        "--no-github", action="store_true", help="Disable GitHub integration for this run"
     )
     parser.add_argument(
         "--github-org",
@@ -2109,10 +2335,29 @@ def main():
         "--private", action="store_true", help="Create private GitHub repository (default: public)"
     )
     parser.add_argument(
+        "--hf-dataset",
+        action="store_true",
+        help="Upload selected files from results/ and datasets/ to Hugging Face after the run. "
+        "The filter can miss downloads in datasets/. Requires HF_TOKEN. "
+        "Uploads are private unless GitHub integration is enabled and the repo is public.",
+    )
+    parser.add_argument(
+        "--hf-org",
+        default=os.getenv("HF_ORG", ""),
+        help="Hugging Face organization for --hf-dataset (default: from HF_ORG env var, "
+        "or the token owner's namespace if not set)",
+    )
+    parser.add_argument(
+        "--hf-collection",
+        default=os.getenv("HF_COLLECTION", ""),
+        help="With --hf-dataset: add the dataset to this Hugging Face collection (by title) "
+        "in the target namespace, creating it if missing (default: HF_COLLECTION env var)",
+    )
+    parser.add_argument(
         "--full-permissions",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Allow full permissions to CLI agents (codex/gemini: --yolo, claude: --dangerously-skip-permissions) (default: True, use --no-full-permissions to disable)",
+        help="Allow full permissions to CLI agents (codex: --yolo, claude/agy: --dangerously-skip-permissions) (default: True, use --no-full-permissions to disable)",
     )
     parser.add_argument(
         "--legacy-mode",
@@ -2313,6 +2558,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        check_scribe_provider(args.provider, args.use_scribe)
+    except ValueError as exc:
+        parser.error(str(exc))
     autoresearch_modes = [
         name
         for name, enabled in (
@@ -2341,7 +2590,13 @@ def main():
         # Every stage builds its provider command from this run-wide override.
         os.environ[MODEL_ENV_VAR] = args.model
         print(f"   Model: {args.model}")
-    runner = ResearchRunner(use_github=not args.no_github, github_org=args.github_org)
+    runner = ResearchRunner(
+        use_github=not args.no_github,
+        github_org=args.github_org,
+        hf_dataset=args.hf_dataset,
+        hf_org=args.hf_org,
+        hf_collection=args.hf_collection,
+    )
 
     # Handle comment mode separately
     if args.comment_mode:
@@ -2425,6 +2680,18 @@ def main():
         print(f"Location: {result['work_dir']}")
         if result.get("github_url"):
             print(f"GitHub: {result['github_url']}")
+        hf_upload = result.get("hf_dataset") or {}
+        if hf_upload.get("status") == "uploaded":
+            print(f"Hugging Face dataset: {hf_upload['url']}")
+            collection = hf_upload.get("collection") or {}
+            if collection.get("status") == "added":
+                print(f"Hugging Face collection: {collection['url']}")
+        elif hf_upload.get("url"):
+            print(
+                f"Hugging Face dataset (incomplete): {hf_upload['url']} "
+                f"({hf_upload.get('uploaded_files', 0)} of {hf_upload.get('files', 0)} "
+                "files uploaded)"
+            )
         print("=" * 80)
 
     except HitlRunStopRequested as stop:

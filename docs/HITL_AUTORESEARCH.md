@@ -308,14 +308,59 @@ candidate frontier decision uses `finalize_frontier_decision`.
 
 ### Manager tool isolation
 
-Codex and Claude use the same runtime-owned manager tool contract. Runtime
+Codex, Claude and Antigravity use the same manager tool contract. Runtime
 derives the allowed tools for each turn, exposes that subset through a local
 authenticated MCP bridge, and validates each call before execution. The manager
 never receives unrestricted access to runtime state.
 
-The human may switch the manager provider between Codex and Claude. One manager
-turn has one provider; the two providers are not combined as simultaneous
-manager backbones.
+You can switch providers between runs. An active run locks the selected
+provider for that workspace.
+
+### Antigravity
+
+1. [Sign in locally](../README.md#cli-authentication) and confirm that
+   `agy login --status` succeeds in the shell that starts NeuriCo.
+2. Open `uv run python src/cli/hitl_web.py <idea_id>`. In run setup, select
+   **Antigravity** under **Model** and choose ordinary research or AutoResearch.
+   In the terminal client, use `/run` and choose `agy`.
+3. Choose the desired level of human involvement. Use auto mode for
+   unattended decisions. For a local run, leave GitHub publication off.
+4. Reopen the same idea and workflow to continue an interrupted run. NeuriCo
+   keeps manager history, resolved requests and pipeline checkpoints in the
+   workspace. Each CLI invocation starts a fresh turn with `--no-server`.
+   NeuriCo supplies the saved context and never selects the account's latest
+   conversation. Use separate workspaces for concurrent runs.
+
+The manager uses the CLI default unless you set `manager.agy_model` in
+`config/manager.yaml` or specify the higher-priority `manager.hitl_manager_llm_model`.
+Set `NEURICO_AGENT_MODEL` for worker model selection. Run only trusted tasks
+in a suitable environment. Unattended workers normally use
+`--dangerously-skip-permissions` and can run shell commands. The manager runs
+in a private temporary directory with scoped MCP permissions and direct
+shell, file and URL access denied by its session settings.
+
+If startup fails, verify that the environment permits loopback listeners and
+that the CLI discovers the manager MCP tools. A zero exit code alone cannot
+confirm discovery or resolve a request. NeuriCo requires a successful terminal
+event and validates the actual tool call before releasing a waiting worker.
+Keep logs and runtime files private.
+
+If a run stops with `provider_unavailable` after a quota error, check `agy usage`
+in the signed-in environment. Once capacity returns, start the same workflow
+from the same idea. NeuriCo can resume a pending manager review even before
+the first AutoResearch checkpoint is published.
+
+To test a signed-in installation from the repository root, run the checks
+below separately. They consume provider quota. The first tests a manager
+decision, restart and worker continuation. The second launches ordinary
+research and one AutoResearch iteration through the managed web launch
+controller, with publication disabled. It prints and retains the temporary
+workspace paths for inspection.
+
+```bash
+NEURICO_TEST_LIVE_AGY=1 uv run python -m unittest discover -s tests -p test_agy_manager.py -k test_native
+NEURICO_TEST_AGY_RESEARCH=1 uv run python -m unittest discover -s tests -p test_agy_manager.py -k test_native_workflows
+```
 
 ## User Interfaces
 
@@ -365,9 +410,8 @@ and provider output is kept out of the conversation and written to
 | `/quit` | Close the terminal client. This is not a manager decision or a reply to a pending request. |
 
 Any other input is recorded as an ordinary human message to NeuriCo. Run setup
-prompts for the worker provider, iteration count, paper-writing options, and
-GitHub publication preference; these configure the research run, not the
-manager conversation backend.
+prompts for the provider shared by the manager and workers, iteration count,
+paper-writing options and GitHub publication preference.
 
 ## Scoring and Integrity Boundary
 

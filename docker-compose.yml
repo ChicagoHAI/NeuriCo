@@ -58,7 +58,9 @@ services:
       # into a container-private CODEX_HOME (~/.codex-container) to avoid
       # UID-mismatch chmod errors with codex ≥0.122. Login flows use ./neurico login.
       - ~/.codex:/home/neurico/.codex-host:ro
-      - ~/.gemini:/tmp/.gemini:ro
+      # agy (Antigravity CLI) keeps its login and conversation state in
+      # ~/.gemini/antigravity-cli and writes to it during runs, so mount read-write.
+      - ~/.gemini:/home/neurico/.gemini
       # Optional: SSH keys for private GitHub repos
       # - ~/.ssh:/home/researcher/.ssh:ro
 

@@ -574,7 +574,7 @@ Location: {run_dir}
             work_dir: Workspace directory with experiment results
             style: Paper style (neurips, icml, acl, or any custom style)
             style_config: Style configuration dict with package_name, package_options, bib_style
-            provider: AI provider (claude, codex, gemini) for skill path resolution
+            provider: AI provider (claude, codex, agy) for skill path resolution
             domain: Research domain for template override lookup
 
         Returns:
@@ -636,7 +636,9 @@ Location: {run_dir}
             usepackage_line = f"\\usepackage{{{package_name}}}"
 
         # Resolve provider-specific skill path
-        skill_path = f".{provider}/skills/paper-writer/SKILL.md"
+        skill_root = provider_skill_root(provider)
+        skill_path = f"{skill_root}/paper-writer/SKILL.md"
+        figures_skill_path = f"{skill_root}/scientific-figures/SKILL.md"
 
         # Prepare variables
         variables = {
@@ -651,6 +653,7 @@ Location: {run_dir}
             'lit_review_content': lit_review_content,
             'author_line': author_line,
             'skill_path': skill_path,
+            'figures_skill_path': figures_skill_path,
         }
 
         return self.render_template(template, variables)
@@ -1196,7 +1199,7 @@ RESEARCH DOMAIN:
                 template,
                 {
                     "hitl_runtime_completion": hitl_runtime_completion,
-                    "skill_root": f".{provider}/skills",
+                    "skill_root": provider_skill_root(provider),
                     "resource_workspace_mode": invocation_mode,
                 },
             )

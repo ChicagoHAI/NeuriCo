@@ -11,7 +11,7 @@
 
 </div>
 
-<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Modes: Standard, AutoResearch, and HITL AutoResearch. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, Gemini. Installation: Docker or local uv. License: Apache 2.0. -->
+<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Modes: Standard, AutoResearch, and HITL AutoResearch. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, agy (Antigravity). Installation: Docker or local uv. License: Apache 2.0. -->
 
 **NeuriCo** (**Neur**al **Co**-Scientist, inspired by Enrico Fermi) takes
 structured research ideas and coordinates agents to find resources, design and
@@ -27,7 +27,7 @@ run experiments, analyze results, and document the work.
 | --- | --- |
 | **Minimal Input** | Provide a title, domain, and hypothesis; agents handle the research workflow |
 | **Agent-Driven Research** | Finds literature, datasets, and baselines before running experiments |
-| **Multi-Provider Support** | Works with Claude Code, Codex, and Gemini CLI |
+| **Multi-Provider Support** | Works with Claude Code, Codex, and Antigravity CLI (agy) |
 | **AutoResearch** | Iteratively proposes, executes, scores, and checkpoints improvements |
 | **HITL AutoResearch** | Adds a manager and human decision points to AutoResearch |
 | **Domain-Agnostic** | Supports ML, data science, AI, systems, theory, and more |
@@ -54,7 +54,7 @@ manifest, credential contract, and local protocol test.
 
 **Provider access:**
 
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or [Gemini CLI](https://github.com/google-gemini/gemini-cli)
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), or Antigravity CLI (`agy`; install with `curl -fsSL https://antigravity.google/cli/install.sh | bash`)
 - Provider login uses OAuth; provider API keys are not required
 
 **Recommended for GitHub publishing:**
@@ -76,7 +76,7 @@ cd neurico
 ./neurico setup --quick
 ```
 
-For Codex or Gemini, run `./neurico setup` instead.
+For Codex or agy, run `./neurico setup` instead.
 
 <details>
 <summary>Install the Docker route with one command</summary>
@@ -96,7 +96,7 @@ git clone https://github.com/ChicagoHAI/neurico.git
 cd neurico
 uv sync
 cp .env.example .env
-claude  # or: codex, gemini
+claude  # or: codex, agy
 ```
 
 More information about provider authentication, workspace location, and
@@ -145,14 +145,29 @@ reproducible research project.
 
 ### CLI authentication
 
-Claude Code, Codex, and Gemini CLI use OAuth login, not API keys. Log in once on
-the host:
+Sign in with the provider CLI in the environment that runs NeuriCo. For
+Claude Code or Codex, run `claude` or `codex`. For Antigravity, use the native
+CLI (tested with 1.6.1).
 
 ```bash
-claude  # or: codex, gemini
+agy --version
+agy login
+agy login --status
 ```
 
-In Docker mode, credentials are automatically mounted into containers.
+If the session expires, repeat `agy login` and check the status again. Keep
+credentials in the CLI's own storage. A host login stored in macOS Keychain
+may be unavailable to Docker. In that case, run `./neurico login agy`, sign
+in with `agy login` in the container shell, then exit.
+
+Choose **Antigravity** in the managed web interface or select `agy` for
+`/run` in the managed terminal client. This selects both the manager and the
+workers. See [managed Antigravity runs](docs/HITL_AUTORESEARCH.md#antigravity)
+for permissions, resumption and verification.
+
+For direct worker runs, use `--provider agy`. Omit `--model` for the CLI
+default or choose a model from `agy models`. Leave `--use-scribe` off because
+the integration needs native stream-JSON input and output.
 
 ### Workspace configuration
 
@@ -193,6 +208,17 @@ GitHub; `GITHUB_ORG` is optional (uses the personal account if empty)
 | `GITHUB_TOKEN` | Yes | GitHub Classic Personal Access Token ([create here](https://github.com/settings/tokens/new), select `repo` scope) |
 | `GITHUB_ORG` | No | GitHub org name (default: personal account) |
 
+**Hugging Face data upload** is optional. Use `--hf-dataset` or `hf-upload`
+to publish selected workspace files. The filter can miss downloads in
+`datasets/`. Preview the selection with `./neurico hf-upload <idea_id> --dry-run`.
+[Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `HF_TOKEN` | For upload | Hugging Face token with write access ([create here](https://huggingface.co/settings/tokens)) |
+| `HF_ORG` | No | Hugging Face org name (default: the token owner's namespace) |
+| `HF_COLLECTION` | No | Collection title to add uploaded datasets to (created if missing) |
+
 <details>
 <summary>Paper Finder, scoring verifier, and agent API keys</summary>
 
@@ -228,7 +254,7 @@ experiments
 | `ANTHROPIC_API_KEY` | Claude API access |
 | `GOOGLE_API_KEY` | Google AI / Gemini API access |
 | `OPENROUTER_KEY` | OpenRouter multi-model access |
-| `HF_TOKEN` | Hugging Face model/dataset access |
+| `HF_TOKEN` | Hugging Face model/dataset access (also used by `--hf-dataset`) |
 | `WANDB_API_KEY` | Weights & Biases experiment tracking |
 
 </details>
@@ -278,14 +304,15 @@ when you want one complete pass without iterative improvement.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--provider claude\|codex\|gemini` | `claude` | Select the research worker provider |
+| `--provider claude\|codex\|agy` | `claude` | Select the research worker provider |
 | `--model NAME` | provider CLI default | Select the model every agent stage runs, e.g. `claude-opus-5-5` or `gpt-5.6-sol` |
 | `--compute-backend local\|dsi-slurm\|modal` | `local` | Select where experiments execute |
 | `--timeout SECONDS` | `3600` | Set the experiment-runner timeout |
 | `--no-full-permissions` | full permissions | Restore normal provider permission prompts |
 | `--no-write-paper` | paper enabled | Skip paper generation |
 | `--paper-style neurips\|icml\|acl\|ams` | domain default | Select the paper template |
-| `--no-github` | GitHub when configured | Keep the run local |
+| `--no-github` | GitHub when configured | Disable GitHub publishing. If `--hf-dataset` is enabled, the dataset must be private. |
+| `--hf-dataset` | off | Upload selected workspace files to a Hugging Face dataset ([details](docs/HUGGINGFACE_INTEGRATION.md)) |
 | `--force-fresh` | reuse workspace | Ignore an existing workspace and start again |
 
 <details>
@@ -533,6 +560,7 @@ image.
 | [HITL AutoResearch](docs/HITL_AUTORESEARCH.md) | Web and terminal interfaces, human review, and recovery |
 | [Architecture and roadmap](docs/ARCHITECTURE_AND_ROADMAP.md) | System architecture, template design, and planned directions |
 | [GitHub integration](docs/GITHUB_INTEGRATION.md) | Optional repository creation and publishing |
+| [Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md) | Optional upload of a run's data to a Hugging Face dataset |
 | [ClawHub skill](clawskill/SKILL.md) | ClawHub discovery and onboarding package |
 
 ClawHub provides installation and onboarding metadata. Run NeuriCo with Docker
