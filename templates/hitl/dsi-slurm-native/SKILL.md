@@ -10,7 +10,11 @@ Only run experiments, smoke tests, heavy preprocessing and authorized preflight
 in scheduled jobs. Planning, read-only review and proposal work cannot launch jobs.
 Never run the sealed scorer yourself.
 
-1. Inspect available resources and the approved plan. Write a bash script in
+1. Resume any held request first. During authorized execution run
+   `hitl-slurm list` to see active jobs and recent outcomes. Managed jobs can
+   outlive a worker. Inspect their logs and outputs before submitting more
+   work. Continue monitoring existing jobs instead of duplicating them.
+   Inspect available resources and the approved plan. Write a bash script in
    the workspace. Put resource directives such as #SBATCH --time=00:05:00
    after the shebang. Use explicit paths to the shared research environment.
    Leave job names, working directory and logging to NeuriCo. Never submit

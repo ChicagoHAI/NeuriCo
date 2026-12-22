@@ -31,7 +31,8 @@ from core.scoring_seal import seal_scoring_files
 @pytest.mark.parametrize("interface", ["cli", "web"])
 @pytest.mark.parametrize("policy", ["auto", "full"])
 @pytest.mark.parametrize("workflow", ["ordinary", "autoresearch"])
-def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow):
+@pytest.mark.parametrize("focused", [False, True])
+def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focused):
     monkeypatch.setenv("NEURICO_HITL_DOCKER_HANDOFF", "1")
     monkeypatch.setenv("NEURICO_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("NEURICO_IDEAS", str(tmp_path / "ideas"))
@@ -44,16 +45,21 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow):
     launcher = HitlRunController(idea_id=idea, work_dir=work, project_root=ROOT,
                                  host=object(), interface=interface)
     for mode in ("fresh", "continue"):
-        if mode == "continue":
+        options = dict(provider="codex", workflow=workflow, hitl_mode=policy, iterations=3)
+        if mode == "fresh":
+            options.update(compute_backend=slurm.NATIVE, focused_autoresearch=focused)
+        else:
+            slurm.NativeSlurm(work, "first")._publish()
             if workflow == "ordinary":
-                PipelineState(work, workflow="ordinary").start_stage("experiment_runner")
+                state = PipelineState(work, workflow="ordinary", focused_autoresearch=focused)
+                state.start_stage("experiment_runner")
             else:
+                PipelineState(work, focused_autoresearch=focused)
                 HitlFrontierStore(work).initialize_root(
                     node_sha="a" * 40, plan_text="baseline", objective_score={},
                     reason_for_acceptance="initial",
                 )
-        response = launcher.launch(dict(provider="codex", workflow=workflow, hitl_mode=policy,
-                                        iterations=3, compute_backend=slurm.NATIVE))
+        response = launcher.launch(options)
         assert response["mode"] == mode
         request, = hitl_launch_requests_dir(tmp_path).glob("request.*.json")
         assert worker._load_request(request)["version"] == 8
@@ -70,6 +76,7 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow):
             field = "hitl_autoresearch" if mode == "fresh" else "hitl_continue_autoresearch"
         assert args["hitl_mode"] == policy and args[field] == interface
         assert args["compute_backend"] == slurm.NATIVE
+        assert args["focused_autoresearch"] is focused
 
 
 class Scheduler:
@@ -80,6 +87,7 @@ class Scheduler:
         self.offline = False
         self.lose_response = False
         self.score_state = "COMPLETED"
+        self.keep_scorer = False
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
@@ -110,7 +118,7 @@ class Scheduler:
             jid = argv[-1]
             record = json.loads((self.history[jid] / "job.json").read_text())
             assert record["id"] == jid and record["state"] == "HELD"
-            if record["owner"] == "scorer":
+            if record["kind"] == "scorer" and not self.keep_scorer:
                 cwd = Path(record["cwd"])
                 assert cwd != Path(record["workspace"])
                 assert "eval.py" in Path(record["script"]).read_text()
@@ -173,24 +181,25 @@ def test_worker_commands_and_phase_gate(tmp_path, scheduler, mode, monkeypatch):
             scheduler.live["100_1"] = name, "COMPLETED", cwd
             scheduler.live["100_2"] = name, "SUSPENDED", cwd
             with pytest.raises(HitlValidationError, match="100"):
-                runtime.finish_tool_phase({})
+                runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)
             accepted.assert_not_called()
             assert invoke("status", "100")["state"] == "SUSPENDED"
             assert not any(a[0] == "scancel" for a in scheduler.calls)
             scheduler.live.clear()
             assert invoke("wait", "100")["state"] == "COMPLETED"
-            assert runtime.finish_tool_phase({})["final"]
+            assert runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)["final"]
             accepted.assert_called_once()
         finally:
             runtime.clear_idea_tool_context()
 
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
-def test_provider_loss_revokes_worker_and_cancels_only_its_jobs(tmp_path, scheduler, mode):
+def test_launch_exception_abandons_experiments_but_leaves_scorer(tmp_path, scheduler, mode):
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
         runtime = HitlRuntime(tmp_path, "rule_maker", manager=object(), hitl_mode=mode)
         runtime.prepare_idea_tool_context(hitl_stage="execution")
-        service.submit("other", "job.sh", stage="resource_finder", key=uuid4().hex)
+        scheduler.keep_scorer = True
+        service.submit("scorer", "job.sh", stage="scorer", key=uuid4().hex)
         payload = {"operation": "submit", "script": "job.sh", "key": uuid4().hex}
 
         def launch(prompt, prefix, **kwargs):
@@ -212,13 +221,53 @@ def test_provider_loss_revokes_worker_and_cancels_only_its_jobs(tmp_path, schedu
     assert not scheduler.live
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("reason", ["interface", "budget_exhausted"])
+def test_stop_during_replacement_cancels_inherited_job(tmp_path, scheduler, mode, reason):
+    from core.hitl_run_control import (
+        activate_hitl_run_stop_control, HitlRunStopControl, HitlRunStopRequested,
+    )
+
+    control = HitlRunStopControl(tmp_path, "run")
+    with activate_hitl_run_stop_control(control), slurm.managed_compute(
+        tmp_path, "run", slurm.NATIVE
+    ) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        owners = []
+
+        def launch(prompt, prefix, *, record_continuation):
+            owner = runtime.idea_tool_env()["NEURICO_SLURM_OWNER"]
+            owners.append(owner)
+            if record_continuation:
+                runtime.register_worker_prompt(prompt)
+                runtime.slurm_command(dict(operation="submit", script="job.sh",
+                                           key=uuid4().hex, owner=owner))
+                return {"success": False, "background_processes_terminated": True}
+            assert "100" in prompt and "100" in scheduler.live
+            control.request(requested_by=reason)
+            return {"success": False}
+
+        try:
+            with pytest.raises(HitlRunStopRequested):
+                run_worker_with_replacements(
+                    runtime=runtime, launch_worker=launch, prompt="Run the experiment",
+                    log_prefix="test", phase="execution", worker_name="experiment_runner",
+                )
+            assert len(owners) == 2 and owners[0] != owners[1]
+            assert not scheduler.live and not service.outstanding_experiments()
+            assert sum(c[0] == "scancel" for c in scheduler.calls) == 1
+        finally:
+            runtime.clear_idea_tool_context()
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_restart_before_backend_change(tmp_path, scheduler, lost):
     old = slurm.NativeSlurm(tmp_path, "previous")
     old.connect()
     scheduler.lose_response = lost
     try:
-        old.submit("worker", "job.sh", stage="experiment_runner", key=uuid4().hex)
+        old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
     except slurm.SlurmError:
         assert lost
     scheduler.live["789"] = ("unrelated", "RUNNING", "/another/workspace")
@@ -239,7 +288,7 @@ def test_restart_before_backend_change(tmp_path, scheduler, lost):
 def test_reused_id_never_cancelled(tmp_path, scheduler):
     old = slurm.NativeSlurm(tmp_path, "interrupted")
     old.connect()
-    old.submit("worker", "job.sh", stage="experiment_runner", key=uuid4().hex)
+    old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
     scheduler.live["100"] = ("unrelated", "RUNNING", str(tmp_path))
     with pytest.raises(slurm.SlurmError, match="Conflicting"):
         slurm.NativeSlurm(tmp_path, "restart").recover()
@@ -285,7 +334,7 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, mo
 
     old = slurm.NativeSlurm(tmp_path, "interrupted")
     old.connect()
-    old.submit("worker", "job.sh", stage="experiment_runner", key=uuid4().hex)
+    old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
 
     runner = ResearchRunner.__new__(ResearchRunner)
     runner.use_github = False
@@ -348,6 +397,16 @@ def test_missing_clients_and_foreign_workspace_jobs(tmp_path, scheduler, monkeyp
         assert service is None
 
 
+def test_untracked_writer_blocks_restore_and_close_without_cancellation(tmp_path, scheduler):
+    with pytest.raises(slurm.SlurmError, match="untracked.*400"):
+        with slurm.managed_compute(tmp_path, "run", slurm.NATIVE):
+            scheduler.live["400"] = ("other-job", "RUNNING", str(tmp_path))
+            with pytest.raises(slurm.SlurmError, match="untracked.*400"):
+                slurm.cleanup(tmp_path)
+    assert "400" in scheduler.live
+    assert not any(c[0] == "scancel" for c in scheduler.calls)
+
+
 @pytest.mark.parametrize("reason", ["interface", "budget_exhausted"])
 def test_queued_scorer_stop(tmp_path, scheduler, reason):
     from core.hitl_run_control import HitlRunStopControl, activate_hitl_run_stop_control
@@ -401,7 +460,7 @@ def test_outage_preserves_scorer_slot(tmp_path, scheduler):
 
 def test_cancel_waits_for_actual_termination(tmp_path, scheduler):
     with slurm.managed_compute(tmp_path, "live", slurm.NATIVE) as service:
-        job = service.submit("worker", "job.sh", stage="experiment_runner", key=uuid4().hex)
+        job = service.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
         calls = []
 
         def delayed(argv, **kwargs):
@@ -482,3 +541,238 @@ def test_held_request_and_phase_lock_block_submission(tmp_path, scheduler, monke
                 runtime.slurm_command(payload)
         assert not scheduler.history
         runtime.clear_idea_tool_context()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("prior_plan", [False, True])
+@pytest.mark.parametrize("focused", [False, True])
+def test_live_replacement_during_real_slurm_wait(
+    tmp_path, scheduler, mode, prior_plan, focused, monkeypatch,
+):
+    """A provider dies mid-wait. Only the local helper should be killed."""
+    from core.agent_runner import run_prebuilt_cli_agent
+
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    manager = Mock()
+    manager.review_phase_finish.side_effect = lambda **kw: kw["on_finalize"](
+        {"status": "approved", "context": "Reviewed."}
+    )
+    with slurm.managed_compute(tmp_path, "launch", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=manager, hitl_mode=mode)
+        provenance = {"parent_node_id": "a" * 40, "attempt_id": "attempt_001", "proposal_idea_id": "I1"}
+        runtime.prepare_idea_tool_context(
+            hitl_stage="plan" if prior_plan else "execution", actor="comment_handler",
+            provenance=provenance, requires_human_approval=prior_plan and mode == "full",
+        )
+        monkeypatch.setattr(runtime, "_latest_worker_plan_idea_id", lambda: "I1")
+        monkeypatch.setattr(runtime, "_finish_review_record", lambda **kw: {"idea_id": "I1"})
+        monkeypatch.setattr(runtime, "_finish_human_plan_admission_from_review",
+                            lambda review: {"record": {"idea_id": "I1"}})
+        monkeypatch.setattr(runtime.log, "append", lambda record, **kw: record)
+        launches = []
+        private = tmp_path / ".neurico"
+
+        def observe_wait(argv, **kwargs):
+            response = scheduler(argv, **kwargs)
+            if argv[0] == "squeue" and scheduler.live:
+                (private / "wait-observed").touch()
+            return response
+
+        service.run = observe_wait
+
+        def cli(env, *args, ok=True):
+            command = subprocess.run(args, env=env, cwd=tmp_path, text=True,
+                                     capture_output=True, timeout=10)
+            assert (command.returncode == 0) == ok, (command.stdout, command.stderr)
+            return command.stdout + command.stderr
+
+        def launch(prompt, prefix, *, record_continuation):
+            env = runtime.idea_tool_env()
+            launches.append(env)
+            if record_continuation:
+                runtime.register_worker_prompt(prompt)
+                if prior_plan:
+                    runtime.paths.plan_path.parent.mkdir(exist_ok=True, parents=True)
+                    runtime.paths.plan_path.write_text("Plan")
+                    cli(env, "hitl-finish-phase", "--summary", "Ready to execute")
+                job = json.loads(cli(env, "hitl-slurm", "submit", "job.sh"))
+                assert job["id"] == "100"
+                assert job["metadata"]["attempt_id"] == "attempt_001"
+                assert env["NEURICO_SLURM_OWNER"] not in (scheduler.history["100"] / "job.json").read_text()
+                return run_prebuilt_cli_agent(
+                    command_argv=[sys.executable, "-c", """
+import os, subprocess, sys, time
+from pathlib import Path
+Path('.neurico/worker-pgid').write_text(str(os.getpgrp()))
+waiter = subprocess.Popen(['hitl-slurm', 'wait', '100'])
+for _ in range(100):
+    if Path('.neurico/wait-observed').exists() and waiter.poll() is None:
+        sys.exit(11)
+    time.sleep(.05)
+waiter.terminate()
+sys.exit(20)
+"""],
+                    work_dir=tmp_path, prompt=prompt, env=env, provider="codex",
+                    defer_provider_failure_to_runtime=True, timeout=10,
+                    log_file=private / "worker.log", transcript_file=private / "transcript.log",
+                )
+
+            assert len(launches) == 2
+            assert (private / "wait-observed").exists()
+            with pytest.raises(ProcessLookupError):
+                os.killpg(int((private / "worker-pgid").read_text()), 0)
+            assert "local processes have stopped" in prompt
+            assert "hitl-slurm list" in prompt and "100" in prompt
+            assert env["NEURICO_SLURM_OWNER"] != launches[0]["NEURICO_SLURM_OWNER"]
+            assert "expired" in cli(launches[0], "hitl-slurm", "cancel", "100", ok=False)
+            assert "expired" in cli(launches[0], "hitl-finish-phase", "--summary", "Late", ok=False)
+            assert "still pending" in cli(env, "hitl-finish-phase", "--summary", "Early", ok=False)
+            assert manager.review_phase_finish.call_count == int(prior_plan)
+            active, = json.loads(cli(env, "hitl-slurm", "list"))["active"]
+            assert active["id"] == "100"
+            scheduler.live.clear()
+            assert json.loads(cli(env, "hitl-slurm", "wait", "100"))["state"] == "COMPLETED"
+            cli(env, "hitl-finish-phase", "--summary", "Experiment completed")
+            return {"success": True}
+
+        try:
+            _, finish = run_worker_with_replacements(
+                runtime=runtime, launch_worker=launch, prompt="Continue the candidate",
+                log_prefix="candidate", phase="stage", worker_name="candidate worker",
+            )
+            assert finish["approved"] and len(launches) == 2
+            assert manager.review_phase_finish.call_count == 1 + int(prior_plan)
+            assert PipelineState.read_focused_autoresearch(tmp_path) is focused
+            assert sum(c[0] == "sbatch" for c in scheduler.calls) == 1
+            assert not any(c[0] == "scancel" for c in scheduler.calls)
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("stage", ["resource_finder", "rule_maker", "experiment_runner"])
+def test_registry_across_workers_and_revisions(tmp_path, scheduler, monkeypatch, stage, mode):
+    from core.hitl_runtime_state import HitlRuntimeState
+
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        scheduler.keep_scorer = True
+        service.submit("scorer", "job.sh", stage="scorer", key=uuid4().hex)
+        runtime = HitlRuntime(tmp_path, stage, manager=object(), hitl_mode=mode)
+        monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+        monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        original = runtime._slurm_owner
+
+        def command(op, **kwargs):
+            return runtime.slurm_command({"operation": op, "owner": runtime._slurm_owner, **kwargs})
+
+        submission = {"script": "job.sh", "key": uuid4().hex}
+        first = command("submit", **submission)
+        second = command("submit", script="job.sh", key=uuid4().hex)
+        assert first["id"] == "101" and second["id"] == "102"
+        runtime.end_slurm_worker()
+        accepted = Mock(return_value={"final": True})
+        monkeypatch.setattr(runtime, "_finish_tool_phase_locked", accepted)
+        for token in (None, original):
+            with pytest.raises(HitlValidationError, match="expired"):
+                runtime.finish_tool_phase({}, invocation=token)
+
+        # One job ends in the gap. Its failure remains visible but is not a live writer.
+        scheduler.live.pop("101")
+        scheduler.score_state = "FAILED"
+        runtime.begin_slurm_worker("again", replacement=True)
+        current = runtime._slurm_owner
+        with pytest.raises(HitlValidationError, match="expired"):
+            runtime.resume_pending_worker_command(invocation=original)
+        with pytest.raises(HitlValidationError, match="expired"):
+            runtime.slurm_command({"operation": "submit", "owner": original, **submission})
+        assert command("submit", **submission)["id"] == first["id"]
+        history = command("list")
+        assert [job["id"] for job in history["active"]] == ["102"]
+        assert [(job["id"], job["state"]) for job in history["recent"]] == [("101", "FAILED")]
+        for op in ("status", "cancel"):
+            with pytest.raises(HitlValidationError, match="Unknown job"):
+                command(op, id="100")
+        scheduler.offline = True
+        with pytest.raises(HitlValidationError, match="offline"):
+            runtime.finish_tool_phase({}, invocation=current)
+        scheduler.offline = False
+        with pytest.raises(HitlValidationError, match="102"):
+            runtime.finish_tool_phase({}, invocation=current)
+        accepted.assert_not_called()
+        assert command("cancel", id="102")["state"] == "STOPPED"
+        assert list(scheduler.live) == ["100"]
+        runtime.transition_worker_stage("review")
+        assert command("list")["active"] == []
+        assert runtime.finish_tool_phase({}, invocation=current)["final"]
+        accepted.assert_called_once()
+        assert len(scheduler.history) == 3
+        assert HitlRuntimeState(tmp_path).pending_worker_command() is None
+        runtime.clear_idea_tool_context()
+        assert list(scheduler.live) == ["100"]
+    assert not scheduler.live
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+def test_finish_racing_worker_revocation(tmp_path, scheduler, mode, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    with slurm.managed_compute(tmp_path, "race", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+        monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        token = runtime._slurm_owner
+        runtime.slurm_command(dict(operation="submit", owner=token, key=uuid4().hex, script="job.sh"))
+        reached, release = Event(), Event()
+
+        def blocked_queue(argv, **kwargs):
+            if argv[0] == "squeue":
+                reached.set()
+                assert release.wait(5)
+            return scheduler(argv, **kwargs)
+
+        service.run = blocked_queue
+        with patch.object(HitlWorkspaceWriteGuard, "public_fingerprint") as fingerprint:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                finish = pool.submit(runtime.finish_tool_phase, {"summary": "ready"}, invocation=token)
+                assert reached.wait(5)
+                revoke = pool.submit(runtime.end_slurm_worker)
+                release.set()
+                with pytest.raises(HitlValidationError, match="100"):
+                    finish.result(timeout=5)
+                revoke.result(timeout=5)
+            with pytest.raises(HitlValidationError, match="expired"):
+                runtime.finish_tool_phase({}, invocation=token)
+            runtime.begin_slurm_worker("again", replacement=True)
+            with pytest.raises(HitlValidationError, match="expired"):
+                runtime.finish_tool_phase({}, invocation=token)
+            with pytest.raises(HitlValidationError, match="100"):
+                runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)
+            fingerprint.assert_not_called()
+        runtime.clear_idea_tool_context()
+        assert "100" in scheduler.live
+    assert not scheduler.live
+
+
+@pytest.mark.parametrize("old_owner", ["scorer", "previous-worker-id"])
+def test_old_records_cancelled_before_switch_to_local(tmp_path, scheduler, old_owner):
+    service = slurm.NativeSlurm(tmp_path, "old")
+    service.connect()
+    service.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
+    path = scheduler.history["100"] / "job.json"
+    record = json.loads(path.read_text())
+    record.pop("kind")
+    record.pop("metadata")
+    record.update(version=1, owner=old_owner)
+    path.write_text(json.dumps(record))
+    with slurm.managed_compute(tmp_path, "new", "local"):
+        assert not scheduler.live
+        recovered = json.loads(path.read_text())
+        assert recovered["done"]
+        assert recovered["kind"] == ("scorer" if old_owner == "scorer" else "experiment")
+        assert "owner" not in recovered

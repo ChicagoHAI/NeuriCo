@@ -24,14 +24,16 @@ from core.hitl_run_control import (
     active_hitl_run_stop_control,
     hitl_run_stop_requested,
     raise_if_hitl_run_stop_requested,
+    require_local_cleanup,
 )
 from core.hitl_util import atomic_write_json, utc_now
 
 NATIVE = "dsi-slurm-native"
 WORKER_INSTRUCTIONS = """Managed native Slurm (shared filesystem)
 Keep the controller lightweight. Only during authorized execution or revision,
-use hitl-slurm submit SCRIPT, then hitl-slurm wait JOB_ID for preprocessing,
-smoke tests, training and preflight. Use hitl-slurm status or cancel JOB_ID
+check hitl-slurm list for existing jobs before submitting more work.
+Use hitl-slurm submit SCRIPT followed by hitl-slurm wait JOB_ID for preprocessing,
+smoke tests, training and preflight. Use hitl-slurm status JOB_ID or hitl-slurm cancel JOB_ID
 as needed. Set resources with #SBATCH in SCRIPT. Use explicit shared paths
 for the research environment. Keep scientific results in the requested paths.
 Do not submit directly with sbatch or srun, use SSH, run heavy work locally,
@@ -124,6 +126,8 @@ class NativeSlurm:
             if not self.closed or any(not job["done"] for job in self.jobs.values()):
                 self.closed = True
                 self.cancel()
+                if not self.failure:
+                    self.check_workspace()
             if self.failure:
                 raise self.failure
 
@@ -164,6 +168,7 @@ class NativeSlurm:
 
     def recover(self):
         """Run under the workspace lease, before any HITL restore or retry."""
+        require_local_cleanup(self.root)
         runs = self.root / ".neurico" / "runs"
         if not runs.exists():
             return
@@ -172,8 +177,13 @@ class NativeSlurm:
                 job = json.loads(path.read_text())
             except (ValueError, OSError) as exc:
                 raise SlurmError(f"Unreadable Slurm record {path}") from exc
-            fields = ("key", "id", "launch", "user", "workspace", "cluster", "cwd", "state", "owner")
-            if (not isinstance(job, dict) or job.get("version") != 1
+            if isinstance(job, dict) and job.get("version") == 1 and isinstance(job.get("owner"), str):
+                # v1 used a worker invocation ID for every non-scorer job.
+                job["kind"] = "scorer" if job.pop("owner") == "scorer" else "experiment"
+                job["version"] = 2
+            fields = ("key", "id", "launch", "user", "workspace", "cluster", "cwd", "state")
+            if (not isinstance(job, dict) or job.get("version") != 2
+                    or job.get("kind") not in ("experiment", "scorer")
                     or not all(isinstance(job.get(k), str) for k in fields)
                     or type(job.get("done")) is not bool or self._directory(job) != path.parent
                     or path.resolve() != path or not re.fullmatch("[a-f0-9]{32}", job["key"])
@@ -185,7 +195,9 @@ class NativeSlurm:
             self.connect()
             self.cancel()
             self.interrupted = [j["id"] for j in self.jobs.values()
-                                if j["owner"] != "scorer" and j["state"] == "STOPPED"]
+                                if j["kind"] == "experiment" and j["state"] == "STOPPED"]
+        if self.jobs or compute_state(self.root).get("backend") == NATIVE:
+            self.check_workspace()
 
     def _queue(self, timeout=20):
         result = self.command("squeue", "--local", "-h", "-u", self.user,
@@ -260,9 +272,9 @@ class NativeSlurm:
             self._save(job, done=True, state=("FAILED" if failure == "COMPLETED" else failure)
                        or "COMPLETED", outcomes=outcomes)
 
-    def refresh(self, owner, *, phase_finish=False):
+    def refresh(self, kind, *, phase_finish=False):
         with self.lock:
-            jobs = [j for j in self.jobs.values() if j["owner"] == owner and not j["done"]]
+            jobs = [j for j in self.jobs.values() if j["kind"] == kind and not j["done"]]
             if jobs or phase_finish:
                 rows = self.check_workspace() if phase_finish else self._queue()
                 for job in jobs:
@@ -280,11 +292,11 @@ class NativeSlurm:
                         self.accounting_since.pop(job["key"], None)
             return [j for j in jobs if not j["done"]]
 
-    def cancel(self, *, owner=None, key=None):
+    def cancel(self, *, kind=None, key=None):
         """Acknowledge cleanup only after a fresh all-state queue check."""
         with self.lock:
             jobs = [j for j in self.jobs.values() if not j["done"]
-                    and (owner is None or j["owner"] == owner)
+                    and (kind is None or j["kind"] == kind)
                     and (key is None or j["key"] == key)]
             if not jobs:
                 return
@@ -316,24 +328,25 @@ class NativeSlurm:
                     self.abort(error)
                 raise error from exc
 
-    def submit(self, owner, script, *, key, stage, cwd=None, resources=()):
+    def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None):
         with self.lock:
             raise_if_hitl_run_stop_requested()
-            if self.closed or not re.fullmatch("[a-f0-9]{32}", key):
+            if self.closed or kind not in ("experiment", "scorer") or not re.fullmatch("[a-f0-9]{32}", key):
                 raise SlurmError("Submission closed or invalid submission ID")
             if key in self.jobs:
                 job = self.jobs[key]
-                if job["owner"] != owner or job["script"] != str(script):
+                if (job["kind"] != kind or job["launch"] != self.launch
+                        or job["script"] != str(script)):
                     raise SlurmError("Submission key is already in use")
                 if not job["id"]:
                     # Never submit twice after losing sbatch's response. Any
                     # orphan recovered by tag is still held, so cancel it.
-                    self.cancel(owner=owner, key=key)
+                    self.cancel(kind=kind, key=key)
                     raise SlurmError(f"Interrupted submission {key} was cancelled. Use a fresh key.")
                 return job
             cwd = Path(cwd or self.root).resolve()
-            job = dict(version=1, launch=self.launch, workspace=str(self.root), cwd=str(cwd),
-                       owner=owner, stage=stage, user=self.user, cluster=self.cluster,
+            job = dict(version=2, launch=self.launch, workspace=str(self.root), cwd=str(cwd),
+                       kind=kind, stage=stage, metadata=metadata or {}, user=self.user, cluster=self.cluster,
                        script=str(script), key=key, id="", state="SUBMITTING", done=False,
                        submitted_at=utc_now())
             self._save(job)
@@ -355,13 +368,35 @@ class NativeSlurm:
             try:
                 self.command("scontrol", "release", jid)
             except SlurmError:
-                self.cancel(owner=owner, key=key)
+                self.cancel(kind=kind, key=key)
                 raise
             self._save(job, state="PENDING")
             return job
 
-    def worker_command(self, owner, stage, payload):
+    def _experiment_jobs(self):
+        return [job for job in self.jobs.values()
+                if job["kind"] == "experiment" and job["launch"] == self.launch]
+
+    def outstanding_experiments(self):
+        """Snapshot for the handoff prompt. Only refresh can authorize a finish."""
+        with self.lock:
+            return [j for j in self._experiment_jobs() if not j["done"]]
+
+    def _summary(self, job):
+        fields = ("id", "key", "state", "done", "script", "stage", "metadata")
+        summary = {k: job[k] for k in fields}
+        summary["logs"] = str(self._directory(job).relative_to(self.root))
+        return summary
+
+    def worker_command(self, stage, payload, *, metadata):
+        """Called under the service lock after validating the live invocation."""
         operation = payload.get("operation")
+        if operation == "list":
+            self.refresh("experiment")
+            jobs = self._experiment_jobs()
+            active = [self._summary(j) for j in jobs if not j["done"]]
+            recent = [j for j in jobs if j["done"]][-10:]
+            return {"active": active, "recent": [self._summary(j) for j in reversed(recent)]}
         if operation == "submit":
             script = (self.root / payload["script"]).resolve()
             if not script.is_relative_to(self.root) or not script.is_file():
@@ -371,20 +406,19 @@ class NativeSlurm:
                     r"\s(?:--clusters?\b|-M|hetjob\b)", line
                 ):
                     raise SlurmError("Managed jobs must target one local Slurm cluster.")
-            job = self.submit(owner, script, key=payload["key"], stage=stage)
+            job = self.submit("experiment", script, key=payload["key"], stage=stage, metadata=metadata)
         else:
-            job = next((j for j in self.jobs.values()
-                        if j["owner"] == owner and j["id"] == payload.get("id")), None)
+            job = next((j for j in reversed(self._experiment_jobs())
+                        if j["id"] and j["id"] == payload.get("id")), None)
             if not job:
                 raise SlurmError("Unknown job for this worker")
             if operation == "cancel":
-                self.cancel(owner=owner, key=job["key"])
+                self.cancel(kind="experiment", key=job["key"])
             elif operation == "status":
-                self.refresh(owner)
+                self.refresh("experiment")
             else:
                 raise SlurmError("Unsupported Slurm operation")
-        return {"id": job["id"], "state": job["state"], "done": job["done"],
-                "logs": str(self._directory(job).relative_to(self.root))}
+        return self._summary(job)
 
     def score(self, cwd, cmd, timeout):
         try:
@@ -421,15 +455,19 @@ class NativeSlurm:
                         time.sleep(0.25)
             return {"return_code": 0 if job["state"] == "COMPLETED" else 1}
         finally:
-            self.cancel(owner="scorer", key=key)
+            self.cancel(kind="scorer", key=key)
 
 
-def cleanup(work_dir, *, owner=None):
+def cleanup(work_dir, *, kind=None):
+    if kind is None:
+        require_local_cleanup(work_dir)
     service = service_for(work_dir)
     if service:
-        service.cancel(owner=owner)
+        service.cancel(kind=kind)
         if service.failure:
             raise service.failure
+        if kind is None:
+            service.check_workspace()
 
 
 def check_scoring_interruption(work_dir):

@@ -648,31 +648,36 @@ def run_worker_with_replacements(
             worker_name=worker_name,
         )
 
-    def launch(text: str, prefix: str, *, record_continuation: bool):
-        if not getattr(runtime, "_slurm", None):
-            return launch_worker(text, prefix, record_continuation=record_continuation)
-        try:
-            return launch_worker(runtime.begin_slurm_worker(text), prefix,
-                                 record_continuation=record_continuation)
-        finally:
-            runtime.end_slurm_worker()
-
-    result = launch(
-        prompt,
-        log_prefix,
-        record_continuation=record_continuation,
-    )
-    finish = handle_result(result)
+    # Scoped proposal/planning tasks have their own exit handlers. They must
+    # never revoke or cancel work belonging to the execution worker.
+    service = getattr(runtime, "_slurm", None) if result_after_exit is None else None
     recovery_index = 0
-    while finish.get("replacement"):
-        recovery_index += 1
-        result = launch(
-            str(finish["prompt_block"]),
-            f"{log_prefix}_recovery_{recovery_index}",
-            record_continuation=False,
-        )
-        finish = handle_result(result)
-    return result, finish
+    approved = False
+    try:
+        while True:
+            prefix = f"{log_prefix}_recovery_{recovery_index}" if recovery_index else log_prefix
+            try:
+                if service:
+                    prompt = runtime.begin_slurm_worker(prompt, replacement=bool(recovery_index))
+                result = launch_worker(
+                    prompt, prefix, record_continuation=record_continuation and not recovery_index,
+                )
+            finally:
+                if service:
+                    runtime.end_slurm_worker()
+            finish = handle_result(result)
+            if not finish.get("replacement"):
+                if finish.get("approved") and service and service.outstanding_experiments():
+                    raise RuntimeError("Cannot leave an approved stage with outstanding experiments.")
+                approved = bool(finish.get("approved"))
+                return result, finish
+            recovery_index += 1
+            prompt = str(finish["prompt_block"])
+    finally:
+        # Only abandonment (including Stop or a failed launch) ends the
+        # experiments. A replacement inside the loop inherits the live jobs.
+        if service and not approved:
+            service.cancel(kind="experiment")
 
 
 def continue_worker_after_planning_reopens(

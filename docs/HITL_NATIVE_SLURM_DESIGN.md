@@ -2,13 +2,15 @@
 
 Design study for [PR #223](https://github.com/ChicagoHAI/NeuriCo/pull/223) · 22 December 2026
 
-Reviewed [main at 7e8d3bbe](https://github.com/ChicagoHAI/NeuriCo/tree/7e8d3bbe) and [PR head b8adccfb](https://github.com/ChicagoHAI/NeuriCo/tree/b8adccfb). This document records the implementation plan and acceptance criteria.
+Reviewed [main at 7e8d3bbe](https://github.com/ChicagoHAI/NeuriCo/tree/7e8d3bbe) and [the original managed integration at 7557026d](https://github.com/ChicagoHAI/NeuriCo/tree/7557026d). This document describes the design, acceptance tests and remaining cluster checks.
 
 ## Decision
 
 Implement two features in the shared managed runtime. Authorized workers submit experiments through native Slurm, and the runtime submits the sealed scorer. The runtime tracks and cleans up both kinds of jobs.
 
-**PR #223 will cancel outstanding jobs before recovery in both Auto and Full HITL.** After a controller interruption, cancel every verified active job from previous launches of this workspace and confirm termination before invoking existing HITL recovery. Apply this even when HITL could preserve the current workspace. Defer reattaching to a running allocation, continuing its execution and importing its partial results to a future PR.
+**Worker replacement within a live run preserves managed Slurm jobs.** Confirm that the previous worker's local processes are gone. Let the existing HITL recovery logic reconnect a held request or launch a replacement from its saved continuation. Cleaning up local children alone must never disqualify a worker from replacement. The replacement must inspect partial outputs and pass the usual review before scoring.
+
+**A controller restart cancels outstanding jobs before recovery.** Cancel verified active jobs from earlier launches of this workspace and confirm termination before invoking existing HITL recovery, even when switching back to local compute. Reattaching to an earlier controller's allocations remains out of scope.
 
 **Auto and Full are approval policies.** Both use the same execution tools, scoring handoff and recovery code within a workflow. Ordinary research and AutoResearch have different recovery owners. A single Slurm implementation can serve both by checking that jobs have stopped before returning control to the appropriate owner.
 
@@ -18,16 +20,47 @@ Implement two features in the shared managed runtime. Authorized workers submit 
 | AutoResearch, including focused runs | Manager resolves reviews | Human involvement where enabled | Finalize the scored attempt, retain active nodes and select the next parent |
 | Construct a baseline from Ordinary | Manager resolves reviews | Human involvement where enabled | Withhold completed outputs until approved scoring, then publish the initial node |
 
-Keep PR #223’s legacy AutoResearch loop, JSON state, interruption recovery, Slurm cleanup and tests. Add managed execution alongside that implementation. Legacy runs keep their existing skill and scorer instructions. Managed runs use the tracked helper below. Preserve local, Modal and SSH Slurm behavior. Native selection is independent of provider, workspace dependency layout, focus, planning and proposal modes. First support native NeuriCo processes on the cluster. A Docker worker without functioning Slurm client access and matching shared paths must report that limitation before starting work.
+The local process cleanup rule applies to managed HITL workers with or without Slurm. Keep legacy AutoResearch, its recovery and its Slurm skills unchanged. Native selection is independent of provider, workspace dependency layout, focus, planning and proposal modes. A Docker worker without functioning Slurm client access and matching shared paths must report that limitation before starting work.
 
 ## Implementation plan
 
 1. **Carry compute selection through the shared launch path.** The web form and terminal `/run` both use `HitlRunController.launch`. Send a version 8 request for native execution so an older worker rejects it. Keep reading versions 1–7. Normalize the choice in the worker and the direct runner. Persist it in `.neurico/hitl/control/compute.json` outside rollback. Inherit the saved backend when omitted. Require pending work to finish on the same backend.
 2. **Own jobs for the lifetime of the workspace lease.** Enter `managed_compute` in `_with_hitl_workspace_run_ownership` before previous budget finalization, initial resume or interrupted attempt recovery. Recover jobs from all launch IDs, including on a switch back to local. Check client availability, cluster identity and queue access. Reuse the service from worker HTTP requests and background scoring threads.
-3. **Submit through the existing worker tool server.** The `hitl-slurm` client sends one submit, status or cancel operation per request. Waiting polls from the client. Runtime checks the current worker identity, stage, profile, approval and stop state. Expose submission to resource preparation, rule-maker preflight and experiments during execution and revisions. Withhold it during planning, proposal work, scoped reviews, baseline construction and reporting. Apply the managed skill and instructions to new and replacement workers.
-4. **Protect phase finish.** `HitlRuntime.finish_tool_phase` and job submission share the worker request lock. Check jobs before fingerprinting and before the manager can authorize scoring. Scoring can begin asynchronously while the worker waits. Checking only at worker exit would allow an active job to change a reviewed candidate.
+3. **Use one registry and the existing worker tool server.** Add `hitl-slurm list` alongside submit, status, wait and cancel. Check the current worker, stage, command profile, approval and stop state. Retain the existing permissions for Resource Finder, Rule Maker and Experiment Runner execution and revisions, including additional resource finding and iterative candidate execution. Planning, proposal work and read-only tasks cannot submit jobs.
+4. **Separate worker exit from stage completion.** Verify local cleanup, revoke the old invocation and let HITL decide whether work continues. Check every outstanding experiment before admitting a fresh finish. Scoring can begin asynchronously while the worker waits.
 5. **Dispatch the sealed scorer privately.** `run_isolated_scorer` binds the public workspace service to the existing isolated callback. The batch job uses the resolved research interpreter and the isolated worktree. Require completion and a successful exit before parsing results. Preserve the existing scoring handoff on scheduler interruption. Do not change evaluator sealing, artifact snapshots, score caching, manager decisions or frontier selection.
-6. **Confirm cleanup before recovery.** Check worker replacement, scorer worktree disposal, rollback, publication, Stop, budget expiry and lease exit. If a scheduler query or ownership check fails, preserve records and stop before destructive recovery. Retry cleanup on the next launch.
+6. **Confirm cleanup on abandonment.** Cover rollback, retry from a checkpoint, scorer worktree disposal, publication, Stop, budget expiry and lease exit. If ownership or termination cannot be verified, preserve records and block destructive recovery.
+
+## Worker replacement and local cleanup
+
+1. In [agent_runner.py](../src/core/agent_runner.py), distinguish an already empty process group, a group confirmed empty after cleanup, and unconfirmed cleanup. Reap the provider, check its isolated process group, send SIGTERM if necessary, wait, escalate to SIGKILL and check again with a bounded deadline. A successful signal alone is insufficient. Treat a missing group as confirmation, and permission errors, unresolved checks and a surviving group as unconfirmed. Use the platform's equivalent verification where available. A process-group check covers only processes still in that group.
+2. Propagate the outcome through the resource finder, rule maker, experiment runner, proposer and candidate launch adapters. Keep the cleanup notice separate from the provider's exit status. A nonzero provider exit still counts toward the existing three-consecutive-failure limit when local children were cleaned up. Preserve Stop, cancellation, timeout and already-finalized result handling.
+3. In [hitl.py](../src/core/hitl.py), remove the refusal based on `background_processes_terminated` in both `handle_worker_exit_after_finish` and `proposal_submit_result_after_worker_exit`. Once cleanup is confirmed, apply the usual decision even when there was no earlier phase response. Retain a finalized result, reconnect a held request, or use the saved continuation. An absent continuation still follows existing failure handling. Replacement grants no approval and never bypasses validation.
+4. If local cleanup is unconfirmed, stop before dispatching any replacement, including a pending-request replacement. Preserve durable decisions and the cleanup error. Do not convert this into an ordinary stage failure that automatically restores files or retries while a writer may be live. Surface the reason and require verified cleanup before resuming.
+5. Update [the cleanup notice](../templates/hitl/worker_previous_background_jobs_terminated.txt) and [worker instructions](../templates/hitl/worker_background_job_contract.txt). State which local work was stopped, require inspection of partial outputs, and direct authorized workers to the live registry. A local `hitl-slurm wait` client follows the same cleanup rule as other local children. Its exit does not cancel the allocation. No helper-specific process detection is required.
+
+## One run-wide Slurm registry
+
+Reuse [NativeSlurm.jobs](../src/core/native_slurm.py) under the workspace lease. It stores active and inactive records keyed by submission UUID. Keep `job.json` as the durable record and `compute.json` as the derived live summary. Do not create a registry per phase or transfer records on replacement.
+
+| Data | How the runtime uses it |
+| --- | --- |
+| Submission key, launch, Slurm ID, cluster, user, job tag and working directory | Identify the allocation, deduplicate retries and verify ownership before cancellation. |
+| `kind` (`experiment` or `scorer`), state, terminal evidence and outcomes | Determine visibility, allowed actions and whether phase completion must wait. Only the runtime can manage scorers. Read existing records with `owner == "scorer"` as scorer records and other valid version 1 records as experiments. |
+| Stage, actor, submitting invocation, iteration, parent, attempt and proposal when available | Diagnostic metadata from runtime context. Keep the live authorization token out of this metadata. These fields never restrict a replacement's access to the run's experiments. |
+
+Use one experiment selector for list, status, wait, cancel and phase completion. Retain completed, failed and cancelled records for inspection. A verified terminal failure alone does not block finish. Pending, running, suspended, completing, requeued, held and unresolved jobs block it, including jobs awaiting accounting. Missing scheduler evidence must never appear as an empty list.
+
+In [hitl_slurm.py](../src/core/hitl_slurm.py), list all outstanding experiments and recent outcomes, including jobs that finished during handoff. Return IDs or unresolved keys, states, scripts and log locations. Exclude scorers from every worker operation, including direct ID lookups. In the [managed skill](../templates/hitl/dsi-slurm-native/SKILL.md), instruct a replacement to resume any held command first, then inspect this list before submitting duplicate work. Update the replacement prompt with a short handoff summary when execution is authorized.
+
+## Ordering and concurrency
+
+Only one research worker is authorized to submit experiments at a time. Concurrent planning and proposal participants cannot submit. This makes the global check sufficient as long as every successful **and abandoned** stage leaves zero active experiments. A worker replacement continues the same work.
+
+1. In [run_worker_with_replacements](../src/core/hitl_stage_runtime.py), give each invocation fresh authorization. Revoke it under the Slurm lock on exit. Remove unconditional job cancellation from `end_slurm_worker`. Wait for an admitted worker request through the existing HITL handler outside the Slurm lock. Keep allocations when HITL selects replacement. Handle exceptional exits with no replacement decision before any rollback or retry. Avoid global cancellation in generic tool-context teardown, which also runs for read-only workers.
+2. Carry the invocation identity through [the tool client](../src/core/hitl_tool_client.py) for external Slurm, finish and resume requests. Validate at admission. Reject missing, expired or mismatched invocations even during the gap between workers. Keep this identity out of durable request keys and fingerprints.
+3. For a fresh finish, acquire the worker request lock as for submission, then the Slurm lock. Check authorization, refresh **all experiments** and check for untracked workspace writers. If any job remains active or unverified, return its ID or key and state before fingerprinting. Do not cancel jobs on a normal finish request. Release the Slurm lock before manager review and scoring. Retain existing worker request serialization so submission cannot race the check.
+4. Preserve the runtime's internal replay of an already admitted request. If replay needs a new fingerprint, apply the same job check. An approved scoring handoff continues through the existing scoring handler. Never rerun scoring solely because a worker disconnected.
 
 ## Submission records and ownership
 
@@ -35,7 +68,9 @@ Allocate a submission UUID before [held submission](https://slurm.schedmd.com/sb
 The runtime writes an intent under `.neurico/runs/<launch-id>/slurm/<submission-id>/job.json`,
 persists the numeric ID returned by Slurm, then releases the held job. The
 submission UUID is also part of the scheduler job name. A worker can retry a
-lost HTTP response using the same key. A replacement never adopts an old allocation.
+lost HTTP response using the same key. A replacement can monitor the same
+allocation while the controller remains alive. After controller restart,
+reconcile and cancel previous allocations before continuing.
 
 Keep stdout, stderr and job metadata under that private directory. Preserve
 scientific outputs in their existing workspace paths so HITL fingerprints and
@@ -56,16 +91,28 @@ numeric directory as authorization to cancel a managed job.
 
 | Event | Required ordering |
 | --- | --- |
-| Normal phase finish | Close experiment submissions under a stage lock before fingerprinting. If jobs are active, block finish, return their IDs and let the worker wait or cancel. No automatic cancellation on normal finish. Once clear, validate and use the normal review path. |
-| Worker replacement during a live run | Revoke the old worker's submission rights. Cancel and confirm its outstanding jobs before replacement. A waiting worker disconnect alone does not end a valid runtime-owned scoring request. |
-| Failed run or abandoned attempt | Cancel and confirm every outstanding job in the affected scope, including the scorer, before recovery, rollback or retry. |
+| Normal phase finish | Block new submissions while checking all experiments. Require zero active or unresolved experiments before fingerprinting and review. |
+| Worker replacement during a live run | Revoke the old invocation and confirm local cleanup. Preserve managed jobs. The replacement can inspect, wait for or cancel existing experiments. A disconnect alone does not end a runtime-owned scoring request. |
+| Local cleanup unconfirmed | Block replacement, rollback and publication. Report the unresolved cleanup and preserve recovery state. |
+| Failed run, abandoned attempt or provider failure limit | Cancel and confirm outstanding managed work in the abandoned scope, including any abandoned scorer, before rollback or retry. Prevent untracked workspace writers from being overwritten. |
 | Human approval, rejection or repair | Preserve the held command. No submission while a review is pending. On rejection or repair, finish cleanup before restoring or reopening execution. |
 | User Stop or deadline | Reject new submissions, wake waiters, cancel live jobs, verify termination, join scorer threads and then run the existing stop or budget finalizer. Keep the stop pending if confirmation fails. |
-| Scheduler termination or controller crash | At the next launch, run the cancellation sequence below before calling any HITL recovery routine. Never release a prior held job or adopt a running allocation. |
+| Controller interruption | At the next launch, verify and cancel outstanding managed jobs before calling any HITL recovery routine. Never release a prior held job or adopt a running allocation. |
 | Scoring interrupted | Confirm the old allocation has stopped before deleting or recreating its worktree. Use valid cached evidence under existing HITL checks. If scoring is still approved and uncached, submit a new isolated scorer job. Never rerun the experiment solely because scoring stopped. |
 | Publication or successful exit | Confirm the run is clear before publishing, marking success or releasing ownership. Retain records for diagnosis even if archiving fails. |
 
 ## Verification and remaining deployment checks
+
+### Replacement acceptance tests
+
+Run the following under Auto and Full, including focused AutoResearch. Exercise both a worker that moves from an approved plan to execution and one that starts execution with only a saved continuation.
+
+- Extend `tests/test_hitl_provider_failure_propagation.py` with no local children, confirmed SIGTERM cleanup, confirmed SIGKILL cleanup and unconfirmed termination. Verify the same replacement decision after confirmed cleanup with or without an earlier plan response. Cover proposer continuation, pending requests, final results and repeated provider failures. Verify an unconfirmed group cannot trigger rollback or a replacement.
+- In `tests/test_hitl_native_slurm.py`, split the provider-loss test into recoverable return and unrecoverable launch exception. Start a real local `hitl-slurm wait` against a simulated scheduler, exit the provider, verify the local group is gone and launch a replacement. Require exactly one submission and no cancellation during handoff. Verify discovery, waiting, explicit cancellation, completion during handoff and hidden scorer jobs.
+- Race a delayed finish against revocation and replacement. Verify the old worker cannot submit, finish, resume or cancel. Verify the replacement cannot reach fingerprinting while a predecessor's job is active or status is unknown. After terminal evidence, require ordinary review and exactly one scoring handoff.
+- Cover Resource Finder (including optional additional work), Rule Maker, initial and iterative experiments, revision, abandoned attempts and retries within one iteration. Check that Stop, deadline, rollback and controller restart wait for confirmed cancellation. Exercise a held Full approval and an approved scorer across provider loss. Keep the existing local and legacy regression suites.
+
+### Broader integration and cluster checks
 
 Automated tests in `tests/test_hitl_native_slurm.py` use a simulated scheduler,
 the real launcher and worker request reader, the worker HTTP command, the
@@ -80,11 +127,13 @@ Before claiming cluster validation, use the [managed setup guide](HITL_AUTORESEA
 Run short CPU and GPU jobs and a mixed array. Check compute-node visibility of
 the workspace, scorer parent, research interpreter, logs and output paths.
 Verify resource defaults, queue accounting delay and shared filesystem locks.
-Interrupt a running experiment and a queued scorer separately. Confirm the old
-jobs stop before recovery and an unrelated allocation stays alive. Repeat with
+Exit a provider during a managed wait and confirm the replacement monitors the
+same allocation. Separately interrupt the controller during a running experiment
+and a queued scorer. Confirm the old jobs stop before recovery and an unrelated
+allocation stays alive. Repeat with
 a pending Full approval, a budget expiry and a scheduler outage.
 
 The helper tracks jobs submitted through its interface. A provider with shell
 access can bypass it. The runtime reports untracked active jobs it can see in
-the workspace at startup and phase finish. Enforcing exclusive submission across
+the workspace at startup, phase finish, restore and shutdown. Enforcing exclusive submission across
 arbitrary shell commands requires deployment controls.

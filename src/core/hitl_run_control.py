@@ -7,6 +7,7 @@ from contextvars import ContextVar
 import json
 import math
 import os
+import socket
 import time
 from pathlib import Path
 import threading
@@ -17,6 +18,7 @@ from core.hitl_paths import (
     hitl_initial_scoring_repair_control_path,
     hitl_launch_status_path,
     hitl_rollback_control_path,
+    hitl_run_control_dir,
     hitl_run_budget_path,
     hitl_stop_request_path,
 )
@@ -25,6 +27,52 @@ from core.hitl_util import atomic_write_json, utc_now
 
 class HitlRunStopRequested(RuntimeError):
     """Raised at a cooperative boundary after the current run is asked to stop."""
+
+
+class LocalCleanupPending(HitlRunStopRequested):
+    """Unwind a managed worker without retrying in a possibly live workspace."""
+
+
+def local_group_exists(pgid: int) -> bool:
+    """Only ESRCH proves absence. In particular EPERM is not confirmation."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def record_local_cleanup_failure(work_dir: Path, pgid: int, error: OSError) -> None:
+    control = active_hitl_run_stop_control()
+    root = control.work_dir if control else work_dir
+    path = hitl_run_control_dir(root) / f"local-cleanup-{pgid}.json"
+    host = socket.gethostname()
+    message = f"Cannot confirm worker process group {pgid} stopped on {host}: {error}"
+    try:
+        atomic_write_json(path, {"host": host, "pgid": pgid, "error": message})
+    except OSError as exc:
+        raise LocalCleanupPending(f"{message}. Could not save cleanup record: {exc}") from error
+    raise LocalCleanupPending(message) from error
+
+
+def require_local_cleanup(work_dir: Path) -> None:
+    """Check unresolved local writers before recovery. Never signal an old PID."""
+    directory = hitl_run_control_dir(work_dir)
+    if not directory.exists():
+        return
+    for path in directory.iterdir():
+        if not (path.name.startswith("local-cleanup-") and path.suffix == ".json"):
+            continue
+        record = json.loads(path.read_text())
+        pgid = record["pgid"]
+        if record["host"] != socket.gethostname() or type(pgid) is not int or pgid <= 0:
+            raise RuntimeError(record["error"])
+        try:
+            if local_group_exists(pgid):
+                raise RuntimeError(record["error"])
+        except OSError as exc:
+            raise RuntimeError(record["error"]) from exc
+        path.unlink(missing_ok=True)
 
 
 class HitlRollbackControl:

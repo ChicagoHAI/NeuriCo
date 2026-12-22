@@ -217,7 +217,11 @@ def _with_hitl_workspace_run_ownership(method):
             if arguments.arguments["hitl_research"] or baseline_construction
             else "autoresearch"
         )
-        from core.hitl_run_control import active_hitl_run_stop_control
+        from core.hitl_run_control import (
+            LocalCleanupPending,
+            active_hitl_run_stop_control,
+            require_local_cleanup,
+        )
 
         owns_control = active_hitl_run_stop_control() is None
         with ExitStack() as stack:
@@ -264,6 +268,11 @@ def _with_hitl_workspace_run_ownership(method):
             caught_stop = None
             try:
                 result = method(*arguments.args, **arguments.kwargs)
+            except LocalCleanupPending as error:
+                # The detached launcher treats a cooperative stop as safe for
+                # rollback. Never signal that if verification or recording failed.
+                caught_stop = error
+                raise RuntimeError(str(error)) from error
             except HitlRunStopRequested as stop:
                 caught_stop = stop
             finally:
@@ -272,8 +281,10 @@ def _with_hitl_workspace_run_ownership(method):
                 host_scope.close()
                 if service:
                     service.close()
+                require_local_cleanup(work_dir)
                 stopped = (
                     owns_control
+                    and not isinstance(caught_stop, LocalCleanupPending)
                     and control is not None
                     and control.requested()
                     and workflow == "autoresearch"

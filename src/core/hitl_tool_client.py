@@ -97,6 +97,9 @@ def post_to_runtime(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         },
         method="POST",
     )
+    invocation = os.environ.get("NEURICO_SLURM_OWNER")
+    if invocation and endpoint in {"/phase/finish", "/worker/resume"}:
+        request.add_header("X-NeuriCo-Invocation", invocation)
     # Read-only helpers must fail promptly if a stale runtime endpoint is left
     # behind. Commands that deliberately wait for manager/human resolution keep
     # their blocking protocol and therefore have no client-side deadline.

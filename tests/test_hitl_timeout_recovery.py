@@ -387,8 +387,9 @@ def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool, mod
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("score_cached", [False, True])
+@pytest.mark.parametrize("native", [False, True])
 def test_initial_scoring_resumes_without_rerunning_experiment(
-    tmp_path, monkeypatch, score_cached, mode
+    tmp_path, monkeypatch, score_cached, mode, native
 ):
     orchestrator, manager, source_sha, scorer_result = _seed_interrupted_initial_scoring(
         tmp_path, score_cached=score_cached, mode=mode
@@ -404,6 +405,12 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
         "_hitl_experiment_runner_source_prompt",
         lambda **_kwargs: "Experiment runner instructions",
     )
+    if native:
+        from core import native_slurm
+
+        service = native_slurm.NativeSlurm(tmp_path, "recovered")
+        monkeypatch.setattr(service, "_queue", lambda: [])
+        monkeypatch.setitem(native_slurm._SERVICES, tmp_path.resolve(), service)
     runtime = orchestrator._create_hitl_runtime("experiment_runner")
     monkeypatch.setattr(orchestrator, "_create_hitl_runtime", lambda _stage: runtime)
     monkeypatch.setattr(
@@ -412,8 +419,11 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
         lambda _work_dir: {"valid": True, "issues": []},
     )
 
-    def resume_worker(**_kwargs):
-        result = runtime.resume_pending_worker_command()
+    def resume_worker(**kwargs):
+        invocation = kwargs["env_extra"].get("NEURICO_SLURM_OWNER")
+        if native:
+            assert invocation
+        result = runtime.resume_pending_worker_command(invocation=invocation)
         assert result["final"] is True
         return {"success": True}
 

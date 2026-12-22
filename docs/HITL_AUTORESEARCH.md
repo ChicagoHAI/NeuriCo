@@ -69,16 +69,30 @@ constraint, exclude or time. This variable replaces the resource defaults.
 Queue time counts toward a managed run budget. The runtime passes a limited
 environment to jobs. Configure dependencies explicitly in the shared environment.
 
-During authorized execution, workers use `hitl-slurm submit SCRIPT`, then
+During authorized execution, workers use `hitl-slurm list` to see outstanding
+experiments and the last ten finished submissions in this run. Scoring jobs
+are private to the runtime. Workers use `hitl-slurm submit SCRIPT`, then
 `hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
 The helper returns a private log directory. Each submission has a `job.json`
 and separate output and error files under `.neurico/runs/<launch>/slurm/<submission>/`.
 Keep scientific outputs in the normal workspace locations.
 
-The runtime blocks phase finish while jobs are pending. Stop and budget expiry
-cancel managed jobs. After an unexpected interruption, launch the same workspace
-again. NeuriCo cancels verified outstanding jobs before existing HITL recovery.
-It does not adopt running allocations. If cleanup cannot be confirmed, check the
+When a provider exits on a POSIX host, NeuriCo checks that its local process
+group is empty. This check cannot detect a process that detached from the group.
+A replacement in the same run can monitor or cancel existing allocations,
+even if the previous worker exited during a local `hitl-slurm wait`. The
+runtime blocks phase finish while any experiment is active or unverified.
+Abandoning an attempt, Stop and budget expiry cancel managed jobs.
+
+If NeuriCo cannot confirm local cleanup, it blocks replacement and records
+the host and process group in `.neurico/hitl/control/local-cleanup-<pgid>.json`.
+Check the reported group on that host and retry there after it exits. NeuriCo
+checks the group again before recovery and never signals a group from a saved
+record.
+
+After a controller interruption, launch the same workspace again. NeuriCo
+cancels verified outstanding jobs before existing HITL recovery. It does
+not adopt prior allocations. If cleanup cannot be confirmed, check the
 reported job ID or `neurico-<submission>` tag with the same cluster account,
 restore scheduler access and retry. NeuriCo never cancels untracked jobs by
 directory alone. Direct shell submissions bypass tracking.
@@ -303,6 +317,7 @@ validates them again when called.
 | `hitl-report-idea` | Record material autonomous evidence or a decision | No |
 | `hitl-raise-idea` | Request manager or human resolution before continuing | Yes |
 | `hitl-finish-phase` | Submit a completed plan, execution, or review phase | Yes |
+| `hitl-slurm` | List, submit, inspect, wait for or cancel experiments during authorized native execution | Only wait polls until completion |
 | `hitl-submit-proposal` | Submit one AutoResearch proposal for admission | Yes |
 | `hitl-view-ideas` | Read finalized HITL ideas and their premises | No |
 | `view_current_frontier` | Read the selected frontier context during proposal generation | No |

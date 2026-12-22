@@ -63,7 +63,7 @@ def discard_isolated_scoring_workspace(work_dir: Path) -> None:
     """Reclaim this workspace's runtime-owned scorer slot after completion or loss."""
     from core.native_slurm import cleanup
 
-    cleanup(work_dir, owner="scorer")
+    cleanup(work_dir, kind="scorer")
     workspace = Path(work_dir).resolve()
     temporary_parent = _isolated_scoring_parent(workspace)
     scorer_dir = temporary_parent / "workspace"

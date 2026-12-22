@@ -1638,6 +1638,7 @@ class HitlRuntime:
 
         self._slurm = service_for(self.work_dir)
         self._slurm_owner = ""
+        self._slurm_invocation = 0
         # This only serializes concurrent HTTP command handlers inside this
         # runtime process. Cross-process ownership lives in HitlRuntimeState.
         self._worker_request_lock = threading.Lock()
@@ -4937,18 +4938,6 @@ class HitlRuntime:
         )
         if pending_replacement is not None:
             return pending_replacement
-        if result.get("background_processes_terminated"):
-            return {
-                **result,
-                "success": False,
-                "hitl": True,
-                "phase": "proposal",
-                "error": (
-                    f"{worker_name} left background processes without a durable "
-                    "proposal decision or resumable request. Runtime terminated them "
-                    "and will not advance proposal admission."
-                ),
-            }
         continuation = HitlRuntime.worker_continuation(self)
         prompt_block = str((continuation or {}).get("prompt_block", "")).strip()
         if prompt_block:
@@ -7199,13 +7188,23 @@ class HitlRuntime:
                 and not context.get("baseline_construction")):
             context["allowed_worker_commands"].add("hitl-slurm")
 
-    def begin_slurm_worker(self, prompt: str) -> str:
+    def begin_slurm_worker(self, prompt: str, *, replacement: bool = False) -> str:
         if not self._slurm or self._tool_context.get("command_profile") != "default":
             return prompt
         from core.native_slurm import WORKER_INSTRUCTIONS
 
         with self._slurm.lock:
             self._slurm_owner = secrets.token_hex(16)
+            self._slurm_invocation += 1
+            if replacement and "hitl-slurm" in self._tool_context["allowed_worker_commands"]:
+                jobs = self._slurm.outstanding_experiments()
+                ids = ", ".join(j["id"] or j["key"] for j in jobs)
+                prompt += (
+                    "\n\nManaged Slurm jobs survive worker replacement. "
+                    f"Last known outstanding jobs: {ids or 'none'}. "
+                    "Resume any held request first. When authorized to execute, run "
+                    "hitl-slurm list and check existing results before submitting more work."
+                )
         if WORKER_INSTRUCTIONS not in prompt:
             prompt += "\n\n" + WORKER_INSTRUCTIONS
         if self._slurm.interrupted:
@@ -7214,11 +7213,20 @@ class HitlRuntime:
         return prompt
 
     def end_slurm_worker(self) -> None:
-        if self._slurm and self._slurm_owner:
-            # Invalidate even a delayed request from the exiting provider.
+        if self._slurm:
+            # The controller retains allocations across replacements. Only
+            # the previous invocation's permission to issue requests expires.
             with self._slurm.lock:
-                owner, self._slurm_owner = self._slurm_owner, ""
-                self._slurm.cancel(owner=owner)
+                self._slurm_owner = ""
+
+    def _validate_slurm_invocation(self, invocation: Optional[str]) -> None:
+        """Called under the service lock, including between worker launches."""
+        from core.hitl_run_control import hitl_run_stop_requested
+
+        if not self._slurm_owner or invocation != self._slurm_owner:
+            raise HitlValidationError("This Slurm worker has expired.")
+        if self._slurm.closed or hitl_run_stop_requested():
+            raise HitlValidationError("Slurm execution has stopped.")
 
     def slurm_command(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         from core.hitl_runtime_state import UNRESOLVED_WORKER_COMMAND_STATUSES
@@ -7237,28 +7245,41 @@ class HitlRuntime:
                     or self._terminal_phase_finish_response()):
                 raise HitlValidationError("No active Slurm execution phase.")
             with self._slurm.lock:
-                if not self._slurm_owner or payload.get("owner") != self._slurm_owner:
-                    raise HitlValidationError("This Slurm worker has expired.")
-                return self._slurm.worker_command(self._slurm_owner, self.pipeline_stage, payload)
+                self._validate_slurm_invocation(payload.get("owner"))
+                provenance = self._tool_context.get("provenance") or {}
+                metadata = {
+                    "actor": self._tool_context.get("actor"),
+                    "hitl_stage": stage,
+                    "invocation": self._slurm_invocation,
+                    **{k: provenance[k] for k in (
+                        "parent_node_id", "attempt_id", "proposal_idea_id",
+                        "iteration", "additional_agent_ordinal",
+                    ) if k in provenance},
+                }
+                return self._slurm.worker_command(self.pipeline_stage, payload, metadata=metadata)
         except (KeyError, TypeError, ValueError, SlurmError) as exc:
             raise HitlValidationError(str(exc)) from exc
         finally:
             self._worker_request_lock.release()
 
-    def finish_tool_phase(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def finish_tool_phase(
+        self, payload: Dict[str, Any], *, invocation: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if not self._worker_request_lock.acquire(blocking=False):
             raise HitlActiveWorkerRequestError(self._pending_worker_command())
         try:
             # This boundary precedes fingerprinting and asynchronous scoring.
-            if self._slurm and self._slurm_owner:
+            if self._slurm:
                 from core.native_slurm import SlurmError
 
                 try:
-                    active = self._slurm.refresh(self._slurm_owner, phase_finish=True)
+                    with self._slurm.lock:
+                        self._validate_slurm_invocation(invocation)
+                        active = self._slurm.refresh("experiment", phase_finish=True)
                 except SlurmError as exc:
                     raise HitlValidationError(str(exc)) from exc
                 if active:
-                    ids = ", ".join(job["id"] or job["key"] for job in active)
+                    ids = ", ".join(f"{j['id'] or j['key']} ({j['state']})" for j in active)
                     raise HitlValidationError(
                         f"Slurm jobs still pending: {ids}. Use hitl-slurm wait or cancel before finishing."
                     )
@@ -7583,7 +7604,7 @@ class HitlRuntime:
             )
         return self.manager.wait_for_worker_request(request_key)
 
-    def resume_pending_worker_command(self) -> Dict[str, Any]:
+    def resume_pending_worker_command(self, *, invocation: Optional[str] = None) -> Dict[str, Any]:
         """Reconnect a replacement worker to the one runtime-held command.
 
         The worker provides no workflow data here. Runtime reuses the validated
@@ -7591,6 +7612,9 @@ class HitlRuntime:
         """
         from core.hitl_runtime_state import HitlRuntimeState
 
+        if self._slurm and self._tool_context.get("hitl_stage") in {"plan", "execution", "review"}:
+            with self._slurm.lock:
+                self._validate_slurm_invocation(invocation)
         pending = HitlRuntimeState(self.work_dir).pending_worker_command()
         if not isinstance(pending, dict):
             raise HitlValidationError(
@@ -7664,7 +7688,8 @@ class HitlRuntime:
                 {
                     "summary": pending.get("finish_summary", ""),
                     "related_artifacts": pending.get("related_artifacts", []),
-                }
+                },
+                invocation=invocation,
             )
         if kind == "raised_idea":
             raised_idea = pending.get("raised_idea")
@@ -8214,20 +8239,6 @@ class HitlRuntime:
         )
         if pending_replacement is not None:
             return pending_replacement
-        if result.get("background_processes_terminated") and finish is None and resolved is None:
-            return {
-                **result,
-                "approved": False,
-                "success": False,
-                "hitl": True,
-                "phase": phase,
-                "error": (
-                    f"{worker_name} left background processes without a durable "
-                    "HITL result or resumable request. Runtime terminated them and "
-                    "will not accept or score this workspace."
-                ),
-            }
-
         continuation = self.worker_continuation()
         if continuation is not None:
             prompt_block = str(
@@ -9055,7 +9066,9 @@ class HitlRuntime:
                         return
                     if self.path == "/phase/finish":
                         runtime._require_worker_command("hitl-finish-phase")
-                        result = runtime.finish_tool_phase(payload)
+                        result = runtime.finish_tool_phase(
+                            payload, invocation=self.headers.get("X-NeuriCo-Invocation"),
+                        )
                         self._send_json(
                             200,
                             {
@@ -9071,7 +9084,9 @@ class HitlRuntime:
                         return
                     if self.path == "/worker/resume":
                         runtime._require_worker_command("hitl-resume-worker-request")
-                        result = runtime.resume_pending_worker_command()
+                        result = runtime.resume_pending_worker_command(
+                            invocation=self.headers.get("X-NeuriCo-Invocation"),
+                        )
                         self._send_json(
                             200,
                             {

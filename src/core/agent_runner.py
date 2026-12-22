@@ -423,9 +423,16 @@ def run_prebuilt_cli_agent(
                     break
                 time.sleep(0.05)
 
-            return_code, background_processes_terminated = finish_cli_process(
-                process, terminate=timed_out or stopped or cancelled
-            )
+            try:
+                return_code, background_processes_terminated = finish_cli_process(
+                    process, terminate=timed_out or stopped or cancelled
+                )
+            except OSError as error:
+                if defer_provider_failure_to_runtime or process_env.get("NEURICO_HITL_URL"):
+                    from core.hitl_run_control import record_local_cleanup_failure
+
+                    record_local_cleanup_failure(work_dir, process.pid, error)
+                raise
             if writer is not None:
                 writer.join(timeout=5)
             reader.join(timeout=5)
@@ -448,7 +455,7 @@ def run_prebuilt_cli_agent(
             and not timed_out
             and not stopped
             and not cancelled
-            and not background_processes_terminated
+            and (defer_provider_failure_to_runtime or not background_processes_terminated)
         )
         if (
             provider_process_failed
@@ -523,31 +530,24 @@ def _kill_process_group(process: subprocess.Popen) -> None:
 
 
 def _terminate_lingering_process_group(process_group_id: int) -> bool:
-    """Stop children left behind by a clean provider parent exit."""
-    try:
-        os.killpg(process_group_id, 0)
-    except ProcessLookupError:
+    """Return True only after verifying that lingering children are gone."""
+    from core.hitl_run_control import local_group_exists
+
+    if not local_group_exists(process_group_id):
         return False
-    except OSError:
-        return False
-    try:
-        os.killpg(process_group_id, signal.SIGTERM)
-    except OSError:
-        return False
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(process_group_id, 0)
+            os.killpg(process_group_id, sig)
         except ProcessLookupError:
             return True
-        except OSError:
+        deadline = time.monotonic() + 2
+        while local_group_exists(process_group_id):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
             return True
-        time.sleep(0.05)
-    try:
-        os.killpg(process_group_id, signal.SIGKILL)
-    except OSError:
-        pass
-    return True
+    raise TimeoutError(f"Process group {process_group_id} still exists after SIGKILL")
 
 
 def run_resource_finder(

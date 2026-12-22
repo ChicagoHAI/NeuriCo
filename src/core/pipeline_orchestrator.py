@@ -102,6 +102,7 @@ from core.hitl_run_control import (
     HitlInitialScoringRepairControl,
     HitlRollbackControl,
     HitlRunStopRequested,
+    LocalCleanupPending,
 )
 from core.hitl_mode import HitlMode, normalize_hitl_mode
 from core.hitl_planning_mode import (
@@ -3533,6 +3534,8 @@ class ResearchPipelineOrchestrator:
                 planning_meeting_factory=planning_meeting_factory,
             )
 
+        except LocalCleanupPending:
+            raise
         except HitlRunStopRequested:
             try:
                 restore_failed_hitl_state()
