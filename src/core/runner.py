@@ -176,6 +176,7 @@ def _with_hitl_workspace_run_ownership(method):
     def owned_run(self, *args, **kwargs):
         arguments = method_signature.bind(self, *args, **kwargs)
         arguments.apply_defaults()
+        resources = arguments.arguments["scorer_resources"]
         hitl_interface = (
             arguments.arguments["hitl_research"]
             or arguments.arguments["hitl_autoresearch"]
@@ -183,7 +184,13 @@ def _with_hitl_workspace_run_ownership(method):
             or arguments.arguments["hitl_construct_baseline"]
         )
         if not hitl_interface:
+            if resources is not None:
+                raise ValueError("Scoring resources require managed HITL with native Slurm.")
             return method(self, *args, **kwargs)
+        if resources is not None:
+            from core.slurm_resources import ScorerResources
+
+            resources = ScorerResources.parse(resources).to_dict()
 
         idea_id = str(arguments.arguments["idea_id"])
         expected_work_dir = self._hitl_workspace_for_run_ownership(
@@ -238,6 +245,8 @@ def _with_hitl_workspace_run_ownership(method):
                     "workflow": workflow,
                     "hitl_mode": hitl_mode.value,
                     "provider": str(arguments.arguments["provider"]),
+                    "compute_backend": arguments.arguments["compute_backend"],
+                    "scorer_resources": resources,
                 },
                 install_control=not bool(arguments.arguments["hitl_research"]),
             )
@@ -248,7 +257,8 @@ def _with_hitl_workspace_run_ownership(method):
             backend = managed_backend(work_dir, arguments.arguments["compute_backend"])
             arguments.arguments["compute_backend"] = backend
             service = stack.enter_context(managed_compute(
-                work_dir, control.request_id if control else uuid4().hex, backend
+                work_dir, control.request_id if control else uuid4().hex, backend,
+                scorer_resources=resources,
             ))
             if baseline_construction:
                 from core.hitl_autoresearch import (
@@ -484,6 +494,7 @@ class ResearchRunner:
         time_limit_seconds: Optional[int] = None,
         workspace_mode: Optional[str] = None,
         _hitl_host_scope: Optional[ExitStack] = None,
+        scorer_resources: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Execute research for a given idea.
@@ -2340,6 +2351,10 @@ def main():
         "Applies to every agent stage; default: the provider CLI's own default.",
     )
     parser.add_argument(
+        "--scorer-resources", type=Path, metavar="FILE",
+        help="JSON resource settings for managed native Slurm scoring jobs",
+    )
+    parser.add_argument(
         "--compute-backend",
         default=None,
         choices=["local", "dsi-slurm", "dsi-slurm-native", "modal"],
@@ -2606,6 +2621,19 @@ def main():
     ]
     if len(autoresearch_modes) > 1:
         parser.error("Choose at most one AutoResearch entry mode: " + ", ".join(autoresearch_modes))
+    scorer_resources = None
+    if args.scorer_resources is not None:
+        import json
+        from core.slurm_resources import ScorerResources
+
+        if (args.comment_mode or args.compute_backend not in (None, "dsi-slurm-native")
+                or not (args.hitl_research or args.hitl_autoresearch or args.hitl_continue_autoresearch)):
+            parser.error("--scorer-resources requires managed HITL with native Slurm.")
+        try:
+            data = json.loads(args.scorer_resources.read_text(encoding="utf-8"))
+            scorer_resources = ScorerResources.parse(data).to_dict()
+        except (ValueError, OSError) as exc:
+            parser.error(f"Invalid --scorer-resources file: {exc}")
     if args.focused_autoresearch and not (
         args.hitl_research or args.hitl_autoresearch
     ):
@@ -2691,6 +2719,7 @@ def main():
             hitl_bootstrap_autoresearch_baseline=args.hitl_bootstrap_autoresearch_baseline,
             proposer_timeout=args.proposer_timeout,
             compute_backend=args.compute_backend,
+            scorer_resources=scorer_resources,
             hitl_research=args.hitl_research,
             hitl_autoresearch=args.hitl_autoresearch,
             hitl_continue_autoresearch=args.hitl_continue_autoresearch,

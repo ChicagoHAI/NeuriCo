@@ -152,10 +152,16 @@ class HitlRunController:
             style = str(payload.get("paper_style", "auto")).strip().lower()
             if style not in {"auto", "neurips", "icml", "acl"}:
                 raise ValueError("Choose a supported paper style.")
-        from core.native_slurm import managed_backend
+        from core.native_slurm import NATIVE, managed_backend
+        from core.slurm_resources import ScorerResources
 
         hitl_mode = normalize_hitl_mode(payload.get("hitl_mode")).value
         backend = managed_backend(self.work_dir, payload.get("compute_backend"))
+        resources = None
+        if backend == NATIVE:
+            resources = ScorerResources.parse(payload.get("scorer_resources"))
+        elif "scorer_resources" in payload:
+            raise ValueError("Scoring resources require native Slurm.")
         proposal_mode_config = require_managed_autoresearch_proposal_mode(
             normalize_proposal_mode_config(
                 payload.get("proposal_mode"),
@@ -258,7 +264,9 @@ class HitlRunController:
             request_id = uuid.uuid4().hex
             request = {
                 "version": (
-                    8
+                    9
+                    if resources
+                    else 8
                     if backend != "local"
                     else 7
                     if planning_mode_config.mode == COLLABORATIVE_PLANNING_MODE
@@ -283,6 +291,8 @@ class HitlRunController:
                 "interface": self.interface,
                 "created_at": utc_now(),
             }
+            if resources:
+                request["scorer_resources"] = resources.to_dict()
             if proposal_mode_config.mode == INDEPENDENT_RANKED_PROPOSAL_MODE:
                 request["proposer_count"] = proposal_mode_config.proposer_count
                 request["reviewer_count"] = proposal_mode_config.reviewer_count

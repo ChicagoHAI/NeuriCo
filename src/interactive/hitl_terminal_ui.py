@@ -412,6 +412,8 @@ class HitlTerminalUI:
                 lines.append(f"  Budget remaining: {budget}")
         if live.get("compute_backend") == "dsi-slurm-native":
             lines.append("  Compute: Native Slurm")
+            if live.get("scorer_summary"):
+                lines.append(f"  Scoring: {terminal_safe_text(live['scorer_summary'])}")
             for job_id, state in live.get("slurm_jobs", {}).items():
                 lines.append(f"  Job {terminal_safe_text(job_id)}: {terminal_safe_text(state)}")
         if live.get("proposal_mode") == "independent_ranked":

@@ -1050,6 +1050,9 @@ class HitlTerminalChannel(UserChannel):
                 default_compute, {"local", "dsi-slurm-native"},
                 "Choose local or dsi-slurm-native.", cancellable=True,
             )
+            scoring = {}
+            if compute_backend == "dsi-slurm-native":
+                scoring["scorer_resources"] = self._read_scorer_resources(status)
             proposal_mode = SINGLE_PROPOSAL_MODE
             proposer_count = None
             reviewer_count = None
@@ -1189,6 +1192,7 @@ class HitlTerminalChannel(UserChannel):
                     "workflow": workflow,
                     "hitl_mode": hitl_mode,
                     "compute_backend": compute_backend,
+                    **scoring,
                     "write_paper": write_paper,
                     "paper_style": paper_style,
                     "github": github,
@@ -1261,6 +1265,54 @@ class HitlTerminalChannel(UserChannel):
             ),
         )
         return dict(result)
+
+    def _read_scorer_resources(self, status: Dict[str, Any]) -> Dict[str, Any]:
+        from core.slurm_resources import ScorerResources, resource_value
+
+        self._write_block(self._ui.section("Scoring resources"))
+        self._write_block(self._ui.system(
+            "For each scoring job only. Press Enter to keep a value or - to clear an optional field."
+        ))
+        if status.get("scorer_resources_error"):
+            self._write_block(self._ui.system(status["scorer_resources_error"], tone="error"))
+            if not self._read_yes_no("Replace invalid scoring settings? [y/N]: ",
+                                     default=False, cancellable=True):
+                raise _HitlPromptCancelled
+        values = dict(status.get("scorer_resources") or ScorerResources().to_dict())
+
+        def read(key: str, label: str, *, optional: bool = False) -> None:
+            default = values[key]
+            shown = default if default is not None else ("any" if key == "gpu_type" else "none")
+            while True:
+                raw = self._read_setting(f"{label} [{shown}]: ", "" if default is None else str(default),
+                                         cancellable=True)
+                if optional and raw == "-":
+                    raw = ""
+                try:
+                    if key in ("gpu_count", "cpus"):
+                        raw = int(raw) if raw.isdecimal() else None
+                    values[key] = resource_value(key, raw)
+                    return
+                except ValueError as exc:
+                    self._write_block(self._ui.system(str(exc), tone="error"))
+
+        read("partition", "Partition")
+        read("gpu_count", "GPU count")
+        if values["gpu_count"]:
+            read("gpu_type", "GPU type", optional=True)
+        else:
+            values["gpu_type"] = None
+        read("cpus", "CPUs")
+        read("memory", "Host memory")
+        read("time", "Time per scoring job (HH:MM:SS or D-HH:MM:SS)")
+        advanced = {"account": "Account", "qos": "QoS", "constraint": "Constraint", "exclude": "Exclude"}
+        saved = ", ".join(f"{label}={values[key]}" for key, label in advanced.items() if values[key])
+        if saved:
+            self._write_block(self._ui.system(saved))
+        if self._read_yes_no("Edit advanced scoring options? [y/N]: ", default=False, cancellable=True):
+            for key, label in advanced.items():
+                read(key, label, optional=True)
+        return ScorerResources.parse(values).to_dict()
 
     def _read_setting(
         self,

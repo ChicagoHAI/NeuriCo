@@ -55,19 +55,51 @@ NeuriCo requires `sbatch`, `scontrol`, `squeue`, `sacct` and `scancel` on the
 controller. Jobs must support held submission, release and accounting. There
 is no SSH transfer or local fallback. Worker scripts select resources with
 `#SBATCH`. Managed scoring runs in its own batch job from the private scorer
-worktree. Its defaults are the general partition, one GPU, eight CPUs, 32 GB
-of memory and ten minutes when the managed scorer timeout is unset. To use
-a CPU-only profile, set the following before launching the interface, adjusting
-the partition and time for your site.
+worktree.
 
-```bash
-export NEURICO_DSI_SCORER_ARGS="--partition=general --cpus-per-task=4 --mem=8G --time=00:20:00"
+### Scoring resources
+
+In the browser, selecting **Native Slurm** opens **Scoring resources**.
+In terminal `/run`, select `dsi-slurm-native` and press Enter at each prompt
+to keep the displayed value. Use `-` to clear an optional terminal setting
+or `/cancel` to leave setup. These choices apply to the sealed scorer only.
+
+| Setting | First interactive launch | How to choose |
+| --- | --- | --- |
+| Partition | `general` | Enter a partition available to your account. |
+| GPU count | 1 | Enter 0 for CPU-only scoring. |
+| GPU type | Any | Leave blank for any GPU, or enter a site type such as `a100`. Two of that type request `--gres=gpu:a100:2`. |
+| CPUs | 8 | CPUs per task. |
+| Host memory | `32G` | Positive whole number with K, M, G or T. |
+| Time per job | `01:00:00` | Use HH:MM:SS or D-HH:MM:SS. Queue time counts toward the overall AutoResearch budget. |
+| Advanced options | Empty | Account, QoS, constraint and excluded nodes are optional. |
+
+The runtime saves the accepted settings in `.neurico/hitl/control/scorer_resources.json`
+after checking access to Slurm. Continuing a workspace shows its previous
+values, including after a switch to local compute. Changing settings affects
+new scoring submissions. Cached scores remain valid and workers cannot change
+the active selection through their tools.
+
+For scripted managed launches, pass `--scorer-resources FILE` with a JSON
+object. For example, save the following CPU-only configuration as `cpu.json`.
+
+```json
+{"partition":"general","gpu_count":0,"cpus":4,"memory":"8G","time":"00:20:00"}
 ```
 
-Use `--option=value` for partition, account, qos, gres, cpus-per-task, mem,
-constraint, exclude or time. This variable replaces the resource defaults.
-Queue time counts toward a managed run budget. The runtime passes a limited
-environment to jobs. Configure dependencies explicitly in the shared environment.
+```bash
+uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli \
+  --compute-backend dsi-slurm-native --scorer-resources cpu.json
+```
+
+Optional JSON keys are `gpu_type`, `account`, `qos`, `constraint` and `exclude`.
+An explicit selection overrides saved settings. Managed launches without either
+use the earlier `NEURICO_DSI_SCORER_ARGS` fallback and its ten-minute limit
+when no other timeout is set. Users migrating from that variable should enter
+their settings in the interface once. The runtime passes a limited environment
+to jobs. Configure dependencies explicitly in the shared environment.
+
+### Experiment jobs
 
 During authorized execution, `hitl-slurm list` returns all active experiments
 in the `active` array. `hitl-slurm list --all` also returns every inactive

@@ -27,6 +27,7 @@ from core.hitl_run_control import (
     require_local_cleanup,
 )
 from core.hitl_util import atomic_write_json, utc_now
+from core.slurm_resources import ScorerResources
 
 NATIVE = "dsi-slurm-native"
 WORKER_INSTRUCTIONS = """Managed native Slurm (shared filesystem)
@@ -113,6 +114,7 @@ class NativeSlurm:
         self.jobs = {}
         self.cluster = ""
         self.accounting_since = {}
+        self.scorer_options: tuple[str, ...] = ()
 
     def abort(self, error):
         """Wake blocked workers without turning a scheduler outage into a score."""
@@ -437,15 +439,12 @@ class NativeSlurm:
             raise SlurmError("Unexpected symlink in Slurm scorer path")
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text("#!/bin/bash\nexec " + shlex.join(cmd) + "\n")
-        options = shlex.split(os.environ.get("NEURICO_DSI_SCORER_ARGS",
-                               "--partition=general --gres=gpu:1 --cpus-per-task=8 --mem=32G"))
-        if any(not re.fullmatch(r"--(partition|gres|cpus-per-task|mem|account|qos|constraint|time|exclude)=\S+", opt)
-               for opt in options):
-            raise SlurmError("Invalid NEURICO_DSI_SCORER_ARGS. Use --resource=value options.")
+        options = self.scorer_options
         if not any(opt.startswith("--time=") for opt in options):
-            options.append(f"--time={max(1, ((timeout or 600) + 59) // 60)}")
+            options += (f"--time={max(1, ((timeout or 600) + 59) // 60)}",)
         try:
-            job = self.submit("scorer", script, key=key, stage="scorer", cwd=cwd, resources=options)
+            job = self.submit("scorer", script, key=key, stage="scorer", cwd=cwd,
+                              resources=options, metadata={"resources": list(options)})
             while not job["done"]:
                 if hitl_run_stop_requested():
                     return {"stopped": True, "return_code": None}
@@ -481,8 +480,18 @@ def check_scoring_interruption(work_dir):
         raise_if_hitl_run_stop_requested()
 
 
+def _legacy_scorer_options() -> tuple[str, ...]:
+    """Compatibility for launches without a structured or saved selection."""
+    options = shlex.split(os.environ.get("NEURICO_DSI_SCORER_ARGS",
+                          "--partition=general --gres=gpu:1 --cpus-per-task=8 --mem=32G"))
+    if any(not re.fullmatch(r"--(partition|gres|cpus-per-task|mem|account|qos|constraint|time|exclude)=\S+", opt)
+           for opt in options):
+        raise SlurmError("Invalid NEURICO_DSI_SCORER_ARGS. Use --resource=value options.")
+    return tuple(options)
+
+
 @contextmanager
-def managed_compute(work_dir, launch_id, backend):
+def managed_compute(work_dir, launch_id, backend, *, scorer_resources=None):
     """Keep ownership through all worker and scoring threads under the run lease."""
     root = Path(work_dir).resolve()
     service = NativeSlurm(root, launch_id)
@@ -496,10 +505,15 @@ def managed_compute(work_dir, launch_id, backend):
                 or state.stage_planning_discussion_attachment()):
             raise SlurmError("Finish the pending HITL work with its original compute backend first.")
     if backend != NATIVE:
+        if scorer_resources is not None:
+            raise ValueError("Scoring resources require native Slurm.")
         if previous == NATIVE:
             atomic_write_json(hitl_run_control_dir(root) / "compute.json", {"backend": backend})
         yield None
         return
+    selection = (ScorerResources.parse(scorer_resources) if scorer_resources is not None
+                 else ScorerResources.load(root))
+    service.scorer_options = selection.arguments() if selection else _legacy_scorer_options()
     for binary in ("sbatch", "scontrol", "squeue", "scancel", "sacct"):
         if not shutil.which(binary):
             raise SlurmError(f"Native Slurm requires {binary} on the controller host")
@@ -508,6 +522,8 @@ def managed_compute(work_dir, launch_id, backend):
     # Check controller access before launching a provider or modifying research files.
     service.check_workspace()
     service._publish()
+    if scorer_resources is not None:
+        selection.save(root)
     _SERVICES[root] = service
     try:
         yield service

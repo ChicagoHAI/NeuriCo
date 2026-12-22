@@ -331,6 +331,10 @@ when you want one complete pass without iterative improvement.
 
 Do not wrap the whole NeuriCo run in one `sbatch` job. The controller is
 lightweight and runs on a [DSI session node](https://cluster-policy.ds.uchicago.edu/using-the-cluster/login-nodes/).
+For managed Auto and Full HITL, choose Native Slurm in the browser or terminal
+`/run` and configure [scoring resources](docs/HITL_AUTORESEARCH.md#scoring-resources)
+for the runtime's private batch jobs.
+
 In the standalone workflow, the agent submits each experiment as
 its own `sbatch` job, and the sealed scorer runs in a separate `srun` job, so
 no single job has to last for the whole run.
@@ -361,7 +365,7 @@ no single job has to last for the whole run.
      --continue-autoresearch --continue-recover --autoresearch-iterations N
    ```
 
-Scorer job resources default to one GPU, 8 CPUs, and 32 GB of memory. Override
+Standalone scorer jobs default to one GPU, 8 CPUs, and 32 GB of memory. Override
 them with `NEURICO_DSI_SCORER_SRUN_ARGS`. See
 [docs/AUTORESEARCH.md](docs/AUTORESEARCH.md#long-runs-on-the-dsi-cluster) for
 details.
@@ -434,6 +438,7 @@ to AutoResearch.
 | `--proposer-timeout SECONDS` | `900` | Set proposal-generation timeout |
 | `--rule-maker-timeout SECONDS` | `1800` | Set scoring-contract construction timeout |
 | `--scorer-timeout SECONDS` | `600` | Set scoring timeout |
+| `--scorer-resources FILE` | Saved settings if present | Supply [managed native Slurm scoring resources](docs/HITL_AUTORESEARCH.md#scoring-resources) as JSON |
 | `--manifest-trimmer-timeout SECONDS` | `300` | Set bootstrap manifest-trimmer timeout |
 | `--bootstrap-rule-maker` | off | Retrofit scoring without creating AutoResearch continuation state |
 

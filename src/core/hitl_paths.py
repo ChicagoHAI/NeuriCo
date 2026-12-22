@@ -34,6 +34,10 @@ def hitl_run_control_dir(work_dir: Path) -> Path:
     return hitl_state_dir(work_dir) / "control"
 
 
+def hitl_scorer_resources_path(work_dir: Path) -> Path:
+    return hitl_run_control_dir(work_dir) / "scorer_resources.json"
+
+
 def hitl_run_budget_path(work_dir: Path) -> Path:
     return hitl_run_control_dir(work_dir) / "budget.json"
 

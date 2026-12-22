@@ -37,3 +37,11 @@
 @media(max-width:740px){.status-mode{display:none}}
 
 .run-budget{flex-shrink:0;white-space:nowrap;color:var(--muted);font:12px var(--mono);font-variant-numeric:tabular-nums}
+
+.run-scoring{border-bottom:1px solid var(--line);padding-bottom:12px}
+.run-scoring>p{margin:0;color:var(--muted);font-size:12px}
+.run-scoring .run-counts{gap:8px 12px}
+.run-scoring details{margin-top:10px}
+.run-scoring summary{cursor:pointer;color:var(--mint)}
+.run-scoring input:disabled{opacity:.45}
+.run-panel .notice{color:var(--coral);overflow-wrap:anywhere}

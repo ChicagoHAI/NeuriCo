@@ -26,6 +26,7 @@ from core.idea_manager import IdeaManager
 from core.pipeline_orchestrator import PipelineState
 from core.scorer import run_scorer
 from core.scoring_seal import seal_scoring_files
+from core.slurm_resources import ScorerResources
 
 
 @pytest.mark.parametrize("interface", ["cli", "web"])
@@ -46,6 +47,12 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focu
                                  host=object(), interface=interface)
     for mode in ("fresh", "continue"):
         options = dict(provider="codex", workflow=workflow, hitl_mode=policy, iterations=3)
+        resources = ScorerResources(gpu_type="a100", gpu_count=2 if mode == "fresh" else 1)
+        options["scorer_resources"] = resources.to_dict()
+        if workflow == "autoresearch" and focused:
+            options.update(proposal_mode="collaborative", participant_count=4, discussion_rounds=2,
+                           planning_mode="collaborative", planning_participant_count=3,
+                           planning_discussion_rounds=2)
         if mode == "fresh":
             options.update(compute_backend=slurm.NATIVE, focused_autoresearch=focused)
         else:
@@ -62,7 +69,10 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focu
         response = launcher.launch(options)
         assert response["mode"] == mode
         request, = hitl_launch_requests_dir(tmp_path).glob("request.*.json")
-        assert worker._load_request(request)["version"] == 8
+        data = worker._load_request(request)
+        assert data["version"] == 9 and data["scorer_resources"] == resources.to_dict()
+        if workflow == "autoresearch" and focused:
+            assert data["planning_mode"] == data["proposal_mode"] == "collaborative"
         runner = Mock()
         runner.run_research.return_value = {"success": True}
         with (patch.object(worker, "ResearchRunner", return_value=runner),
@@ -76,6 +86,7 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focu
             field = "hitl_autoresearch" if mode == "fresh" else "hitl_continue_autoresearch"
         assert args["hitl_mode"] == policy and args[field] == interface
         assert args["compute_backend"] == slurm.NATIVE
+        assert args["scorer_resources"] == resources.to_dict()
         assert args["focused_autoresearch"] is focused
 
 
@@ -334,7 +345,7 @@ def test_reused_id_never_cancelled(tmp_path, scheduler):
 
 
 @pytest.mark.parametrize("state", ["COMPLETED", "FAILED"])
-def test_real_isolated_scoring_dispatch(tmp_path, scheduler, state):
+def test_real_isolated_scoring_dispatch(tmp_path, scheduler, state, monkeypatch):
     from core.hitl_scoring_workspace import HitlScoringWorkspaceError
 
     scheduler.score_state = state
@@ -351,7 +362,9 @@ def test_real_isolated_scoring_dispatch(tmp_path, scheduler, state):
         return run_isolated_scorer(work_dir=tmp_path, source_sha=sha, sealed_dir=sealed,
             scorer=lambda cwd: run_scorer(cwd, timeout=None, idea={}))
 
-    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE):
+    resources = ScorerResources(gpu_type="a100", gpu_count=2, account="science", time="02:00:00")
+    monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--partition=wrong --time=10")
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE, scorer_resources=resources.to_dict()):
         if state == "COMPLETED":
             assert score()["results"] == {"score": 0.75}
         else:
@@ -360,6 +373,10 @@ def test_real_isolated_scoring_dispatch(tmp_path, scheduler, state):
             assert not (scoring / "results.json").exists()
     record = json.loads((scheduler.history["100"] / "job.json").read_text())
     assert record["state"] == state and record["done"]
+    assert record["metadata"]["resources"] == list(resources.arguments())
+    batch, = [call for call in scheduler.calls if call[0] == "sbatch"]
+    assert batch[-len(resources.arguments())-1:-1] == list(resources.arguments())
+    assert sum(arg.startswith("--time=") for arg in batch) == 1
     assert not Path(record["cwd"]).exists()
 
 
@@ -392,17 +409,22 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, mo
     def verify(*args, **kwargs):
         assert not scheduler.live
         assert slurm.service_for(tmp_path).interrupted == ["100"]
+        assert slurm.service_for(tmp_path).scorer_options == resources.arguments()
         raise ReachedRecovery
 
     check = Mock(side_effect=verify)
     monkeypatch.setattr(boundary, check)
+    resources = ScorerResources(gpu_count=0, cpus=3)
+    run_args = {entry: "cli", "scorer_resources": resources.to_dict()}
     scheduler.offline = True
     with pytest.raises(slurm.SlurmError, match="cleanup pending"):
-        runner.run_research("idea", hitl_mode=mode, **{entry: "cli"})
+        runner.run_research("idea", hitl_mode=mode, **run_args)
+    assert ScorerResources.load(tmp_path) is None
     check.assert_not_called()
     scheduler.offline = False
     with pytest.raises(ReachedRecovery):
-        runner.run_research("idea", hitl_mode=mode, **{entry: "cli"})
+        runner.run_research("idea", hitl_mode=mode, **run_args)
+    assert ScorerResources.load(tmp_path) == resources
     check.assert_called_once()
     assert slurm.service_for(tmp_path) is None
 
@@ -559,6 +581,7 @@ def test_terminal_baseline_compute(tmp_path, monkeypatch, mode):
     assert payload["operation"] == "construct_baseline"
     assert payload["hitl_mode"] == mode
     assert payload["compute_backend"] == slurm.NATIVE
+    assert payload["scorer_resources"] == ScorerResources().to_dict()
 
 
 def test_held_request_and_phase_lock_block_submission(tmp_path, scheduler, monkeypatch):
@@ -823,3 +846,69 @@ def test_old_records_cancelled_before_switch_to_local(tmp_path, scheduler, old_o
         assert recovered["done"]
         assert recovered["kind"] == ("scorer" if old_owner == "scorer" else "experiment")
         assert "owner" not in recovered
+
+
+def test_saved_resources_and_job_isolation(tmp_path, scheduler, monkeypatch):
+    from core.hitl_workspace_view import HitlWorkspaceView
+
+    view = HitlWorkspaceView(tmp_path)
+    assert view.interface_projection()["live"]["scorer_resources"] == ScorerResources().to_dict()
+    cpu = ScorerResources(gpu_count=0, partition="cpu", cpus=16, time="03:00:00")
+    gpu = ScorerResources(gpu_count=2, gpu_type="h100")
+    private = tmp_path.parent / (tmp_path.name + "-private")
+    (private / "scoring").mkdir(parents=True)
+    monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--bad-option=wrong")
+    with slurm.managed_compute(tmp_path, "one", slurm.NATIVE, scorer_resources=cpu.to_dict()) as service:
+        job = service.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
+        service.cancel(key=job["key"])
+        assert ScorerResources.load(tmp_path) == cpu
+        assert view.interface_projection()["live"]["scorer_resources"] == cpu.to_dict()
+        for _ in range(2):
+            assert service.score(private, ["python", "eval.py"], 60)["return_code"] == 0
+    with slurm.managed_compute(tmp_path, "two", "local"):
+        assert ScorerResources.load(tmp_path) == cpu
+    with slurm.managed_compute(tmp_path, "three", slurm.NATIVE) as service:
+        assert service.scorer_options == cpu.arguments()
+        assert service.score(private, ["python", "eval.py"], None)["return_code"] == 0
+    scheduler.offline = True
+    with pytest.raises(slurm.SlurmError):
+        with slurm.managed_compute(tmp_path, "bad", slurm.NATIVE, scorer_resources=gpu.to_dict()):
+            pytest.fail("preflight must fail")
+    scheduler.offline = False
+    assert ScorerResources.load(tmp_path) == cpu
+    with slurm.managed_compute(tmp_path, "four", slurm.NATIVE, scorer_resources=gpu.to_dict()) as service:
+        assert service.score(private, ["python", "eval.py"], None)["return_code"] == 0
+    assert view.interface_projection()["live"]["scorer_resources"] == gpu.to_dict()
+    experiment, *scorers = [argv for argv in scheduler.calls if argv[0] == "sbatch"]
+    assert not set(cpu.arguments()).intersection(experiment)
+    assert len(scorers) == 4
+    for argv in scorers[:3]:
+        assert not any(a.startswith("--gres=") for a in argv)
+        assert argv[-5:-1] == list(cpu.arguments())
+    assert "--gres=gpu:h100:2" in scorers[3]
+
+
+def test_legacy_resource_environment_is_frozen_at_launch(tmp_path, scheduler, monkeypatch):
+    monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--partition=legacy --cpus-per-task=5")
+    with slurm.managed_compute(tmp_path, "launch", slurm.NATIVE) as service:
+        monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--partition=changed")
+        assert service.scorer_options == ("--partition=legacy", "--cpus-per-task=5")
+    assert ScorerResources.load(tmp_path) is None
+
+
+def test_corrupt_preferences_can_be_replaced(tmp_path, scheduler):
+    from core.hitl_paths import hitl_scorer_resources_path
+    from core.hitl_workspace_view import HitlWorkspaceView
+
+    path = hitl_scorer_resources_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{")
+    view = HitlWorkspaceView(tmp_path)
+    with slurm.managed_compute(tmp_path, "local", "local"):
+        assert view.live_status()["scorer_resources_error"]
+    with pytest.raises(ValueError, match="saved scoring resources"):
+        with slurm.managed_compute(tmp_path, "native", slurm.NATIVE):
+            pytest.fail("must not silently substitute defaults")
+    with slurm.managed_compute(tmp_path, "retry", slurm.NATIVE,
+                               scorer_resources=ScorerResources().to_dict()):
+        assert not view.live_status()["scorer_resources_error"]
