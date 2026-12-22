@@ -636,7 +636,9 @@ Location: {run_dir}
             usepackage_line = f"\\usepackage{{{package_name}}}"
 
         # Resolve provider-specific skill path
-        skill_path = f"{provider_skill_root(provider)}/paper-writer/SKILL.md"
+        skill_root = provider_skill_root(provider)
+        skill_path = f"{skill_root}/paper-writer/SKILL.md"
+        figures_skill_path = f"{skill_root}/scientific-figures/SKILL.md"
 
         # Prepare variables
         variables = {
@@ -651,6 +653,7 @@ Location: {run_dir}
             'lit_review_content': lit_review_content,
             'author_line': author_line,
             'skill_path': skill_path,
+            'figures_skill_path': figures_skill_path,
         }
 
         return self.render_template(template, variables)

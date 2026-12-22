@@ -187,6 +187,38 @@ def _copy_paper_writing_templates(work_dir: Path):
         print(f"   Warning: Paper writing directory {paper_writing_src} not found")
 
 
+PAPER_WRITER_SKILLS = {
+    "paper-writer": ("SKILL.md",),
+    "scientific-figures": ("SKILL.md", "scripts/plot_figure.py", "schema/figure.schema.json"),
+}
+
+
+def _ensure_paper_writer_skills(work_dir: Path, provider: str):
+    """Install missing paper skills and refresh only NeuriCo-owned files."""
+    from core.agent_cli import provider_skill_root
+    from core.research_environment import read_workspace_mode
+    from core.workspace_skills import install_managed_skill, skill_renderer
+
+    root = provider_skill_root(provider)
+    skill_root = work_dir / root
+    if skill_root.parent.is_symlink() or skill_root.is_symlink():
+        print(f"   Skipped linked skills directory: {skill_root}")
+        return
+
+    source = Path(__file__).resolve().parents[2] / "templates" / "skills"
+    render = skill_renderer(read_workspace_mode(work_dir), root)
+    for name, files in PAPER_WRITER_SKILLS.items():
+        if (source / name).is_dir():
+            install_managed_skill(source / name, skill_root / name, render)
+        for filename in files:
+            path = skill_root / name / filename
+            if not path.is_file():
+                print(
+                    f"   Warning: Missing paper writer resource {path}. "
+                    "Check the workspace skill before using it."
+                )
+
+
 def run_paper_writer(
     work_dir: Path,
     provider: str = "claude",
@@ -232,6 +264,10 @@ def run_paper_writer(
 
     # Copy example papers for reference
     _copy_example_papers(work_dir)
+
+    # The prompt points at these skills; a workspace from an older NeuriCo
+    # version run through the standalone paper writer may not have them.
+    _ensure_paper_writer_skills(work_dir, provider)
 
     # Generate prompt
     prompt = generate_paper_writer_prompt(work_dir, style, provider=provider, domain=domain)

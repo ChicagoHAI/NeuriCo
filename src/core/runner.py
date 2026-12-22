@@ -46,7 +46,7 @@ from core.agent_cli import (
     build_agent_environment,
     check_scribe_provider,
     encode_agent_prompt,
-    provider_workspace_root,
+    provider_skill_root,
 )
 from core.security import sanitize_text
 from core.compute_backend import (
@@ -71,9 +71,8 @@ from core.research_environment import (
     configure_workspace_mode,
     read_workspace_mode,
     reject_ambiguous_root_venv,
-    render_research_environment_placeholders,
 )
-from core.workspace_skills import install_managed_skill, remove_managed_skill
+from core.workspace_skills import install_managed_skill, remove_managed_skill, skill_renderer
 from templates.prompt_generator import PromptGenerator
 from templates.research_agent_instructions import generate_instructions
 
@@ -1878,10 +1877,6 @@ https://github.com/ChicagoHAI/neurico
             work_dir: Working directory for research
         """
         skills_src = self.project_root / "templates" / "skills"
-        provider_skill_roots = [
-            provider_workspace_root(provider)
-            for provider in ("claude", "codex", "agy")
-        ]
         compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm"}
         backend_skill_names = {
             "local": set(),
@@ -1891,12 +1886,11 @@ https://github.com/ChicagoHAI/neurico
         selected_compute_skills = backend_skill_names[compute_backend]
         workspace_mode = read_workspace_mode(work_dir)
 
-        def render(text: str) -> str:
-            return render_research_environment_placeholders(text, workspace_mode)
-
         if skills_src.exists():
-            for provider_root in provider_skill_roots:
-                skills_dst = work_dir / provider_root / "skills"
+            for provider in ("claude", "codex", "agy"):
+                skill_root = provider_skill_root(provider)
+                render = skill_renderer(workspace_mode, skill_root)
+                skills_dst = work_dir / skill_root
                 if skills_dst.parent.is_symlink() or skills_dst.is_symlink():
                     print(f"   Skipped linked skills directory: {skills_dst}")
                     continue
@@ -1918,11 +1912,11 @@ https://github.com/ChicagoHAI/neurico
                         copied += 1
                     else:
                         skipped.append(skill_dir.name)
-                print(f"   Copied {copied} skills to {provider_root}/skills/")
+                print(f"   Copied {copied} skills to {skill_root}/")
                 if skipped:
                     print(
                         f"   Skipped {len(skipped)} existing skill folder(s) in "
-                        f"{provider_root}/skills/ not created by NeuriCo: "
+                        f"{skill_root}/ not created by NeuriCo: "
                         f"{', '.join(skipped)}"
                     )
 

@@ -25,6 +25,8 @@ import shutil
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Set
 
+from core.research_environment import WorkspaceMode, render_research_environment_placeholders
+
 MANAGED_SKILL_MARKER = ".neurico-managed-skill.json"
 _MARKER_OWNER = "neurico"
 
@@ -73,6 +75,15 @@ def _linked_path(base: Path, target: Path) -> bool:
         if current.is_symlink():
             return True
     return False
+
+
+def skill_renderer(workspace_mode: WorkspaceMode, skill_root: str) -> Callable[[str], str]:
+    """Resolve workspace paths before the installer records file hashes."""
+    def render(text: str) -> str:
+        text = render_research_environment_placeholders(text, workspace_mode)
+        return text.replace("{{ skill_root }}", skill_root)
+
+    return render
 
 
 def install_managed_skill(
