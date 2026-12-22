@@ -725,6 +725,7 @@ def test_autoresearch_upload_preserves_checkpoint_and_continuation(
     options = dict(write_paper=False, paper_style="default", autoresearch_iterations=0)
     fresh = runner.run_research(idea_id, autoresearch=True, **options)
     assert fresh["success"]
+    assert fresh["hf_dataset"]["status"] == "uploaded"
     checkpoint = fresh["autoresearch"]["current_best_sha"]
     assert readme.read_text() == "# My Study\n"
     assert remote.commit("main").hexsha == checkpoint
@@ -736,7 +737,8 @@ def test_autoresearch_upload_preserves_checkpoint_and_continuation(
 
     resumed = runner.run_research(idea_id, continue_autoresearch=True, **options)
     assert resumed["success"]
-    assert runner.hf_dataset_upload["status"] == "uploaded"
+    assert resumed["hf_dataset"]["status"] == "uploaded"
+    assert resumed["hf_dataset"]["url"] == url
     assert validate_continue_autoresearch_workspace(ws) == checkpoint
     assert not Repo(ws).is_dirty(untracked_files=True)
     assert remote.commit("main").hexsha == checkpoint
@@ -772,7 +774,7 @@ def test_hitl_bootstrap_upload_preserves_selected_checkpoint(tmp_path, monkeypat
         "idea_1", hitl_bootstrap_autoresearch_baseline=True, paper_style="default"
     )
     assert result["success"]
-    assert runner.hf_dataset_upload["status"] == "uploaded"
+    assert result["hf_dataset"]["status"] == "uploaded"
     assert readme.read_text() == "# Baseline\n"
     assert not checkpoints.repo.is_dirty(untracked_files=True)
     assert checkpoints.current_sha() == frontier.state()["selected_frontier_node_sha"] == checkpoint
@@ -954,6 +956,88 @@ def test_card_is_rechecked_before_upload(tmp_path):
 def _five_result_files(root: Path) -> None:
     for i in range(5):
         write(root / "results" / f"{i}.json")
+
+
+def test_managed_baseline_returns_partial_upload(tmp_path, monkeypatch):
+    ws = tmp_path / "study"
+    _five_result_files(ws)
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 2)
+    runner = make_runner(
+        tmp_path, api=FakeHfApi(fail_commit_at=2), metadata={"local_workspace": str(ws)}
+    )
+    runner.project_root = ROOT
+    monkeypatch.setattr(
+        "core.hitl_autoresearch.managed_baseline_construction_eligibility",
+        Mock(return_value={"available": True}),
+    )
+    node = SimpleNamespace(success=True, mode="baseline", current_best_sha="abc", reason="")
+    monkeypatch.setattr("core.hitl_autoresearch.construct_managed_baseline", Mock(return_value=node))
+
+    result = runner.run_research(
+        "idea_1", hitl_construct_baseline="cli", hitl_host=Mock(), paper_style="default"
+    )
+
+    assert result["success"]
+    assert result["construct_baseline"]["current_best_sha"] == "abc"
+    assert result["github_publication"] is None
+    upload = result["hf_dataset"]
+    assert upload["status"] == "partial"
+    assert upload["uploaded_files"] == 2 and upload["files"] == 5
+    assert upload["url"] == "https://huggingface.co/datasets/alice/idea_1"
+
+
+@pytest.mark.parametrize("status", ["failed", "skipped", None])
+def test_bootstrap_returns_upload_only_when_enabled(tmp_path, monkeypatch, status):
+    ws = tmp_path / "study"
+    ws.mkdir()
+    if status != "skipped":
+        write(ws / "results/metrics.json", "{}")
+    api = FakeHfApi(fail_commit=True) if status else None
+    runner = make_runner(tmp_path, api=api, metadata={"local_workspace": str(ws)})
+    runner.project_root = ROOT
+    runner._copy_workspace_resources = Mock()
+    monkeypatch.setattr(
+        "core.autoresearch.construct_bootstrap_initial_node", Mock(return_value={"success": True})
+    )
+
+    result = runner.run_research(
+        "idea_1", bootstrap_autoresearch_baseline=True, paper_style="default"
+    )
+
+    assert result["success"]
+    assert "github_publication" not in result
+    if status is None:
+        assert "hf_dataset" not in result
+    else:
+        assert result["hf_dataset"]["status"] == status
+
+
+def test_continuation_cli_summarizes_partial_upload(tmp_path, monkeypatch, capsys):
+    ws = tmp_path / "study"
+    _five_result_files(ws)
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 2)
+    runner = make_runner(
+        tmp_path, api=FakeHfApi(fail_commit_at=2), metadata={"local_workspace": str(ws)}
+    )
+    runner.project_root = ROOT
+    runner._copy_workspace_resources = Mock()
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(runner_module, "ResearchRunner", Mock(return_value=runner))
+    monkeypatch.setattr(
+        "core.autoresearch.continue_from_current_best", Mock(return_value={"success": True})
+    )
+    monkeypatch.setattr(
+        sys, "argv",
+        ["runner.py", "idea_1", "--no-github", "--hf-dataset",
+         "--continue-autoresearch", "--no-write-paper"],
+    )
+
+    runner_module.main()
+
+    assert (
+        "Hugging Face dataset (incomplete): https://huggingface.co/datasets/alice/idea_1 "
+        "(2 of 5 files uploaded)"
+    ) in capsys.readouterr().out
 
 
 def test_second_batch_failure_reports_partial_upload(tmp_path, monkeypatch):

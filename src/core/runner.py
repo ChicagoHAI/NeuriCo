@@ -509,6 +509,7 @@ class ResearchRunner:
             - work_dir: Path where research was conducted
             - github_url: GitHub repo URL (if GitHub enabled)
             - success: Boolean indicating if execution succeeded
+            - hf_dataset: Upload outcome when Hugging Face publication was attempted
 
         Raises:
             ValueError: If idea not found or invalid
@@ -1141,13 +1142,10 @@ class ResearchRunner:
                     publish_github=not hitl_stop_requested,
                 )
 
-            return {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "construct_baseline": baseline_result,
-                "github_publication": github_publication,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["construct_baseline"] = baseline_result
+            result["github_publication"] = github_publication
+            return result
 
         if continue_autoresearch:
             success = False
@@ -1226,12 +1224,8 @@ class ResearchRunner:
                     publish_github=not hitl_stop_requested,
                 )
 
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "autoresearch": pipeline_result.get("autoresearch"),
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["autoresearch"] = pipeline_result.get("autoresearch")
             if hitl:
                 result["github_publication"] = github_publication
             return result
@@ -1290,12 +1284,8 @@ class ResearchRunner:
                     update_readme=False,
                 )
 
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "bootstrap_autoresearch_baseline": baseline_result,
-            }
+            result = self._research_result(work_dir, github_url, success)
+            result["bootstrap_autoresearch_baseline"] = baseline_result
             if hitl:
                 result["github_publication"] = github_publication
             return result
@@ -1503,14 +1493,8 @@ class ResearchRunner:
                 )
 
             # Return result info
-            result = {
-                "work_dir": work_dir,
-                "github_url": github_url,
-                "success": success,
-                "pipeline_result": pipeline_result,
-            }
-            if getattr(self, "hf_dataset_upload", None) is not None:
-                result["hf_dataset"] = self.hf_dataset_upload
+            result = self._research_result(work_dir, github_url, success)
+            result["pipeline_result"] = pipeline_result
             if hitl:
                 result["github_publication"] = github_publication
             if "autoresearch_initial_node" in pipeline_result:
@@ -1683,10 +1667,16 @@ https://github.com/ChicagoHAI/neurico
             if github_url:
                 print(f"   GitHub: {github_url}")
 
-        # Return result info
+        return self._research_result(work_dir, github_url, success)
+
+    def _research_result(
+        self, work_dir: Path, github_url: Optional[str], success: bool
+    ) -> Dict[str, Any]:
+        """Return the fields shared by all research modes after publication."""
         result = {"work_dir": work_dir, "github_url": github_url, "success": success}
-        if getattr(self, "hf_dataset_upload", None) is not None:
-            result["hf_dataset"] = self.hf_dataset_upload
+        upload = getattr(self, "hf_dataset_upload", None)
+        if upload is not None:
+            result["hf_dataset"] = upload
         return result
 
     def run_comment_mode(
