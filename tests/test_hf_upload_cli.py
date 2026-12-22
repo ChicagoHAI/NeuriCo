@@ -20,6 +20,7 @@ from test_huggingface_manager import (  # noqa: E402
     FakeHfApi,
     FakeIdeaManager,
     init_repo,
+    make_runner,
     write,
 )
 
@@ -199,6 +200,85 @@ def test_hf_upload_partial_failure_reports_url_and_count(finished, monkeypatch, 
     assert "https://huggingface.co/datasets/alice/study-ab12-claude" in err
     assert "1 of 2 files" in err
     assert "may be incomplete" in err
+
+
+@pytest.mark.parametrize("use_github", [False, True])
+@pytest.mark.parametrize(
+    "recorded, origin, expected",
+    [
+        ({"github_repo_name": "from-name", "github_repo_url": "https://github.com/O/from-url"},
+         "from-origin", "from-name"),
+        ({"github_repo_name": "name-only"}, None, "name-only"),
+        ({"github_repo_url": "https://github.com/O/from-url.git"}, "from-origin", "from-url"),
+        ({"github_repo_url": "invalid"}, "from-origin", "from-origin"),
+        ({}, "from-origin", "from-origin"),
+        ({}, None, "idea_1"),
+    ],
+)
+def test_runner_and_cli_choose_same_dataset(finished, tmp_path, use_github, recorded, origin, expected):
+    ws, _ = finished
+    if origin:
+        init_repo(ws, f"git@github.com:O/{origin}.git")
+    metadata = {**recorded, "local_workspace": str(ws)}
+    api = FakeHfApi()
+    runner = make_runner(tmp_path, api=api, metadata=metadata, use_github=use_github)
+    if use_github:
+        runner.github_manager.github.get_repo.return_value.private = True
+    url = f"https://github.com/O/{origin}" if use_github and origin else None
+
+    runner._publish_hf_dataset("idea_1", ws, url, "Study")
+    assert hf_upload.main(["idea_1"], api=api, idea_manager=runner.idea_manager) == 0
+    assert api.created == [(f"alice/{expected}", True)] * 2
+
+
+@pytest.mark.parametrize("org", [None, "ChicagoHAI"])
+def test_runner_partial_upload_retry_preserves_destination(finished, monkeypatch, capsys, org):
+    ws, ideas = finished
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 1)
+    write(ws / "results/more.json", "{}")
+    api = FakeHfApi(fail_commit_at=2)
+    runner = make_runner(ws.parent, api=api, collection="Research runs")
+    runner.idea_manager = ideas
+    runner.hf_manager = hf.HuggingFaceManager(api=api, org_name=org)
+
+    upload = runner._publish_hf_dataset("idea_1", ws, None, "Study")
+    repo_id = f"{org or 'alice'}/study-ab12-claude"
+    assert upload["status"] == "partial"
+    assert upload["repo_id"] == repo_id
+    retry = shlex.split(capsys.readouterr().out.split("Retry: ")[-1].strip())
+    assert retry[:3] == ["./neurico", "hf-upload", "idea_1"]
+    assert "--private" in retry
+
+    # A new environment default and a public remote must not redirect the retry.
+    monkeypatch.setenv("HF_ORG", "" if org else "ChicagoHAI")
+    init_repo(ws, "https://github.com/ChicagoHAI/study-ab12-claude.git")
+    api.fail_commit_at = None
+    assert hf_upload.main(retry[2:], api=api, idea_manager=ideas, github_lookup=lambda *_: False) == 0
+    assert api.created == [(repo_id, True)] * 2
+    assert {commit[0] for commit in api.commits} == {repo_id}
+    assert set(api.uploaded_paths()) == {"results/metrics.json", "results/more.json", "README.md"}
+    assert api.created_collections == [("Research runs", org or "alice", True)]
+
+
+def test_cli_retry_keeps_override_and_rechecks_public_visibility(finished, monkeypatch, capsys):
+    ws, ideas = finished
+    ws = ws.rename(ws.parent / "Study with spaces")
+    init_repo(ws, "https://github.com/ChicagoHAI/study-ab12-claude.git")
+    monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 1)
+    write(ws / "results/more.json", "{}")
+    api = FakeHfApi(fail_commit_at=2)
+    args = [str(ws), "--repo-name", "Custom dataset", "--public"]
+    assert hf_upload.main(args, api=api, idea_manager=ideas) == 1
+    retry = shlex.split(capsys.readouterr().err.split("Retry: ")[-1].strip())
+    assert retry[:3] == ["./neurico", "hf-upload", str(ws)]
+    assert "--public" not in retry and "--private" not in retry
+
+    api.fail_commit_at = None
+    lookup = Mock(return_value=True)
+    assert hf_upload.main(retry[2:], api=api, idea_manager=ideas, github_lookup=lookup) == 1
+    lookup.assert_called_once_with("ChicagoHAI", "study-ab12-claude")
+    assert api.created == [("alice/Custom-dataset", False), ("alice/Custom-dataset", True)]
+    assert len(api.commits) == 1
 
 
 def test_hf_upload_by_path_uses_remote_without_leaking_token(finished, capsys):

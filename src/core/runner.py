@@ -2163,11 +2163,7 @@ https://github.com/ChicagoHAI/neurico
             idea = self.idea_manager.get_idea(idea_id) or {}
             idea_spec = idea.get("idea", {}) if isinstance(idea, dict) else {}
             metadata = dict(idea_spec.get("metadata") or {})
-            repo_name = dataset_repo_name_for_run(
-                idea_id,
-                github_repo_name=metadata.get("github_repo_name") if github_url else None,
-                github_url=github_url,
-            )
+            repo_name = dataset_repo_name_for_run(idea_id, metadata, Path(work_dir))
             recorded = metadata.get("github_repo_private")
             private, reason = resolve_dataset_visibility(
                 Path(work_dir),
@@ -2189,7 +2185,9 @@ https://github.com/ChicagoHAI/neurico
         except PartialUploadError as e:
             print(f"\n⚠️  Failed to upload data to Hugging Face: {e.reason}")
             print(f"   {e.summary()}")
-            print("   The research run is unaffected; rerun `hf-upload` to complete the dataset")
+            print("   The research run is unaffected.")
+            retry = e.retry_command(idea_id, org_name=manager.org_name, collection=self.hf_collection)
+            print(f"   Retry: {retry}")
             self.hf_dataset_upload = e.as_result()
             return self.hf_dataset_upload
         except Exception as e:

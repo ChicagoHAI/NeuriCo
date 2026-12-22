@@ -156,7 +156,7 @@ HITL run does not upload. Large uploads are committed in batches of 500
 files. If a later batch fails, the earlier ones are already on the Hub: the
 warning gives the dataset URL, its visibility and how many files were
 confirmed uploaded (for example `500 of 1200 files`), and says the dataset
-may be incomplete. Rerun `hf-upload` to complete it.
+may be incomplete. Use the printed retry command to complete it.
 
 ## Upload a finished workspace
 
@@ -171,10 +171,18 @@ The command does not edit the workspace README.
 
 ## Repository name and visibility
 
-The dataset repository uses the GitHub repository's name when the run has
-one, otherwise the idea id, adjusted to Hub naming rules (letters, digits,
-`-`, `_`, `.`; at most 96 characters; no `--` or `..`). If the repository
-already exists in the namespace, NeuriCo adds a new commit to it.
+Automatic uploads and `hf-upload` choose the first available name in this order.
+
+1. The `--repo-name` override for `hf-upload`.
+2. The GitHub repository name recorded on the idea.
+3. The repository name from the idea's recorded GitHub URL.
+4. The repository name from the workspace's own GitHub `origin`.
+5. The idea ID, or the workspace directory name if the ID is unavailable.
+
+The same naming rules apply with `--no-github`. NeuriCo adjusts the name to
+Hub rules (letters, digits, `-`, `_`, `.`, at most 96 characters, no `--`
+or `..`). If the repository already exists in the namespace, NeuriCo adds
+a new commit to it.
 
 At upload time, NeuriCo asks GitHub for the **current** visibility of the
 workspace's own repository. The dataset is public only when GitHub confirms
@@ -235,8 +243,15 @@ it, then rerun `hf-upload`.
 
 ### Upload failed partway
 
-Rerun `hf-upload <idea_id>`. It reuses the dataset repository and uploads the
-files again in new commits.
+Run the command printed after `Retry` from the NeuriCo project directory.
+It specifies the original repository name and organization. For a personal
+upload, `--hf-org=` clears the default organization. Use the same Hugging Face
+account. For local `uv` runs, replace `./neurico hf-upload` with
+`uv run python src/cli/hf_upload.py` and keep the arguments.
+
+Private uploads retry with `--private`. For public uploads, NeuriCo checks
+GitHub visibility again. A retry uploads the selected files again in new
+commits, including files from earlier successful batches.
 
 ### Collection could not be updated
 

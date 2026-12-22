@@ -28,12 +28,10 @@ from core.huggingface_manager import (  # noqa: E402
     HuggingFaceManager,
     PartialUploadError,
     dataset_repo_name_for_run,
-    github_repo_from_remote,
+    github_repo_for_run,
     plan_run_upload,
     record_hf_publication,
     resolve_dataset_visibility,
-    sanitize_dataset_repo_name,
-    workspace_github_repo,
 )
 from core.security import sanitize_text  # noqa: E402
 
@@ -113,22 +111,6 @@ def resolve_target(
     raise ValueError(f"No workspace found for idea '{idea_id}'")
 
 
-def resolve_github(
-    metadata: Dict[str, Any], work_dir: Path
-) -> Tuple[Optional[str], Optional[str]]:
-    """Return ``(clean_url, repo_name)`` of the run's GitHub repo, for naming.
-
-    Visibility is decided separately, by ``resolve_dataset_visibility``.
-    """
-    found = github_repo_from_remote(metadata.get("github_repo_url")) or (
-        workspace_github_repo(work_dir)
-    )
-    if not found:
-        return None, None
-    owner, name = found
-    return f"https://github.com/{owner}/{name}", name
-
-
 def _record(idea_manager, idea_id: Optional[str], result: Dict[str, Any]) -> None:
     if not idea_id:
         return
@@ -200,12 +182,9 @@ def main(argv=None, *, api=None, idea_manager=None, github_lookup=None) -> int:
 
     idea_spec = idea.get("idea") or {}
     metadata = idea_spec.get("metadata") or {}
-    github_url, github_name = resolve_github(metadata, work_dir)
-    repo_name = (
-        sanitize_dataset_repo_name(args.repo_name)
-        if args.repo_name
-        else dataset_repo_name_for_run(idea_id or work_dir.name, github_repo_name=github_name)
-    )
+    github_repo = github_repo_for_run(metadata, work_dir)
+    github_url = f"https://github.com/{github_repo[0]}/{github_repo[1]}" if github_repo else None
+    repo_name = dataset_repo_name_for_run(idea_id, metadata, work_dir, repo_name=args.repo_name)
     if args.private is not None:
         private, reason = args.private, "explicit flag"
     else:
@@ -262,7 +241,8 @@ def main(argv=None, *, api=None, idea_manager=None, github_lookup=None) -> int:
     except PartialUploadError as e:
         print(f"❌ Upload failed: {e.reason}", file=sys.stderr)
         print(f"   {e.summary()}", file=sys.stderr)
-        print("   Rerun this command to complete the dataset.", file=sys.stderr)
+        retry = e.retry_command(args.target, org_name=manager.org_name, collection=args.hf_collection)
+        print(f"   Retry: {retry}", file=sys.stderr)
         return 1
     except Exception as e:
         message = sanitize_text(str(e).strip() or e.__class__.__name__)

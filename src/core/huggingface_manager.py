@@ -28,6 +28,7 @@ import io
 import lzma
 import os
 import re
+import shlex
 import stat
 import subprocess
 import zipfile
@@ -163,32 +164,26 @@ def github_repo_from_remote(remote_url: Optional[str]) -> Optional[Tuple[str, st
     return owner, name
 
 
-def github_repo_name_from_url(github_url: Optional[str]) -> Optional[str]:
-    """Return the repository name at the end of a GitHub URL, if any."""
-    parsed = github_repo_from_remote(github_url)
-    if parsed:
-        return parsed[1]
-    url = str(github_url or "").strip().rstrip("/")
-    if not url:
-        return None
-    name = url.rsplit("/", 1)[-1]
-    if name.endswith(".git"):
-        name = name[:-4]
-    return name or None
+def github_repo_for_run(
+    metadata: Dict[str, Any], work_dir: Path
+) -> Optional[Tuple[str, str]]:
+    """Resolve the repository for naming and card links, never for visibility."""
+    return github_repo_from_remote(metadata.get("github_repo_url")) or workspace_github_repo(work_dir)
 
 
 def dataset_repo_name_for_run(
-    idea_id: str,
-    github_repo_name: Optional[str] = None,
-    github_url: Optional[str] = None,
+    idea_id: Optional[str],
+    metadata: Dict[str, Any],
+    work_dir: Path,
+    *,
+    repo_name: Optional[str] = None,
 ) -> str:
-    """Use the run's GitHub repository name, else the idea id, as the Hub name."""
-    candidate = (
-        str(github_repo_name or "").strip()
-        or github_repo_name_from_url(github_url)
-        or str(idea_id or "").strip()
-    )
-    return sanitize_dataset_repo_name(candidate)
+    """Choose the same Hub name regardless of whether GitHub publication is enabled."""
+    name = (repo_name or "").strip() or str(metadata.get("github_repo_name") or "").strip()
+    if not name:
+        repo = github_repo_for_run(metadata, work_dir)
+        name = repo[1] if repo else idea_id or work_dir.name
+    return sanitize_dataset_repo_name(name)
 
 
 def dataset_private_for_run(github_private: Optional[bool]) -> bool:
@@ -1017,6 +1012,20 @@ class PartialUploadError(RuntimeError):
             f"The {visibility} dataset {self.url} may be incomplete: "
             f"{self.uploaded} of {self.total} files confirmed uploaded."
         )
+
+    def retry_command(
+        self, target: str, *, org_name: Optional[str], collection: Optional[str]
+    ) -> str:
+        """Pin the failed destination without granting permission to publish publicly."""
+        _, name = self.repo_id.split("/", 1)
+        args = ["./neurico", "hf-upload", target, "--repo-name", name]
+        # Override HF_ORG even for a personal upload, in case the default changed.
+        args.append(f"--hf-org={org_name or ''}")
+        if collection:
+            args.append(f"--hf-collection={collection}")
+        if self.private:
+            args.append("--private")
+        return shlex.join(args)
 
     def as_result(self) -> Dict[str, Any]:
         return {

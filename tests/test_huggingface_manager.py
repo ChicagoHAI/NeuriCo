@@ -365,14 +365,11 @@ def test_sanitize_dataset_repo_name(raw, expected):
     assert sanitize_dataset_repo_name(raw) == expected
 
 
-def test_repo_name_prefers_github_then_idea():
-    assert dataset_repo_name_for_run("idea_1", github_repo_name="study-ab12-claude") == (
-        "study-ab12-claude"
-    )
-    assert dataset_repo_name_for_run(
-        "idea_1", github_url="https://github.com/Org/from-url.git"
-    ) == "from-url"
-    assert dataset_repo_name_for_run("idea 1") == "idea-1"
+def test_repo_name_falls_back_to_idea_or_workspace(tmp_path):
+    ws = tmp_path / "Study files"
+    ws.mkdir()
+    assert dataset_repo_name_for_run("idea 1", {}, ws) == "idea-1"
+    assert dataset_repo_name_for_run(None, {}, ws) == "Study-files"
 
 
 @pytest.mark.parametrize(
