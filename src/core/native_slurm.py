@@ -312,6 +312,13 @@ class NativeSlurm:
                 errors.append(f"Invalid Slurm record {path}")
                 continue
             if not job["done"]:
+                if "array_task_ids" in job:
+                    ids = job["array_task_ids"]
+                    if (not isinstance(ids, list) or not ids
+                            or any(type(i) is not int or not 0 <= i < 0xfffffffe for i in ids)
+                            or len(set(ids)) != len(ids)):
+                        errors.append(f"Invalid Slurm array membership {path}")
+                        continue
                 outstanding.setdefault(job["key"], []).append(job)
 
         # Never let scan order decide which of two conflicting records owns a job.
@@ -407,11 +414,43 @@ class NativeSlurm:
             return True
         return False
 
+    def _held_array_tasks(self, job):
+        """Read Slurm's expanded membership before release, while all tasks are pending."""
+        for attempt in range(3):
+            raise_if_hitl_run_stop_requested()
+            try:
+                result = self.command(
+                    "squeue", "--local", "--array", "--jobs=" + job["id"], "-h",
+                    "-u", self.user, "--states=all", "-o", "%F|%K|%j|%T|%Z", timeout=5,
+                )
+                ids = set()
+                for line in result.stdout.splitlines():
+                    fields = line.split("|", 4)
+                    if (len(fields) != 5 or fields[0] != job["id"]
+                            or fields[2:] != ["neurico-" + job["key"], "PENDING", job["cwd"]]
+                            or not re.fullmatch(r"[0-9]{1,10}", fields[1])
+                            or int(fields[1]) >= 0xfffffffe
+                            or int(fields[1]) in ids):
+                        raise SlurmError("Invalid held array task")
+                    ids.add(int(fields[1]))
+                if ids:
+                    return sorted(ids)
+                raise SlurmError("No held array tasks found")
+            except (SlurmError, UnicodeError) as exc:
+                if attempt == 2:
+                    raise SlurmError("Could not verify Slurm array membership") from exc
+                time.sleep(1)
+
     def _read_accounting(self, job, *, timeout=20):
+        """Return (terminal accounting, waiting reason) from a single snapshot."""
+        ids = job.get("array_task_ids")
+        expected = {f"{job['id']}_{i}" for i in ids} if ids else None
+        seen = {}
         columns = "JobID,JobName%64,State,ExitCode,ElapsedRaw,End"
         if job["kind"] == "scorer":
             columns += ",Restarts"
-        result = self.command("sacct", "-X", "-n", "-P", "-j", job["id"],
+        expand = ("--array",) if expected else ()
+        result = self.command("sacct", *expand, "-X", "-n", "-P", "-j", job["id"],
                               "-o", columns, timeout=timeout)
         outcomes = []
         durations, ends = [], []
@@ -423,9 +462,17 @@ class NativeSlurm:
             task, _, raw, code = fields[:4]
             if task.split("_")[0] != job["id"]:
                 continue
-            state = raw.split()[0] if raw else ""
+            if expected:
+                if task not in expected:
+                    raise SlurmError(f"Unexpected array task in accounting for {job['id']}")
+                if task in seen:
+                    if seen[task] != fields:
+                        raise SlurmError(f"Conflicting accounting for array task {task}")
+                    continue
+                seen[task] = fields
+            state = raw.split()[0] if raw.strip() else ""
             if state not in TERMINAL and state != "PREEMPTED":
-                return
+                return None, "Waiting for final results"
             outcomes.append((task, state, code))
             if len(fields) > 4 and re.fullmatch(r"[0-9]{1,12}", fields[4]):
                 durations.append(int(fields[4]))
@@ -433,8 +480,11 @@ class NativeSlurm:
                 ends.append(end)
             if len(fields) > 6 and re.fullmatch(r"[0-9]{1,10}", fields[6]):
                 restarts = int(fields[6])
+        if expected and seen.keys() != expected:
+            return None, f"Waiting for Slurm accounting ({len(seen)}/{len(expected)} tasks reported)"
         if outcomes:
-            return outcomes, max(durations, default=None), max(ends, default=None), restarts
+            return (outcomes, max(durations, default=None), max(ends, default=None), restarts), None
+        return None, "Waiting for final results"
 
     def _save_accounting(self, job, outcomes, elapsed, finished, restarts):
         state, reason = "COMPLETED", None
@@ -483,8 +533,7 @@ class NativeSlurm:
         if self._inspect(job, rows):
             self.accounting_since.pop(key, None)
             return
-        accounting = self._read_accounting(job)
-        reason = "Waiting for final results"
+        accounting, reason = self._read_accounting(job)
         if accounting:
             if not any(state == "PREEMPTED" for _, state, _ in accounting[0]):
                 self._save_accounting(job, *accounting)
@@ -557,7 +606,7 @@ class NativeSlurm:
         """An absent allocation may be between executions of the same job."""
         token = job["key"]
         previous = self.preemption_checks.pop(token, None)
-        accounting = self._read_accounting(job, timeout=self._cleanup_timeout(deadline, slots))
+        accounting, _ = self._read_accounting(job, timeout=self._cleanup_timeout(deadline, slots))
         if not accounting:
             return False
         if any(state == "PREEMPTED" for _, state, _ in accounting[0]):
@@ -703,15 +752,20 @@ class NativeSlurm:
             self._save(job, id=jid, state="HELD")
             raise_if_hitl_run_stop_requested()
             try:
+                if array:
+                    self._save(job, array_task_ids=self._held_array_tasks(job))
+                    raise_if_hitl_run_stop_requested()
                 self.command("scontrol", "release", jid)
-            except SlurmError as exc:
+            except (SlurmError, OSError) as exc:
                 if kind == "scorer":
                     self.cancel(kind=kind, key=key)
                     raise
                 # Preserve the failed attempt even if cancellation updates HELD
                 # to a queue state or cleanup must continue on the next launch.
                 job["interrupted_submission"] = True
-                job["reason"] = "Submission could not be completed"
+                job["reason"] = ("Could not verify Slurm array membership"
+                                 if array and "array_task_ids" not in job
+                                 else "Submission could not be completed")
                 try:
                     self._save(job)
                 finally:
@@ -804,11 +858,16 @@ class NativeSlurm:
                 raise SlurmError("Expected a batch script in this workspace")
             array = False
             for line in script.read_text().splitlines():
-                if line.lstrip().startswith(("#SBATCH", "#SLURM")) and re.search(
-                    r"\s(?:--array\b|-a)", line
-                ):
-                    array = True
-                if line.lstrip().startswith("#SBATCH") and re.search(
+                # Slurm stops reading directives at the first executable line.
+                line = line.lstrip()
+                if line and not line.startswith("#"):
+                    break
+                if line.startswith(("#SBATCH", "#SLURM")):
+                    directive = line.removeprefix("#SBATCH") if line.startswith("#SBATCH") else line[6:]
+                    options = shlex.split(directive, comments=True)
+                    if any(opt == "--array" or opt.startswith(("--array=", "-a")) for opt in options):
+                        array = True
+                if line.startswith("#SBATCH") and re.search(
                     r"\s(?:--clusters?\b|-M|hetjob\b)", line
                 ):
                     raise SlurmError("Managed jobs must target one local Slurm cluster.")

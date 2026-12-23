@@ -106,6 +106,8 @@ class Scheduler:
         self.timing = {}
         self.restarts = {}
         self.cancelled = set()
+        self.array_ids = {}
+        self.array_results = {}
         self.score_state = "COMPLETED"
         self.score_exit = "0:0"
         self.score_output = b'{"score": 0.75}'
@@ -122,6 +124,12 @@ class Scheduler:
             assert "--states=all" in argv
             if self.offline:
                 return subprocess.CompletedProcess(argv, 1, "", "offline")
+            if "--array" in argv:
+                jid = next(arg.split("=")[1] for arg in argv if arg.startswith("--jobs="))
+                name, state, cwd = self.live[jid]
+                assert argv[-1] == "%F|%K|%j|%T|%Z"
+                output = "".join(f"{jid}|{i}|{name}|{state}|{cwd}\n" for i in self.array_ids[jid])
+                return subprocess.CompletedProcess(argv, 0, output, "")
             assert "%i|%j|%T|%M|%r|%Z" in argv
             output = "".join(f"{i}|{name}|{state}|{self.elapsed.get(i, '0:00')}|"
                              f"{self.reasons.get(i, 'None')}|{cwd}\n"
@@ -142,6 +150,8 @@ class Scheduler:
             jid = argv[-1]
             record = json.loads((self.history[jid] / "job.json").read_text())
             assert record["id"] == jid and record["state"] == "HELD"
+            if record.get("array"):
+                assert record["array_task_ids"] == sorted(self.array_ids[jid])
             if record["kind"] == "scorer" and not self.keep_scorer:
                 cwd = Path(record["cwd"])
                 assert cwd != Path(record["workspace"])
@@ -164,6 +174,14 @@ class Scheduler:
             state = "CANCELLED" if jid in self.cancelled else self.score_state
             output = (f"{jid}|neurico-{self.history[jid].name}|{state}|{self.score_exit}"
                       f"|{self.timing.get(jid, '0|Unknown')}{restart}\n")
+            if "--array" in argv:
+                rows = self.array_results.get(jid, [(i, state, self.score_exit) for i in self.array_ids[jid]])
+                output = "".join(
+                    f"{jid}_{i}|neurico-{self.history[jid].name}|{status}|{code}|"
+                    f"{self.timing.get(jid, '0|Unknown')}\n" for i, status, code in rows
+                )
+            else:
+                assert "array_task_ids" not in record
         else:
             pytest.fail(str(argv))
         return subprocess.CompletedProcess(argv, 0, output, "")
@@ -2013,6 +2031,8 @@ def test_replacement_reconstructs_experiments(tmp_path, scheduler, mode, focused
 
 @pytest.mark.parametrize("directive", ["--array=0-10", "-a1,3", "-a 1-4"])
 def test_feedback_array_logs_and_transient_updates(tmp_path, scheduler, directive):
+    scheduler.array_ids["100"] = {"--array=0-10": list(range(11)), "-a1,3": [1, 3],
+                                  "-a 1-4": [1, 2, 3, 4]}[directive]
     (tmp_path / "array.sh").write_text(f"#!/bin/bash\n#SBATCH {directive}\ntrue\n")
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
         def command(operation, **kwargs):
@@ -2043,6 +2063,201 @@ def test_feedback_array_logs_and_transient_updates(tmp_path, scheduler, directiv
         assert result["state"] == "COMPLETED" and result["reason"] is None
         assert result["elapsed_seconds"] is None and result["finished_at"] is None
         assert job["key"] not in service.observations
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("final", ["success", "failure", "cancel", "requeue"])
+def test_managed_array_handoff_and_finish(tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, final):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    (tmp_path / "array.sh").write_text("#!/bin/bash\n#SBATCH --array=1,4,9%2\ntrue\n")
+    scheduler.array_ids["100"] = [9, 1, 4]
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        accepted = Mock(return_value={"final": True})
+        monkeypatch.setattr(runtime, "_finish_tool_phase_locked", accepted)
+
+        def command(operation, **kwargs):
+            return runtime.slurm_command(dict(operation=operation, owner=runtime._slurm_owner, **kwargs))
+
+        def finish():
+            return runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)
+
+        try:
+            key = uuid4().hex
+            for _ in range(2):
+                assert command("submit", script="array.sh", key=key)["id"] == "100"
+            assert len(service.jobs) == len(scheduler.history) == 1
+            assert sum(c[0] == "squeue" and "--array" in c for c in scheduler.calls) == 1
+            record = scheduler.history["100"] / "job.json"
+            assert json.loads(record.read_text())["array_task_ids"] == [1, 4, 9]
+            name, _, cwd = scheduler.live.pop("100")
+            scheduler.live["100_9"] = name, "RUNNING", cwd
+            assert command("status", id="100")["state"] == "RUNNING"
+            assert not any(c[0] == "sacct" for c in scheduler.calls)
+            scheduler.live.clear()
+            rows = [(1, "COMPLETED", "0:0"), (4, "COMPLETED", "0:0")]
+            scheduler.array_results["100"] = rows + rows[:1]
+            pending = command("status", id="100")
+            assert pending["state"] == "PENDING" and "2/3" in pending["reason"]
+            runtime.end_slurm_worker()
+            prompt = runtime.begin_slurm_worker("replacement", replacement=True)
+            assert "2/3" in prompt
+            with pytest.raises(HitlValidationError, match="100"):
+                finish()
+            accepted.assert_not_called()
+            assert not json.loads(record.read_text())["done"]
+            if final == "cancel":
+                scheduler.live["100"] = name, "REQUEUED", cwd
+                advance = slurm.time.sleep.side_effect
+
+                def delayed(seconds):
+                    advance(seconds)
+                    if cleanup_clock() >= 6:
+                        assert not service.jobs[key]["done"]
+                        scheduler.array_results["100"] = rows + [(9, "CANCELLED", "0:15")]
+
+                slurm.time.sleep.side_effect = delayed
+                assert command("cancel", id="100")["state"] == "CANCELLED"
+                assert [c[-1] for c in scheduler.calls if c[0] == "scancel"] == ["100"]
+                assert cleanup_clock() >= 6
+            else:
+                if final == "requeue":
+                    scheduler.array_results["100"] = rows + [(9, "PREEMPTED", "0:15")]
+                    assert "requeued" in command("status", id="100")["reason"]
+                    scheduler.live["100_9"] = name, "REQUEUED", cwd
+                    assert not command("status", id="100")["done"]
+                    assert not service.preemption_checks
+                    scheduler.live.clear()
+                last = (9, "FAILED", "7:0") if final == "failure" else (9, "COMPLETED", "0:0")
+                scheduler.array_results["100"] = [last] + rows
+                result = command("status", id="100")
+                assert result["state"] == last[1] and result["done"]
+                assert len(json.loads(record.read_text())["outcomes"]) == 3
+            assert finish()["final"]
+            accepted.assert_called_once()
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("problem", ["empty", "duplicate", "wrong_id", "foreign", "bad_index",
+                                    "timeout", "transient", "write"])
+def test_held_array_verification_before_release(tmp_path, scheduler, problem):
+    scheduler.array_ids["100"] = [3]
+    (tmp_path / "array.sh").write_text("#!/bin/bash\n#SBATCH --array=3\ntrue\n")
+    attempts = 0
+    write = slurm.atomic_write_json
+
+    def fail_write(path, record):
+        if problem == "write" and "array_task_ids" in record:
+            raise OSError("membership write failed")
+        write(path, record)
+
+    def probe(argv, **kwargs):
+        nonlocal attempts
+        result = scheduler(argv, **kwargs)
+        if argv[0] == "squeue" and "--array" in argv:
+            attempts += 1
+            if problem == "timeout":
+                raise subprocess.TimeoutExpired(argv, 5)
+            if problem == "empty" or (problem == "transient" and attempts == 1):
+                result.stdout = ""
+            elif problem == "duplicate":
+                result.stdout *= 2
+            elif problem == "wrong_id":
+                result.stdout = result.stdout.replace("100|", "101|")
+            elif problem == "foreign":
+                result.stdout = result.stdout.replace("neurico-", "other-")
+            elif problem == "bad_index":
+                result.stdout = result.stdout.replace("|3|", "|[3-7]|")
+        return result
+
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        service.run = probe
+        payload = dict(operation="submit", script="array.sh", key=uuid4().hex)
+        with patch.object(slurm, "atomic_write_json", fail_write):
+            result = service.worker_command("execution", payload, metadata={})
+        releases = [c for c in scheduler.calls if c[:2] == ["scontrol", "release"]]
+        if problem == "transient":
+            assert attempts == 2 and len(releases) == 1 and not result["done"]
+        else:
+            assert not releases and scheduler.cancelled == {"100"}
+            assert result["state"] == "SUBMISSION_FAILED" and "membership" in result["reason"]
+            retry = service.worker_command("execution", payload, metadata={})
+            assert retry["state"] == "SUBMISSION_FAILED" and len(scheduler.history) == 1
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "conflict", "unexpected", "active"])
+def test_array_partial_accounting_blocks_restart(tmp_path, scheduler, cleanup_clock, problem):
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    scheduler.array_ids["100"] = list(range(0, 20, 2))
+    job = old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex, array=True)
+    scheduler.live.clear()
+    rows = [(i, "COMPLETED", "0:0") for i in scheduler.array_ids["100"]]
+    scheduler.array_results["100"] = rows[:-1] + {
+        "missing": [], "duplicate": rows[:1], "conflict": [(0, "FAILED", "1:0")],
+        "unexpected": [(19, "COMPLETED", "0:0")], "active": [(18, "RUNNING", "0:0")],
+    }[problem]
+    if problem in {"missing", "duplicate", "active"}:
+        assert old.refresh("experiment", phase_finish=True) == [job]
+        cleanup_clock.return_value = 121
+    with pytest.raises(slurm.SlurmError, match="100"):
+        old.refresh("experiment", phase_finish=True)
+    assert not job["done"]
+    with pytest.raises(slurm.SlurmError, match="100"):
+        with slurm.managed_compute(tmp_path, "restart", "local"):
+            pytest.fail("incomplete array accounting must block recovery")
+    path = scheduler.history["100"] / "job.json"
+    assert not json.loads(path.read_text())["done"]
+    scheduler.array_results["100"] = rows
+    with slurm.managed_compute(tmp_path, "retry", "local"):
+        assert json.loads(path.read_text())["done"]
+
+
+def test_ordinary_job_ignores_array_examples(tmp_path, scheduler):
+    (tmp_path / "job.sh").write_text(
+        '#!/bin/bash\n#SBATCH --comment="sample -a 1" # --array=1,2\ntrue\n#SBATCH -a 2\n'
+    )
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        result = service.worker_command("execution", dict(operation="submit", script="job.sh",
+                                                        key=uuid4().hex), metadata={})
+        assert "array_task_ids" not in service.jobs[result["key"]]
+    assert not any("--array" in c for c in scheduler.calls)
+
+
+def test_large_array_does_not_combine_incomplete_snapshots(tmp_path, scheduler):
+    scheduler.array_ids["100"] = list(range(1000))
+    (tmp_path / "job.sh").write_text("#!/bin/bash\n#SBATCH --array=0-999%20\ntrue\n")
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        result = service.worker_command("execution", dict(operation="submit", script="job.sh",
+                                                        key=uuid4().hex), metadata={})
+        job = service.jobs[result["key"]]
+        scheduler.live.clear()
+        rows = [(i, "COMPLETED", "0:0") for i in range(1000)]
+        for subset in [rows[1:], rows[:-1]]:
+            scheduler.array_results["100"] = subset
+            assert service.refresh("experiment") == [job]
+            assert "999/1000" in service.observations[job["key"]]["reason"]
+        scheduler.array_results["100"] = rows + rows[:1]
+        assert not service.refresh("experiment")
+        assert len(job["outcomes"]) == 1000 and job["state"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("invalid", [[], [1, 1], [0, -1], [False], "1,2", [None]])
+def test_invalid_array_membership_does_not_block_other_cleanup(tmp_path, scheduler, invalid):
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    scheduler.array_ids["100"] = [1, 2]
+    old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex, array=True)
+    old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+    path = scheduler.history["100"] / "job.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "array_task_ids": invalid}))
+    with pytest.raises(slurm.SlurmError, match="Invalid Slurm array membership"):
+        slurm.NativeSlurm(tmp_path, "restart").recover()
+    assert scheduler.cancelled == {"101"} and list(scheduler.live) == ["100"]
 
 
 def test_wait_progress_only_on_changes_and_heartbeat(monkeypatch, capsys):

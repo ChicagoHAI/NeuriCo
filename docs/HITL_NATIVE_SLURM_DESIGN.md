@@ -116,6 +116,27 @@ log locations relative to the workspace. For non-array scripts, `stdout` and
 receive filename patterns. The optional `array` flag captures the script layout
 at submission so later edits cannot change historical log paths.
 
+### Array membership and completion
+
+Keep one registry entry per submission. For an experiment with an array
+directive, query [squeue --array](https://slurm.schedmd.com/squeue.html)
+after saving the held job ID and before release. Verify the job ID, name,
+working directory, pending state and distinct numeric indices. Store the
+sorted indices in `array_task_ids`. A concurrency limit does not reduce the
+expected task set. Retry discovery up to three attempts. If discovery or
+storage fails, cancel the held job through failed submission cleanup.
+
+After the array leaves the queue, use [sacct --array](https://slurm.schedmd.com/sacct.html)
+for both monitoring and cleanup. Require one snapshot covering precisely
+the saved indices with terminal outcomes. Ignore identical duplicate rows
+and report conflicting duplicates or unexpected indices as verification
+errors. Incomplete accounting keeps the array outstanding and blocks phase
+completion. Apply the existing accounting, preemption and cleanup deadlines.
+Old records without membership retain their previous accounting behavior.
+Never infer their original task IDs from a script that may have changed.
+
+### Worker feedback and artifacts
+
 Wait polls every 15 seconds. It writes progress to stderr on the first active
 observation, changes of state or reason, and after five minutes of silence.
 Stdout contains one final JSON response. A replacement receives a snapshot
