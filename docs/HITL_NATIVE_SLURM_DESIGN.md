@@ -173,6 +173,12 @@ the terminal outcome and show `FAILED` with reason `PREEMPTED` for a preempted
 allocation. This is a conservative observation rule, not a guarantee against
 a later manual requeue.
 
+For arrays, the preempted task must disappear from the queue. Other finished
+tasks can remain visible in `squeue --states=all` if their exact task IDs and
+terminal states match `sacct`. Any conflicting row or returning task resets
+confirmation, including during unrelated queue polls and the final check.
+These checks use in-memory task data and keep one registry record per array.
+
 Experiments and private scoring use the same checks. Confirmation survives a
 worker handoff in memory. A controller restart still cleans up unfinished
 records before recovery. NeuriCo never requests a requeue or resubmits the job.

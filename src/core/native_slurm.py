@@ -71,6 +71,18 @@ class QueueRow:
     cwd: str
     reason: str | None
     elapsed: int | None
+    task: str
+
+
+@dataclass(frozen=True)
+class PreemptionCheck:
+    signature: tuple
+    first: float
+    terminal_tasks: frozenset[tuple[str, str]]
+
+    def blocks(self, row: QueueRow) -> bool:
+        # --states=all can retain finished siblings after a task disappears.
+        return (row.task, row.state) not in self.terminal_tasks
 
 
 def _elapsed(value):
@@ -354,11 +366,14 @@ class NativeSlurm:
             task, name, state, elapsed, reason, directory = parts
             reason = None if reason in {"", "None", "N/A", "(null)"} else reason
             rows.append(QueueRow(task.split("_")[0].split("+")[0], name, state, directory,
-                                 reason, _elapsed(elapsed)))
+                                 reason, _elapsed(elapsed), task))
         # Even a poll for a different job can observe a requeue in the gap.
         if self.preemption_checks:
             for row in rows:
-                self.preemption_checks.pop(row.name.removeprefix("neurico-"), None)
+                key = row.name.removeprefix("neurico-")
+                check = self.preemption_checks.get(key)
+                if check and (check.blocks(row) or row.cwd != self.jobs[key]["cwd"]):
+                    self.preemption_checks.pop(key, None)
         return rows
 
     def check_workspace(self):
@@ -506,22 +521,26 @@ class NativeSlurm:
 
     def _reconcile_preemption(self, job, rows, accounting, previous, *, deadline=None):
         """Return True if we verified either a live job or a final outcome."""
-        if any(row.jid == job["id"] for row in rows):
-            return False
         # sacct may still show the previous attempt during a requeue. Require
         # matching polls separated by real time, without sleeping under lock.
         outcomes, elapsed, finished, restarts = accounting
         signature = (sorted(outcomes), elapsed, finished, restarts)
         now = time.monotonic()
-        first = previous[1] if previous and previous[0] == signature else now
-        if now - first < POLL_SECONDS:
-            self.preemption_checks[job["key"]] = (signature, first)
+        check = previous
+        if check is None or check.signature != signature:
+            siblings = frozenset((task, state) for task, state, _ in outcomes
+                                 if state in TERMINAL and re.fullmatch(r"[0-9]+_[0-9]+", task))
+            check = PreemptionCheck(signature, now, siblings)
+        if any(row.jid == job["id"] and check.blocks(row) for row in rows):
+            return False
+        if now - check.first < POLL_SECONDS:
+            self.preemption_checks[job["key"]] = check
             return False
         # A requeue could land between squeue and sacct.
         latest = self._queue(timeout=20 if deadline is None else self._cleanup_timeout(deadline))
         if self._inspect(job, latest):
             return True
-        if any(row.jid == job["id"] for row in latest):
+        if any(row.jid == job["id"] and check.blocks(row) for row in latest):
             return False
         self._save_accounting(job, *accounting)
         return True
