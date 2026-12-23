@@ -25,16 +25,38 @@ def main(argv=None):
     wait = payload["operation"] == "wait"
     if wait:
         payload["operation"] = "status"
+        started = time.monotonic()
+        last_report = started
+        previous = None
     try:
         while True:
             result = post_to_runtime("/slurm", payload)
+            if payload["operation"] == "submit" and result["state"] == "SUBMISSION_FAILED":
+                result["ok"] = False
+                print(json.dumps(result))
+                print("Check outputs and correct any errors. If still needed, submit again without --key.",
+                      file=sys.stderr)
+                return 1
             if not wait or result["done"]:
                 print(json.dumps(result))
                 return int(wait and result["state"] != "COMPLETED")
+            now = time.monotonic()
+            current = result["state"], result.get("reason")
+            if current != previous or now - last_report >= 300:
+                details = [f"Job {result['id']} {result['state']}"]
+                if current[1]:
+                    details.append(current[1])
+                if result.get("elapsed_seconds") is not None:
+                    details.append(f"elapsed {result['elapsed_seconds']}s")
+                details.append(f"waiting {int(now - started)}s")
+                print(" — ".join(details), file=sys.stderr, flush=True)
+                previous, last_report = current, now
             time.sleep(15)
     except HitlToolClientError as exc:
-        if "key" in payload and "fresh key" not in str(exc):
-            print(f"Retry the same submission with --key {payload['key']}", file=sys.stderr)
+        if "key" in payload and not str(exc).startswith("HITL_WORKER_REQUEST_ACTIVE"):
+            print(str(exc), file=sys.stderr)
+            print(f"If retrying this submission, use only --key {payload['key']}", file=sys.stderr)
+            return 2
         return runtime_error("hitl-slurm", str(exc))
 
 

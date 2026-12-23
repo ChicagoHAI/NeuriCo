@@ -7198,13 +7198,13 @@ class HitlRuntime:
             self._slurm_invocation += 1
             if replacement and "hitl-slurm" in self._tool_context["allowed_worker_commands"]:
                 jobs = self._slurm.outstanding_experiments()
-                ids = ", ".join(j["id"] or j["key"] for j in jobs)
+                snapshot = self._slurm.describe_jobs(jobs)
                 prompt += (
                     "\n\nManaged Slurm jobs survive worker replacement. "
-                    f"Last known outstanding jobs: {ids or 'none'}. "
+                    f"Last known outstanding jobs: {snapshot or 'none'}. States may have changed. "
                     "Resume any held request first. When authorized to execute, run "
-                    "hitl-slurm list for active experiments and hitl-slurm list --all "
-                    "to check for work that finished during handoff before submitting more."
+                    "hitl-slurm list --all before submitting more. Check completed outputs "
+                    "and failed job logs, and continue monitoring outstanding experiments."
                 )
         if WORKER_INSTRUCTIONS not in prompt:
             prompt += "\n\n" + WORKER_INSTRUCTIONS
@@ -7277,12 +7277,12 @@ class HitlRuntime:
                     with self._slurm.lock:
                         self._validate_slurm_invocation(invocation)
                         active = self._slurm.refresh("experiment", phase_finish=True)
+                        feedback = self._slurm.describe_jobs(active)
                 except SlurmError as exc:
                     raise HitlValidationError(str(exc)) from exc
                 if active:
-                    ids = ", ".join(f"{j['id'] or j['key']} ({j['state']})" for j in active)
                     raise HitlValidationError(
-                        f"Slurm jobs still pending: {ids}. Use hitl-slurm wait or cancel before finishing."
+                        f"Slurm jobs still pending: {feedback}. Use hitl-slurm status, wait or cancel before finishing."
                     )
             return self._finish_tool_phase_locked(payload)
         finally:

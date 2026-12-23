@@ -79,7 +79,44 @@ queue three times, three seconds apart. If the submission is absent throughout,
 it records `ABANDONED` and allows recovery. A unique match is cancelled and
 checked for termination. An outage or conflicting identity blocks recovery.
 The same cleanup applies if a live worker lists jobs after a lost response.
-Use a fresh submission key after cleanup.
+After confirmed submission failure, submit again without `--key` if needed.
+If the reply is lost, retry with the printed key to avoid duplicate work.
+
+Keep scheduler and recovery states in the registry. Workers see `SUBMITTING`,
+`PENDING` (including pending final results), `RUNNING`, `COMPLETED`, `FAILED`,
+`CANCELLED` or `SUBMISSION_FAILED`. The worker summary includes failure reasons
+and available accounting outcomes. Only `done` determines inactivity. A live
+Slurm `STOPPED` job still blocks phase completion. A failed release marks the
+experiment as an interrupted submission before cleanup. Only after verified
+inactivity may the CLI report `SUBMISSION_FAILED` and recommend a new attempt.
+An ordinary execution failure leaves the original submission valid.
+
+### Worker feedback and handoff
+
+Use one optional `reason` for scheduling, execution and submission diagnostics.
+The runtime sanitizes and bounds scheduler rejection messages before saving
+them. A transient `error` on a list entry indicates an unsuccessful refresh.
+Treat that entry as the last known observation until the next successful check.
+
+The existing queue query supplies scheduling reasons and elapsed time. Keep
+`observed_at`, live `reason` and `elapsed_seconds` in memory. Save terminal
+reasons and available accounting times (`elapsed_seconds`, `finished_at`)
+with the outcome. For arrays, report the longest reported task duration and
+latest reported end, without changing the completion decision. List views
+omit per-task outcomes. Use `status` for the full failure details.
+
+The job directory remains private to the runtime. The helper exposes experiment
+log locations relative to the workspace. For non-array scripts, `stdout` and
+`stderr` use Slurm's non-array index 4294967294. Array or unknown layouts
+receive filename patterns. The optional `array` flag captures the script layout
+at submission so later edits cannot change historical log paths.
+
+Wait polls every 15 seconds. It writes progress to stderr on the first active
+observation, changes of state or reason, and after five minutes of silence.
+Stdout contains one final JSON response. A replacement receives a snapshot
+of up to 20 outstanding experiments without querying Slurm. After resuming any
+pending request, the authorized replacement checks `list --all` for current
+states and results. Phase completion always requires a fresh scheduler check.
 
 Keep stdout, stderr and job metadata under that private directory. Preserve
 scientific outputs in their existing workspace paths so HITL fingerprints and

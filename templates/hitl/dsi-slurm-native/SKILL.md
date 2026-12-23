@@ -12,7 +12,8 @@ Never run the sealed scorer yourself.
 
 1. Resume any held request first. During authorized execution run
    `hitl-slurm list` to see all active experiments. Managed jobs can outlive
-   a worker. After a handoff, use `hitl-slurm list --all` to see every active
+   a worker. The handoff snapshot can be stale. After a handoff, use
+   `hitl-slurm list --all` before submitting work to see every active
    and inactive experiment in this run, including jobs that finished while
    the worker was being replaced. Inspect logs and outputs, and continue
    monitoring existing jobs before submitting more work.
@@ -23,13 +24,20 @@ Never run the sealed scorer yourself.
    another job from the script.
 2. Run hitl-slurm submit train.sh and retain the returned job ID. If the
    response is lost, retry the same command with the printed --key.
-   If the runtime confirms cleanup and asks for a fresh key, check
-   `hitl-slurm list --all` and resubmit without --key if still needed.
-3. Use hitl-slurm status ID or hitl-slurm wait ID. Wait returns nonzero on
-   failure. If a listed job has an `error`, its state is the last known
+   A `SUBMISSION_FAILED` result means no job remains active for that attempt.
+   Check `reason` and any outputs, fix the problem and resubmit without --key if needed.
+   Reusing the failed key will only report the same failed attempt.
+3. Use hitl-slurm status ID or hitl-slurm wait ID. Check `reason` for scheduling
+   delays. Compare `submitted_at` with `observed_at` for job age. The scheduler's
+   `elapsed_seconds` measures execution time. Wait prints progress to stderr,
+   returns final JSON on stdout and exits nonzero on failure. Progress may be
+   buffered. Use status for detailed failure `outcomes` and exit codes.
+   If a listed job has an `error`, its state is the last known
    state. Monitor other jobs independently and retry verification of that
    job before finishing. Do not resubmit just because monitoring failed.
-   Inspect your job's logs at the returned path. Keep scientific
+   Inspect `stdout` and `stderr` or use `stdout_pattern` and `stderr_pattern`
+   inside the returned `logs` directory for array tasks. Files may only
+   appear once execution begins. Keep scientific
    outputs in their approved workspace locations.
 4. Use hitl-slurm cancel ID for unneeded work. Finish all jobs and verify
    their outputs before requesting phase review.

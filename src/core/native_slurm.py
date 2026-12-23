@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,7 @@ from core.hitl_run_control import (
     require_local_cleanup,
 )
 from core.hitl_util import atomic_write_json, utc_now
+from core.security import sanitize_text
 from core.slurm_resources import ScorerResources
 
 NATIVE = "dsi-slurm-native"
@@ -36,7 +39,12 @@ check hitl-slurm list for active experiments. Use hitl-slurm list --all
 to see all experiments in this run, including jobs finished during handoff.
 Use hitl-slurm submit SCRIPT followed by hitl-slurm wait JOB_ID for preprocessing,
 smoke tests, training and preflight. Use hitl-slurm status JOB_ID or hitl-slurm cancel JOB_ID
-as needed. Set resources with #SBATCH in SCRIPT. Use explicit shared paths
+as needed. After SUBMISSION_FAILED, check outputs and submit normally without --key
+if still needed. For an uncertain response retry only with the printed --key.
+Check reason and elapsed_seconds in status. Inspect stdout and stderr at the
+returned paths or array patterns. After replacement, resume pending requests
+first, then check list --all when authorized before submitting more work.
+Set resources with #SBATCH in SCRIPT. Use explicit shared paths
 for the research environment. Keep scientific results in the requested paths.
 Do not submit directly with sbatch or srun, use SSH, run heavy work locally,
 or invoke the sealed scorer. Wait for every job before hitl-finish-phase.
@@ -47,11 +55,68 @@ TERMINAL = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
 POLL_SECONDS = 15
 CLEANUP_SECONDS = 60
 SUBMISSION_ABSENCE_CHECKS = 3
+INTERRUPTED_REASON = "Submission was interrupted and cleanup was confirmed"
 _SERVICES: dict[Path, NativeSlurm] = {}
+
+
+@dataclass(frozen=True)
+class QueueRow:
+    jid: str
+    name: str
+    state: str
+    cwd: str
+    reason: str | None
+    elapsed: int | None
+
+
+def _elapsed(value):
+    # squeue uses [days-][hours:]minutes:seconds.
+    match = re.fullmatch(r"(?:(?:(\d{1,8})-)?(\d{1,2}):)?([0-5]?\d):([0-5]\d)", value)
+    if match:
+        days, hours, minutes, seconds = map(int, match.groups("0"))
+        return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+    return None
+
+
+def _finished_at(value):
+    # sacct's default End is local time on the controller.
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _diagnostic(text):
+    return " ".join(sanitize_text(text).split())[:500]
 
 
 class SlurmError(RuntimeError):
     """A scheduler operation failed or could not be verified."""
+
+
+class SubmissionFailed(SlurmError):
+    """Submission failed and no allocation remains outstanding."""
+
+    def __init__(self, job, message):
+        super().__init__(message)
+        self.job = job
+
+
+def worker_state(job):
+    """Translate a registry snapshot without changing recovery or accounting."""
+    state = job["state"]
+    if job["done"]:
+        if job.get("interrupted_submission") or state in {"REJECTED", "ABANDONED"}:
+            return "SUBMISSION_FAILED"
+        if state in {"STOPPED", "CANCELLED"}:
+            return "CANCELLED"
+        return "COMPLETED" if state == "COMPLETED" else "FAILED"
+    # Slurm itself can report STOPPED for a still-live job.
+    if job.get("interrupted_submission") or state in {"SUBMITTING", "HELD"}:
+        return "SUBMITTING"
+    if set(state.split(",")) & {"RUNNING", "COMPLETING", "STAGE_OUT"}:
+        return "RUNNING"
+    return "PENDING"
 
 
 def _scorer_launch_result(job):
@@ -149,6 +214,7 @@ class NativeSlurm:
         self.jobs = {}
         self.cluster = ""
         self.accounting_since = {}
+        self.observations = {}
         self.scorer_options: tuple[str, ...] = ()
 
     def abort(self, error):
@@ -197,6 +263,8 @@ class NativeSlurm:
         atomic_write_json(directory / "job.json", record)
         job.update(record)
         self.jobs[job["key"]] = job
+        if job["done"]:
+            self.observations.pop(job["key"], None)
         self._publish()
 
     def _publish(self):
@@ -239,16 +307,18 @@ class NativeSlurm:
 
     def _queue(self, timeout=20):
         result = self.command("squeue", "--local", "-h", "-u", self.user,
-                              "--states=all", "-o", "%i|%j|%T|%Z", timeout=timeout)
+                              "--states=all", "-o", "%i|%j|%T|%M|%r|%Z", timeout=timeout)
         rows = []
         for line in result.stdout.splitlines():
             if not line.strip():
                 continue
-            parts = line.split("|", 3)
-            if len(parts) != 4 or not parts[0].split("_")[0].split("+")[0].isdigit():
+            parts = line.split("|", 5)
+            if len(parts) != 6 or not parts[0].split("_")[0].split("+")[0].isdigit():
                 raise SlurmError("Unexpected squeue output, cannot verify job ownership")
-            task, name, state, directory = parts
-            rows.append((task.split("_")[0].split("+")[0], name, state, directory))
+            task, name, state, elapsed, reason, directory = parts
+            reason = None if reason in {"", "None", "N/A", "(null)"} else reason
+            rows.append(QueueRow(task.split("_")[0].split("+")[0], name, state, directory,
+                                 reason, _elapsed(elapsed)))
         return rows
 
     def check_workspace(self):
@@ -257,9 +327,9 @@ class NativeSlurm:
             rows = self._queue()
             known = {("neurico-" + j["key"], j["cwd"]) for j in self.jobs.values()
                      if not j["done"]}
-            unknown = [jid for jid, name, state, cwd in rows
-                       if state not in TERMINAL and (name, cwd) not in known
-                       and (cwd == str(self.root) or cwd.startswith(str(self.root) + "/"))]
+            unknown = [r.jid for r in rows
+                       if r.state not in TERMINAL and (r.name, r.cwd) not in known
+                       and (r.cwd == str(self.root) or r.cwd.startswith(str(self.root) + "/"))]
             if unknown:
                 raise SlurmError("Review untracked Slurm jobs in this workspace before proceeding: "
                                  + ", ".join(sorted(set(unknown))))
@@ -270,54 +340,76 @@ class NativeSlurm:
         if (job["cluster"], job["user"], job["workspace"]) != (self.cluster, self.user, str(self.root)):
             raise SlurmError(f"Wrong workspace, cluster or user for job {job['id']}")
         tag = "neurico-" + job["key"]
-        matches = [(jid, state) for jid, name, state, cwd in rows
-                   if name == tag and cwd == job["cwd"]]
+        matches = [r for r in rows if r.name == tag and r.cwd == job["cwd"]]
         jid = job["id"]
         if not jid:
             if job["state"] != "SUBMITTING" or any(
-                name == tag and cwd != job["cwd"] for _, name, _, cwd in rows
+                r.name == tag and r.cwd != job["cwd"] for r in rows
             ):
                 raise SlurmError(f"Conflicting scheduler identity for {tag}. Check the job manually.")
-            ids = {jid for jid, _ in matches}
+            ids = {r.jid for r in matches}
             if not ids:
                 return None
             if len(ids) != 1:
                 raise SlurmError(f"Cannot resolve interrupted submission {tag}. Check Slurm accounting.")
             jid = ids.pop()
         if not re.fullmatch("[0-9]+", jid) or any(
-            (name != tag or cwd != job["cwd"]) for i, name, _, cwd in rows if i == jid
-        ) or any(i != jid for i, _ in matches):
+            (r.name != tag or r.cwd != job["cwd"]) for r in rows if r.jid == jid
+        ) or any(r.jid != jid for r in matches):
             raise SlurmError(f"Conflicting scheduler identity for {tag} ({jid}). Check the job manually.")
         if not job["id"]:
             self._save(job, id=jid, interrupted_submission=True)
-        states = {state for _, state in matches}
-        active = states - TERMINAL
+        active = {r.state for r in matches} - TERMINAL
         if active:
             state = ",".join(sorted(active))
             if state != job["state"]:
                 self._save(job, state=state)
+            reasons = sorted({r.reason for r in matches if r.state == "PENDING" and r.reason})
+            self.observations[job["key"]] = dict(
+                observed_at=utc_now(),
+                reason=_diagnostic(", ".join(reasons)) if reasons else None,
+                elapsed_seconds=max((r.elapsed for r in matches
+                                     if r.state in active and r.elapsed is not None), default=None),
+            )
             return True
         return False
 
     def _account(self, job):
         result = self.command("sacct", "-X", "-n", "-P", "-j", job["id"],
-                              "-o", "JobID,JobName%64,State,ExitCode")
+                              "-o", "JobID,JobName%64,State,ExitCode,ElapsedRaw,End")
         outcomes = []
+        durations, ends = [], []
         for line in result.stdout.splitlines():
             fields = line.split("|")
-            if len(fields) != 4 or fields[1] != "neurico-" + job["key"]:
+            if len(fields) < 4 or fields[1] != "neurico-" + job["key"]:
                 continue
-            task, _, raw, code = fields
+            task, _, raw, code = fields[:4]
             if task.split("_")[0] != job["id"]:
                 continue
             state = raw.split()[0] if raw else ""
             if state not in TERMINAL:
                 return
             outcomes.append((task, state, code))
+            if len(fields) > 4 and re.fullmatch(r"[0-9]{1,12}", fields[4]):
+                durations.append(int(fields[4]))
+            if len(fields) > 5 and (end := _finished_at(fields[5])):
+                ends.append(end)
         if outcomes:
-            failure = next((s for _, s, code in outcomes if s != "COMPLETED" or code != "0:0"), None)
-            self._save(job, done=True, state=("FAILED" if failure == "COMPLETED" else failure)
-                       or "COMPLETED", outcomes=outcomes)
+            state, reason = "COMPLETED", None
+            for _, raw, code in outcomes:
+                if raw == "COMPLETED" and code == "0:0":
+                    continue
+                state = "FAILED" if raw == "COMPLETED" else raw
+                reason = state
+                if state == "FAILED" and re.fullmatch(r"\d+:\d+", code):
+                    status, signal = code.split(":")
+                    if signal != "0":
+                        reason = f"Process terminated by signal {signal}"
+                    elif status != "0":
+                        reason = f"Process exited with code {status}"
+                break
+            self._save(job, done=True, state=state, reason=reason, outcomes=outcomes,
+                       elapsed_seconds=max(durations, default=None), finished_at=max(ends, default=None))
 
     def _refresh_job(self, job, rows):
         if self._inspect(job, rows):
@@ -332,6 +424,7 @@ class NativeSlurm:
             raise SlurmError(f"No terminal accounting for {job['id']}. Check sacct before retrying.")
         if job["state"] != "ACCOUNTING":
             self._save(job, state="ACCOUNTING")
+        self.observations[job["key"]] = dict(observed_at=utc_now(), reason="Waiting for final results")
 
     def _refresh_jobs(self, jobs, *, phase_finish=False):
         """Under the service lock, return per-job errors for this observation only."""
@@ -365,6 +458,10 @@ class NativeSlurm:
             jobs = [j for j in self.jobs.values() if j["kind"] == kind and not j["done"]]
             errors = self._refresh_jobs(jobs, phase_finish=phase_finish)
             if errors:
+                if phase_finish:
+                    raise SlurmError("Cannot verify all experiments. " + self.describe_jobs(
+                        [j for j in jobs if not j["done"]], errors
+                    ) + ". Retry monitoring before finishing.")
                 raise SlurmError("; ".join(
                     f"{j['id'] or j['key']}: {errors[j['key']]}" for j in jobs if j["key"] in errors
                 ))
@@ -407,10 +504,14 @@ class NativeSlurm:
                             # Each remaining intent was absent in every snapshot.
                             # Release requires a durable ID.
                             if checks >= SUBMISSION_ABSENCE_CHECKS:
-                                self._save(job, done=True, state="ABANDONED")
+                                self._save(job, done=True, state="ABANDONED", reason=INTERRUPTED_REASON)
                                 continue
                         elif not active:
-                            self._save(job, done=True, state="STOPPED" if token in sent else "INACTIVE")
+                            reason = "Cancelled by runtime" if token in sent else "Final outcome unavailable"
+                            if job.get("interrupted_submission"):
+                                reason = job.get("reason") or INTERRUPTED_REASON
+                            self._save(job, done=True, state="STOPPED" if token in sent else "INACTIVE",
+                                       reason=reason)
                             continue
                         elif sent.get(token) and job["state"] != "COMPLETING":
                             failures.append(f"{job['id']}: {sent[token]}")
@@ -446,7 +547,7 @@ class NativeSlurm:
                     self.abort(error)
                 raise error
 
-    def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None):
+    def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None, array=None):
         with self.lock:
             raise_if_hitl_run_stop_requested()
             if self.closed or kind not in ("experiment", "scorer") or not re.fullmatch("[a-f0-9]{32}", key):
@@ -457,16 +558,16 @@ class NativeSlurm:
                         or job["script"] != str(script)):
                     raise SlurmError("Submission key is already in use")
                 if not job["id"] or job.get("interrupted_submission"):
-                    # Never submit twice after losing sbatch's response. Any
-                    # orphan recovered by tag is still held, so cancel it.
+                    # Reconcile a lost reply or failed submission before
+                    # allowing the worker to start a new attempt.
                     self.cancel(kind=kind, key=key)
-                    raise SlurmError(f"Submission {key} ended as {job['state']}. Use a fresh key.")
+                    raise SubmissionFailed(job, "This submission did not succeed.")
                 return job
             cwd = Path(cwd or self.root).resolve()
             job = dict(version=2, launch=self.launch, workspace=str(self.root), cwd=str(cwd),
                        kind=kind, stage=stage, metadata=metadata or {}, user=self.user, cluster=self.cluster,
                        script=str(script), key=key, id="", state="SUBMITTING", done=False,
-                       submitted_at=utc_now())
+                       submitted_at=utc_now(), array=array)
             self._save(job)
             directory = self._directory(job)
             result = self.command(
@@ -476,8 +577,9 @@ class NativeSlurm:
                 cwd=cwd, check=False,
             )
             if result.returncode:
-                self._save(job, state="REJECTED", done=True)
-                raise SlurmError("sbatch rejected the job: " + result.stderr.strip()[:500])
+                reason = _diagnostic(result.stderr) or "Scheduler rejected the job"
+                self._save(job, state="REJECTED", done=True, reason=reason)
+                raise SubmissionFailed(job, reason)
             jid, _, cluster = result.stdout.strip().partition(";")
             if not jid.isdigit() or (cluster and cluster != self.cluster):
                 raise SlurmError("Cannot verify sbatch response for neurico-" + key)
@@ -485,9 +587,19 @@ class NativeSlurm:
             raise_if_hitl_run_stop_requested()
             try:
                 self.command("scontrol", "release", jid)
-            except SlurmError:
-                self.cancel(kind=kind, key=key)
-                raise
+            except SlurmError as exc:
+                if kind == "scorer":
+                    self.cancel(kind=kind, key=key)
+                    raise
+                # Preserve the failed attempt even if cancellation updates HELD
+                # to a queue state or cleanup must continue on the next launch.
+                job["interrupted_submission"] = True
+                job["reason"] = "Submission could not be completed"
+                try:
+                    self._save(job)
+                finally:
+                    self.cancel(kind=kind, key=key)
+                raise SubmissionFailed(job, "Experiment submission failed.") from exc
             self._save(job, state="PENDING")
             return job
 
@@ -500,10 +612,57 @@ class NativeSlurm:
         with self.lock:
             return [j for j in self._experiment_jobs() if not j["done"]]
 
-    def _summary(self, job, error=None):
-        fields = ("id", "key", "state", "done", "script", "stage", "metadata")
+    def describe_jobs(self, jobs, errors=None):
+        """Compact last-known feedback. Never contact Slurm during a handoff."""
+        lines = []
+        if errors:
+            jobs = sorted(jobs, key=lambda job: job["key"] not in errors)
+        for job in jobs[:20]:
+            info = self._summary(job, compact=True)
+            label = f"{job['id'] or job['key']} ({info['state']})"
+            details = [label, _diagnostic(Path(job.get("script", "")).name)[:80]]
+            error = (errors or {}).get(job["key"])
+            if error:
+                details.append("verification failed: " + _diagnostic(error))
+            elif info.get("reason"):
+                details.append(info["reason"][:100])
+            if info.get("elapsed_seconds") is not None:
+                details.append(f"elapsed {info['elapsed_seconds']}s")
+            lines.append(" ".join(details))
+        if len(jobs) > 20:
+            lines.append(f"{len(jobs) - 20} more (see hitl-slurm list)")
+        return ", ".join(lines)
+
+    def _summary(self, job, error=None, *, compact=False):
+        fields = ("id", "key", "done", "script", "stage", "metadata")
         summary = {k: job[k] for k in fields}
+        summary["state"] = worker_state(job)
+        state = job["state"]
+        summary["submitted_at"] = job.get("submitted_at")
+        summary["reason"] = None
+        if job["done"]:
+            summary.update(reason=job.get("reason"), elapsed_seconds=job.get("elapsed_seconds"),
+                           finished_at=job.get("finished_at"))
+        else:
+            summary.update(self.observations.get(job["key"], {}))
+        if summary["state"] == "FAILED":
+            summary["reason"] = summary["reason"] or (
+                "Final outcome unavailable" if state == "INACTIVE" else state)
+            if not compact and job.get("outcomes"):
+                summary["outcomes"] = job["outcomes"]
+        elif state == "ACCOUNTING":
+            summary["reason"] = "Waiting for final results"
+        elif summary["state"] in {"PENDING", "RUNNING"} and state != summary["state"]:
+            summary["reason"] = summary["reason"] or state
         summary["logs"] = str(self._directory(job).relative_to(self.root))
+        if job["id"]:
+            # Slurm expands %a to NO_VAL outside arrays. Unknown layouts
+            # (including older submissions) get a pattern rather than a guess.
+            ordinary = job.get("array") is False
+            index = "4294967294" if ordinary else "*"
+            prefix = f"{summary['logs']}/slurm_{job['id']}_{index}"
+            summary["stdout" if ordinary else "stdout_pattern"] = prefix + ".out"
+            summary["stderr" if ordinary else "stderr_pattern"] = prefix + ".err"
         if error:
             summary["error"] = error
         return summary
@@ -515,23 +674,32 @@ class NativeSlurm:
             jobs = self._experiment_jobs()
             errors = self._refresh_jobs(jobs)
             result = {"active": [
-                self._summary(j, errors.get(j["key"])) for j in jobs if not j["done"]
+                self._summary(j, errors.get(j["key"]), compact=True) for j in jobs if not j["done"]
             ]}
             if payload.get("all") is True:
                 result["inactive"] = [
-                    self._summary(j, errors.get(j["key"])) for j in reversed(jobs) if j["done"]
+                    self._summary(j, compact=True) for j in reversed(jobs) if j["done"]
                 ]
             return result
         if operation == "submit":
             script = (self.root / payload["script"]).resolve()
             if not script.is_relative_to(self.root) or not script.is_file():
                 raise SlurmError("Expected a batch script in this workspace")
+            array = False
             for line in script.read_text().splitlines():
+                if line.lstrip().startswith(("#SBATCH", "#SLURM")) and re.search(
+                    r"\s(?:--array\b|-a)", line
+                ):
+                    array = True
                 if line.lstrip().startswith("#SBATCH") and re.search(
                     r"\s(?:--clusters?\b|-M|hetjob\b)", line
                 ):
                     raise SlurmError("Managed jobs must target one local Slurm cluster.")
-            job = self.submit("experiment", script, key=payload["key"], stage=stage, metadata=metadata)
+            try:
+                job = self.submit("experiment", script, key=payload["key"], stage=stage,
+                                  metadata=metadata, array=array)
+            except SubmissionFailed as exc:
+                return self._summary(exc.job)
         else:
             job = next((j for j in reversed(self._experiment_jobs())
                         if j["id"] and j["id"] == payload.get("id")), None)
