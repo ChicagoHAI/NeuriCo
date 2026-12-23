@@ -26,7 +26,10 @@ Never run the sealed scorer yourself.
    If the runtime confirms cleanup and asks for a fresh key, check
    `hitl-slurm list --all` and resubmit without --key if still needed.
 3. Use hitl-slurm status ID or hitl-slurm wait ID. Wait returns nonzero on
-   failure. Inspect your job's logs at the returned path. Keep scientific
+   failure. If a listed job has an `error`, its state is the last known
+   state. Monitor other jobs independently and retry verification of that
+   job before finishing. Do not resubmit just because monitoring failed.
+   Inspect your job's logs at the returned path. Keep scientific
    outputs in their approved workspace locations.
 4. Use hitl-slurm cancel ID for unneeded work. Finish all jobs and verify
    their outputs before requesting phase review.

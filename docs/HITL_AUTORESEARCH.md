@@ -108,6 +108,11 @@ worker replacement, use `--all` to check for jobs that finished during the
 handoff. Both views exclude private scoring jobs and earlier launches.
 Workers use `hitl-slurm submit SCRIPT`, then
 `hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
+Status and wait check only the requested experiment. If verification fails
+for one job, both list views include an `error` on that entry alongside its
+last known state. Other jobs still update. A failed shared queue query
+returns a command error. Phase completion requires a fresh check of all
+experiments and remains blocked by any active or unverifiable job.
 The helper returns a private log directory. Each submission has a `job.json`
 and separate output and error files under `.neurico/runs/<launch>/slurm/<submission>/`.
 Keep scientific outputs in the normal workspace locations.

@@ -319,32 +319,58 @@ class NativeSlurm:
             self._save(job, done=True, state=("FAILED" if failure == "COMPLETED" else failure)
                        or "COMPLETED", outcomes=outcomes)
 
+    def _refresh_job(self, job, rows):
+        if self._inspect(job, rows):
+            self.accounting_since.pop(job["key"], None)
+            return
+        self._account(job)
+        if job["done"]:
+            self.accounting_since.pop(job["key"], None)
+            return
+        start = self.accounting_since.setdefault(job["key"], time.monotonic())
+        if time.monotonic() - start > 120:
+            raise SlurmError(f"No terminal accounting for {job['id']}. Check sacct before retrying.")
+        if job["state"] != "ACCOUNTING":
+            self._save(job, state="ACCOUNTING")
+
+    def _refresh_jobs(self, jobs, *, phase_finish=False):
+        """Under the service lock, return per-job errors for this observation only."""
+        errors = {}
+        pending = []
+        for job in jobs:
+            if job["done"]:
+                continue
+            if job["id"] and not job.get("interrupted_submission"):
+                pending.append(job)
+                continue
+            # Lost sbatch responses leave held allocations. A failed lookup
+            # blocks finish, but must not shut down monitoring of other jobs.
+            try:
+                self.cancel(kind=job["kind"], key=job["key"], abort_on_failure=False)
+            except SlurmError as exc:
+                errors[job["key"]] = str(exc)
+
+        if pending or phase_finish:
+            # A shared queue failure invalidates the whole observation.
+            rows = self.check_workspace() if phase_finish else self._queue()
+            for job in pending:
+                try:
+                    self._refresh_job(job, rows)
+                except (SlurmError, OSError) as exc:
+                    errors[job["key"]] = str(exc) or type(exc).__name__
+        return errors
+
     def refresh(self, kind, *, phase_finish=False):
         with self.lock:
-            # A lost sbatch response leaves the allocation held. Reconcile it
-            # before list or phase finish can mistake it for runnable work.
-            for job in self.jobs.values():
-                if job["kind"] == kind and not job["done"] and not job["id"]:
-                    self.cancel(kind=kind, key=job["key"])
             jobs = [j for j in self.jobs.values() if j["kind"] == kind and not j["done"]]
-            if jobs or phase_finish:
-                rows = self.check_workspace() if phase_finish else self._queue()
-                for job in jobs:
-                    if not self._inspect(job, rows):
-                        self._account(job)
-                        if not job["done"]:
-                            start = self.accounting_since.setdefault(job["key"], time.monotonic())
-                            if time.monotonic() - start > 120:
-                                raise SlurmError(
-                                    f"No terminal accounting for {job['id']}. Check sacct before retrying."
-                                )
-                            if job["state"] != "ACCOUNTING":
-                                self._save(job, state="ACCOUNTING")
-                    else:
-                        self.accounting_since.pop(job["key"], None)
+            errors = self._refresh_jobs(jobs, phase_finish=phase_finish)
+            if errors:
+                raise SlurmError("; ".join(
+                    f"{j['id'] or j['key']}: {errors[j['key']]}" for j in jobs if j["key"] in errors
+                ))
             return [j for j in jobs if not j["done"]]
 
-    def cancel(self, *, kind=None, key=None):
+    def cancel(self, *, kind=None, key=None, abort_on_failure=True):
         """Acknowledge cleanup only after a fresh all-state queue check."""
         with self.lock:
             jobs = [j for j in self.jobs.values() if not j["done"]
@@ -416,7 +442,7 @@ class NativeSlurm:
             if failures:
                 detail = "; ".join(failures)
                 error = SlurmError(f"Slurm cleanup pending for {detail}. Check the queue and retry.")
-                if service_for(self.root) is self:
+                if abort_on_failure and service_for(self.root) is self:
                     self.abort(error)
                 raise error
 
@@ -474,21 +500,27 @@ class NativeSlurm:
         with self.lock:
             return [j for j in self._experiment_jobs() if not j["done"]]
 
-    def _summary(self, job):
+    def _summary(self, job, error=None):
         fields = ("id", "key", "state", "done", "script", "stage", "metadata")
         summary = {k: job[k] for k in fields}
         summary["logs"] = str(self._directory(job).relative_to(self.root))
+        if error:
+            summary["error"] = error
         return summary
 
     def worker_command(self, stage, payload, *, metadata):
         """Called under the service lock after validating the live invocation."""
         operation = payload.get("operation")
         if operation == "list":
-            self.refresh("experiment")
             jobs = self._experiment_jobs()
-            result = {"active": [self._summary(j) for j in jobs if not j["done"]]}
+            errors = self._refresh_jobs(jobs)
+            result = {"active": [
+                self._summary(j, errors.get(j["key"])) for j in jobs if not j["done"]
+            ]}
             if payload.get("all") is True:
-                result["inactive"] = [self._summary(j) for j in reversed(jobs) if j["done"]]
+                result["inactive"] = [
+                    self._summary(j, errors.get(j["key"])) for j in reversed(jobs) if j["done"]
+                ]
             return result
         if operation == "submit":
             script = (self.root / payload["script"]).resolve()
@@ -508,7 +540,9 @@ class NativeSlurm:
             if operation == "cancel":
                 self.cancel(kind="experiment", key=job["key"])
             elif operation == "status":
-                self.refresh("experiment")
+                errors = self._refresh_jobs([job])
+                if errors:
+                    raise SlurmError(errors[job["key"]])
             else:
                 raise SlurmError("Unsupported Slurm operation")
         return self._summary(job)
