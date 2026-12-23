@@ -20,6 +20,7 @@ Usage (inside Docker):
 Supported agents: resource_finder, experiment_runner, paper_writer, comment_handler
 """
 
+from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Any, Optional
 import argparse
@@ -325,6 +326,9 @@ def run_prebuilt_cli_agent(
             open(log_file, "w", encoding="utf-8") as log_f,
             open(transcript_file, "w", encoding="utf-8") as transcript_f,
         ):
+            # Until we observe the worker exit, every unwind must stop its group.
+            terminate = True
+            writer = reader = None
             try:
                 process = subprocess.Popen(
                     command_argv,
@@ -349,101 +353,118 @@ def run_prebuilt_cli_agent(
                         "HITL run stopped because its provider was unavailable."
                     ) from exc
                 raise
-            trace_outcome["process_started"] = True
-            if tracker is not None:
-                tracker.mark_running(process.pid)
-
-            agy_turn = AgyTurn() if provider == "agy" else None
-            writer = None
-            input_failed = threading.Event()
-
-            def _send_agy_prompt() -> None:
-                # agy may emit its init event before consuming a large prompt.
-                # Keep draining stdout and monitoring the deadline concurrently.
-                try:
-                    with process.stdin:
-                        process.stdin.write(encode_agent_prompt(provider, prompt))
-                except (OSError, ValueError):
-                    input_failed.set()
-
-            if process.stdin is not None:
-                if agy_turn is not None:
-                    writer = threading.Thread(target=_send_agy_prompt, daemon=True)
-                    writer.start()
-                else:
-                    process.stdin.write(encode_agent_prompt(provider, prompt))
-                    process.stdin.close()
-
-            output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
-
-            def _drain_output() -> None:
-                assert process.stdout is not None
-                try:
-                    for line in iter(process.stdout.readline, ""):
-                        if line:
-                            if agy_turn is not None:
-                                agy_turn.feed(line)
-                            sanitized_line = sanitize_text(line)
-                            output_queue.put(sanitized_line)
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    output_queue.put(None)
-
-            def _flush_output() -> None:
-                while True:
-                    try:
-                        line = output_queue.get_nowait()
-                    except queue.Empty:
-                        return
-                    if line is None:
-                        continue
-                    write_agent_console(line, prefix=output_prefix, end="")
-                    log_f.write(line)
-                    transcript_f.write(line)
-
-            reader = threading.Thread(target=_drain_output, daemon=True)
-            reader.start()
-
-            deadline = (start_time + timeout) if timeout is not None else None
-            while True:
-                _flush_output()
-                poll = getattr(process, "poll", None)
-                return_code = poll() if callable(poll) else process.wait(timeout=0)
-                if return_code is not None:
-                    break
-                if hitl_run_stop_requested():
-                    stopped = True
-                    break
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                if deadline is not None and time.time() >= deadline:
-                    timed_out = True
-                    break
-                time.sleep(0.05)
-
             try:
-                return_code, background_processes_terminated = finish_cli_process(
-                    process, terminate=timed_out or stopped or cancelled
-                )
-            except OSError as error:
-                if defer_provider_failure_to_runtime or process_env.get("NEURICO_HITL_URL"):
-                    from core.hitl_run_control import record_local_cleanup_failure
+                trace_outcome["process_started"] = True
+                if tracker is not None:
+                    tracker.mark_running(process.pid)
 
-                    record_local_cleanup_failure(work_dir, process.pid, error)
-                raise
-            if writer is not None:
-                writer.join(timeout=5)
-            reader.join(timeout=5)
+                agy_turn = AgyTurn() if provider == "agy" else None
+                input_failed = threading.Event()
+
+                def _send_agy_prompt() -> None:
+                    # agy may emit its init event before consuming a large prompt.
+                    # Keep draining stdout and monitoring the deadline concurrently.
+                    try:
+                        with process.stdin:
+                            process.stdin.write(encode_agent_prompt(provider, prompt))
+                    except (OSError, ValueError):
+                        input_failed.set()
+
+                if process.stdin is not None:
+                    if agy_turn is not None:
+                        writer = threading.Thread(target=_send_agy_prompt, daemon=True)
+                        writer.start()
+                    else:
+                        try:
+                            process.stdin.write(encode_agent_prompt(provider, prompt))
+                            process.stdin.close()
+                        except BrokenPipeError:
+                            if not defer_provider_failure_to_runtime:
+                                raise
+                            input_failed.set()
+
+                output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+
+                def _drain_output() -> None:
+                    assert process.stdout is not None
+                    try:
+                        for line in iter(process.stdout.readline, ""):
+                            if line:
+                                if agy_turn is not None:
+                                    agy_turn.feed(line)
+                                sanitized_line = sanitize_text(line)
+                                output_queue.put(sanitized_line)
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        output_queue.put(None)
+
+                def _flush_output() -> None:
+                    while True:
+                        try:
+                            line = output_queue.get_nowait()
+                        except queue.Empty:
+                            return
+                        if line is None:
+                            continue
+                        write_agent_console(line, prefix=output_prefix, end="")
+                        log_f.write(line)
+                        transcript_f.write(line)
+
+                reader = threading.Thread(target=_drain_output, daemon=True)
+                reader.start()
+
+                deadline = (start_time + timeout) if timeout is not None else None
+                while True:
+                    _flush_output()
+                    poll = getattr(process, "poll", None)
+                    return_code = poll() if callable(poll) else process.wait(timeout=0)
+                    if return_code is not None:
+                        terminate = False
+                        break
+                    if hitl_run_stop_requested():
+                        stopped = True
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    if deadline is not None and time.time() >= deadline:
+                        timed_out = True
+                        break
+                    if input_failed.is_set():
+                        break
+                    time.sleep(0.05)
+            finally:
+                try:
+                    return_code, background_processes_terminated = finish_cli_process(
+                        process, terminate=terminate
+                    )
+                except OSError as error:
+                    if defer_provider_failure_to_runtime or process_env.get("NEURICO_HITL_URL"):
+                        from core.hitl_run_control import record_local_cleanup_failure
+
+                        record_local_cleanup_failure(work_dir, process.pid, error)
+                    raise
+                finally:
+                    for thread, pipe in ((writer, process.stdin), (reader, process.stdout)):
+                        if thread is not None and thread.ident is not None:
+                            thread.join(timeout=5)
+                            if thread.is_alive():
+                                continue
+                        if pipe is not None:
+                            # A failed prompt write may leave buffered data.
+                            with suppress(OSError):
+                                pipe.close()
             _flush_output()
 
         elapsed = time.time() - start_time
         protocol_error = None
-        if agy_turn is not None and return_code == 0 and not (stopped or timed_out or cancelled):
+        if not (stopped or timed_out or cancelled) and (
+            input_failed.is_set() or (writer is not None and writer.is_alive())
+        ):
+            protocol_error = f"{provider} did not receive the full worker prompt"
+        elif agy_turn is not None and return_code == 0 and not (stopped or timed_out or cancelled):
             try:
-                if input_failed.is_set() or (writer is not None and writer.is_alive()):
-                    raise ValueError("agy did not receive the full worker prompt")
                 agy_turn.response()
             except ValueError as exc:
                 protocol_error = str(exc)

@@ -862,8 +862,9 @@ def test_held_request_and_phase_lock_block_submission(tmp_path, scheduler, monke
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("prior_plan", [False, True])
 @pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("broken_pipe", [False, True])
 def test_live_replacement_during_real_slurm_wait(
-    tmp_path, scheduler, mode, prior_plan, focused, monkeypatch,
+    tmp_path, scheduler, mode, prior_plan, focused, broken_pipe, monkeypatch,
 ):
     """A provider dies mid-wait. Only the local helper should be killed."""
     from core.agent_runner import run_prebuilt_cli_agent
@@ -915,29 +916,40 @@ def test_live_replacement_during_real_slurm_wait(
                 assert job["id"] == "100"
                 assert job["metadata"]["attempt_id"] == "attempt_001"
                 assert env["NEURICO_SLURM_OWNER"] not in (scheduler.history["100"] / "job.json").read_text()
-                return run_prebuilt_cli_agent(
+                result = run_prebuilt_cli_agent(
                     command_argv=[sys.executable, "-c", """
 import os, subprocess, sys, time
 from pathlib import Path
 Path('.neurico/worker-pgid').write_text(str(os.getpgrp()))
-waiter = subprocess.Popen(['hitl-slurm', 'wait', '100'])
+waiter = subprocess.Popen(['hitl-slurm', 'wait', '100'], stdin=subprocess.DEVNULL)
 for _ in range(100):
     if Path('.neurico/wait-observed').exists() and waiter.poll() is None:
+        if sys.argv[1] == "broken":
+            os.close(0)
+            time.sleep(10)
+            Path('.neurico/late-write').touch()
         sys.exit(11)
     time.sleep(.05)
 waiter.terminate()
 sys.exit(20)
-"""],
-                    work_dir=tmp_path, prompt=prompt, env=env, provider="codex",
+""", "broken" if broken_pipe else "exit"],
+                    work_dir=tmp_path, prompt=prompt + ("x" * 2_000_000 if broken_pipe else ""),
+                    env=env, provider="codex",
                     defer_provider_failure_to_runtime=True, timeout=10,
                     log_file=private / "worker.log", transcript_file=private / "transcript.log",
                 )
+                if broken_pipe:
+                    assert result["provider_process_failed"] and not result["success"]
+                    assert "full worker prompt" in result["error"]
+                    assert not (private / "late-write").exists()
+                return result
 
             assert len(launches) == 2
             assert (private / "wait-observed").exists()
             with pytest.raises(ProcessLookupError):
                 os.killpg(int((private / "worker-pgid").read_text()), 0)
-            assert "local processes have stopped" in prompt
+            if not broken_pipe:
+                assert "local processes have stopped" in prompt
             assert "hitl-slurm list --all" in prompt and "100" in prompt
             assert "expired" in cli(launches[0], "hitl-slurm", "list", "--all", ok=False)
             assert env["NEURICO_SLURM_OWNER"] != launches[0]["NEURICO_SLURM_OWNER"]

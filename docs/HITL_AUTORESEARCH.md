@@ -114,6 +114,11 @@ Keep scientific outputs in the normal workspace locations.
 
 When a provider exits on a POSIX host, NeuriCo checks that its local process
 group is empty. This check cannot detect a process that detached from the group.
+The same cleanup runs if tracking, prompt delivery or logging fails after launch.
+If a managed worker closes its input before receiving the full prompt, the
+runtime treats that as a provider failure after confirming cleanup. The usual
+replacement rules and three-consecutive-failure limit apply.
+
 A replacement in the same run can monitor or cancel existing allocations,
 even if the previous worker exited during a local `hitl-slurm wait`. The
 runtime blocks phase finish while any experiment is active or unverified.
