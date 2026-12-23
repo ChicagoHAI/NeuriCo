@@ -849,6 +849,96 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, fo
     assert slurm.service_for(tmp_path) is None
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+def test_registry_corruption_blocks_hitl_after_verified_cleanup(tmp_path, scheduler, mode, focused):
+    from core.runner import ResearchRunner
+
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.use_github = False
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {
+        "title": "Study", "metadata": {"local_workspace": str(tmp_path)},
+    }}
+    runner.runs_dir = tmp_path.parent
+
+    def resume():
+        runner.run_research("idea", hitl_mode=mode, hitl_autoresearch="cli",
+                            focused_autoresearch=focused)
+
+    old = slurm.NativeSlurm(tmp_path, "history")
+    old.connect()
+    old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+    old.cancel()
+    history = scheduler.history["100"] / "job.json"
+    original = history.read_bytes()
+    history.write_text("{")
+    scheduler.keep_scorer = True
+    for kind in ("experiment", "scorer", "experiment"):
+        service = slurm.NativeSlurm(tmp_path, uuid4().hex)
+        service.connect()
+        service.submit(kind, "job.sh", stage=kind, key=uuid4().hex)
+    damaged = scheduler.history["103"] / "job.json"
+    saved = damaged.read_bytes()
+    damaged.write_text(json.dumps({**json.loads(saved), "kind": []}))
+
+    boundary = "core.hitl_autoresearch.finalize_previous_budget_exhaustion_if_needed"
+    with patch(boundary, side_effect=RuntimeError("reached HITL recovery")) as recovery:
+        with pytest.raises(slurm.SlurmError) as error:
+            resume()
+        recovery.assert_not_called()
+        assert str(history) in str(error.value) and str(damaged) in str(error.value)
+        assert history.read_text() == "{" and json.loads(damaged.read_text())["kind"] == []
+        assert list(scheduler.live) == ["103"]
+        for jid in ("101", "102"):
+            assert json.loads((scheduler.history[jid] / "job.json").read_text())["state"] == "STOPPED"
+        assert slurm.service_for(tmp_path) is None
+
+        damaged.write_bytes(saved)
+        with pytest.raises(slurm.SlurmError, match="Unreadable Slurm record"):
+            resume()
+        recovery.assert_not_called()
+        assert not scheduler.live
+        history.write_bytes(original)
+        with pytest.raises(RuntimeError, match="reached HITL recovery"):
+            resume()
+        recovery.assert_called_once()
+        assert sorted(c[-1] for c in scheduler.calls if c[0] == "scancel") == ["100", "101", "102", "103"]
+
+
+@pytest.mark.parametrize("problem", ["read", "version", "path", "duplicate", "encoding", "symlink"])
+def test_registry_errors_reported_with_cancellation_conflicts(tmp_path, scheduler, problem):
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    for _ in range(3):
+        old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+    path = scheduler.history["100"] / "job.json"
+    record = json.loads(path.read_text())
+    if problem == "read":
+        path.unlink()
+        path.mkdir()
+    elif problem == "encoding":
+        path.write_bytes(b"\xff")
+    elif problem == "symlink":
+        target = path.rename(path.with_suffix(".backup"))
+        path.symlink_to(target)
+    elif problem == "duplicate":
+        other = slurm.NativeSlurm(tmp_path, "other")
+        other.connect()
+        other.submit("experiment", "job.sh", stage="execution", key=record["key"])
+    else:
+        record.update({"version": 99} if problem == "version" else {"launch": "elsewhere"})
+        path.write_text(json.dumps(record))
+    scheduler.live["101"] = "foreign", "RUNNING", "/other"
+    with pytest.raises(slurm.SlurmError) as error:
+        with slurm.managed_compute(tmp_path, "restart", "local"):
+            pytest.fail("unresolved records must block switching back to local")
+    assert str(path) in str(error.value) and "Conflicting" in str(error.value)
+    assert scheduler.cancelled == {"102"}
+    if problem == "duplicate":
+        assert str(scheduler.history["103"] / "job.json") in str(error.value)
+
+
 def test_pending_phase_cannot_switch_backend(tmp_path, scheduler):
     from core.hitl_runtime_state import HitlRuntimeState
 

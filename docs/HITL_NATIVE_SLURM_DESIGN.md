@@ -43,6 +43,11 @@ The local process cleanup rule applies to managed HITL workers with or without S
 
 Reuse [NativeSlurm.jobs](../src/core/native_slurm.py) under the workspace lease. It stores active and inactive records keyed by submission UUID. Keep `job.json` as the durable record and `compute.json` as the derived live summary. Do not create a registry per phase or transfer records on replacement.
 
+On restart, validate each job record independently. Leave unreadable or invalid
+records untouched. If multiple outstanding records share a submission key,
+skip all of them. Cancel the remaining verified jobs, then report record paths
+and cleanup failures together. Unresolved errors block HITL recovery.
+
 | Data | How the runtime uses it |
 | --- | --- |
 | Submission key, launch, Slurm ID, cluster, user, job tag and working directory | Identify the allocation, deduplicate retries and verify ownership before cancellation. |

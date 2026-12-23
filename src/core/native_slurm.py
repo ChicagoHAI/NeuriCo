@@ -288,11 +288,17 @@ class NativeSlurm:
         runs = self.root / ".neurico" / "runs"
         if not runs.exists():
             return
+        errors = []
+        outstanding = {}
         for path in runs.glob("*/slurm/*/job.json"):
             try:
-                job = json.loads(path.read_text())
-            except (ValueError, OSError) as exc:
-                raise SlurmError(f"Unreadable Slurm record {path}") from exc
+                if path.is_symlink() or path.resolve() != path:
+                    errors.append(f"Invalid Slurm record {path}")
+                    continue
+                job = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, OSError, RecursionError) as exc:
+                errors.append(f"Unreadable Slurm record {path}: {exc}")
+                continue
             if isinstance(job, dict) and job.get("version") == 1 and isinstance(job.get("owner"), str):
                 # v1 used a worker invocation ID for every non-scorer job.
                 job["kind"] = "scorer" if job.pop("owner") == "scorer" else "experiment"
@@ -302,16 +308,29 @@ class NativeSlurm:
                     or job.get("kind") not in ("experiment", "scorer")
                     or not all(isinstance(job.get(k), str) for k in fields)
                     or type(job.get("done")) is not bool or self._directory(job) != path.parent
-                    or path.resolve() != path or not re.fullmatch("[a-f0-9]{32}", job["key"])
-                    or job["key"] in self.jobs):
-                raise SlurmError(f"Invalid Slurm record {path}")
+                    or not re.fullmatch("[a-f0-9]{32}", job["key"])):
+                errors.append(f"Invalid Slurm record {path}")
+                continue
             if not job["done"]:
-                self.jobs[job["key"]] = job
+                outstanding.setdefault(job["key"], []).append(job)
+
+        # Never let scan order decide which of two conflicting records owns a job.
+        for key, records in outstanding.items():
+            if len(records) > 1:
+                paths = [str(self._directory(job) / "job.json") for job in records]
+                errors.append("Duplicate active Slurm records: " + ", ".join(paths))
+                continue
+            self.jobs[key] = records[0]
         if self.jobs:
-            self.connect()
-            self.cancel()
+            try:
+                self.connect()
+                self.cancel()
+            except (SlurmError, OSError) as exc:
+                errors.append(str(exc))
             self.interrupted = [j["id"] for j in self.jobs.values()
                                 if j["kind"] == "experiment" and j["state"] == "STOPPED"]
+        if errors:
+            raise SlurmError("Slurm recovery blocked: " + "; ".join(errors))
         if self.jobs or compute_state(self.root).get("backend") == NATIVE:
             self.check_workspace()
 
