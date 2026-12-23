@@ -46,6 +46,7 @@ TERMINAL = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
             "NODE_FAIL", "OUT_OF_MEMORY", "REVOKED", "TIMEOUT"}
 POLL_SECONDS = 15
 CLEANUP_SECONDS = 60
+SUBMISSION_ABSENCE_CHECKS = 3
 _SERVICES: dict[Path, NativeSlurm] = {}
 
 
@@ -264,22 +265,31 @@ class NativeSlurm:
                                  + ", ".join(sorted(set(unknown))))
             return rows
 
-    def _inspect(self, job, rows):
+    def _inspect(self, job, rows) -> bool | None:
+        """Return activity, or None for a missing, never-released submission."""
         if (job["cluster"], job["user"], job["workspace"]) != (self.cluster, self.user, str(self.root)):
             raise SlurmError(f"Wrong workspace, cluster or user for job {job['id']}")
         tag = "neurico-" + job["key"]
         matches = [(jid, state) for jid, name, state, cwd in rows
                    if name == tag and cwd == job["cwd"]]
-        if not job["id"]:
+        jid = job["id"]
+        if not jid:
+            if job["state"] != "SUBMITTING" or any(
+                name == tag and cwd != job["cwd"] for _, name, _, cwd in rows
+            ):
+                raise SlurmError(f"Conflicting scheduler identity for {tag}. Check the job manually.")
             ids = {jid for jid, _ in matches}
+            if not ids:
+                return None
             if len(ids) != 1:
                 raise SlurmError(f"Cannot resolve interrupted submission {tag}. Check Slurm accounting.")
-            self._save(job, id=ids.pop())
-        jid = job["id"]
+            jid = ids.pop()
         if not re.fullmatch("[0-9]+", jid) or any(
             (name != tag or cwd != job["cwd"]) for i, name, _, cwd in rows if i == jid
         ) or any(i != jid for i, _ in matches):
             raise SlurmError(f"Conflicting scheduler identity for {tag} ({jid}). Check the job manually.")
+        if not job["id"]:
+            self._save(job, id=jid, interrupted_submission=True)
         states = {state for _, state in matches}
         active = states - TERMINAL
         if active:
@@ -311,6 +321,11 @@ class NativeSlurm:
 
     def refresh(self, kind, *, phase_finish=False):
         with self.lock:
+            # A lost sbatch response leaves the allocation held. Reconcile it
+            # before list or phase finish can mistake it for runnable work.
+            for job in self.jobs.values():
+                if job["kind"] == kind and not job["done"] and not job["id"]:
+                    self.cancel(kind=kind, key=job["key"])
             jobs = [j for j in self.jobs.values() if j["kind"] == kind and not j["done"]]
             if jobs or phase_finish:
                 rows = self.check_workspace() if phase_finish else self._queue()
@@ -339,14 +354,25 @@ class NativeSlurm:
                 return
             deadline = time.monotonic() + CLEANUP_SECONDS
             sent = set()
+            checks = 0
             try:
                 while jobs:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise SlurmError("Timed out waiting for cancellation")
                     rows = self._queue(timeout=min(20, remaining))
+                    checks += 1
                     for job in jobs[:]:
-                        if not self._inspect(job, rows):
+                        active = self._inspect(job, rows)
+                        if active is None:
+                            # Every remaining intent was checked in every snapshot.
+                            # Release requires a durable ID, so an absent intent
+                            # cannot have been released by this controller.
+                            if checks < SUBMISSION_ABSENCE_CHECKS:
+                                continue
+                            self._save(job, done=True, state="ABANDONED")
+                            jobs.remove(job)
+                        elif not active:
                             self._save(job, done=True, state="STOPPED" if job["key"] in sent else "INACTIVE")
                             jobs.remove(job)
                         elif job["key"] not in sent:
@@ -375,11 +401,11 @@ class NativeSlurm:
                 if (job["kind"] != kind or job["launch"] != self.launch
                         or job["script"] != str(script)):
                     raise SlurmError("Submission key is already in use")
-                if not job["id"]:
+                if not job["id"] or job.get("interrupted_submission"):
                     # Never submit twice after losing sbatch's response. Any
                     # orphan recovered by tag is still held, so cancel it.
                     self.cancel(kind=kind, key=key)
-                    raise SlurmError(f"Interrupted submission {key} was cancelled. Use a fresh key.")
+                    raise SlurmError(f"Submission {key} ended as {job['state']}. Use a fresh key.")
                 return job
             cwd = Path(cwd or self.root).resolve()
             job = dict(version=2, launch=self.launch, workspace=str(self.root), cwd=str(cwd),

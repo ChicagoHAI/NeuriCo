@@ -72,6 +72,15 @@ lost HTTP response using the same key. A replacement can monitor the same
 allocation while the controller remains alive. After controller restart,
 reconcile and cancel previous allocations before continuing.
 
+An interrupted `SUBMITTING` record can have no ID if the controller exited
+before calling `sbatch` or lost its response. NeuriCo cannot have released
+that job because release follows the durable ID write. Cleanup checks the
+queue three times, three seconds apart. If the submission is absent throughout,
+it records `ABANDONED` and allows recovery. A unique match is cancelled and
+checked for termination. An outage or conflicting identity blocks recovery.
+The same cleanup applies if a live worker lists jobs after a lost response.
+Use a fresh submission key after cleanup.
+
 Keep stdout, stderr and job metadata under that private directory. Preserve
 scientific outputs in their existing workspace paths so HITL fingerprints and
 reviews them. The legacy top-level `dsi-slurm-artifacts/` directory would change

@@ -127,7 +127,11 @@ record.
 
 After a controller interruption, launch the same workspace again. NeuriCo
 cancels verified outstanding jobs before existing HITL recovery. It does
-not adopt prior allocations. If cleanup cannot be confirmed, check the
+not adopt prior allocations. When submission was interrupted before a job ID
+was saved, NeuriCo checks the queue up to three times, three seconds apart.
+If all three checks succeed and find no matching job, the registry marks
+the submission `ABANDONED`. A matching held job is cancelled.
+If cleanup cannot be confirmed, check the
 reported job ID or `neurico-<submission>` tag with the same cluster account,
 restore scheduler access and retry. NeuriCo never cancels untracked jobs by
 directory alone. Direct shell submissions bypass tracking.

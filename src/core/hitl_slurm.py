@@ -33,7 +33,7 @@ def main(argv=None):
                 return int(wait and result["state"] != "COMPLETED")
             time.sleep(15)
     except HitlToolClientError as exc:
-        if "key" in payload:
+        if "key" in payload and "fresh key" not in str(exc):
             print(f"Retry the same submission with --key {payload['key']}", file=sys.stderr)
         return runtime_error("hitl-slurm", str(exc))
 

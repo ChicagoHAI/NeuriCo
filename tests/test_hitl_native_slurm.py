@@ -337,6 +337,126 @@ def test_restart_before_backend_change(tmp_path, scheduler, lost):
     assert sum(args[0] == "scancel" for args in scheduler.calls) == 1
 
 
+def interrupted_intent(service, kind="experiment"):
+    """Crash after the durable intent and before sbatch can receive it."""
+    key = uuid4().hex
+    with patch.object(service, "command", side_effect=InterruptedError("before sbatch")):
+        with pytest.raises(InterruptedError, match="before sbatch"):
+            service.submit(kind, "job.sh", stage=kind, key=key)
+    return service._directory(service.jobs[key]) / "job.json"
+
+
+@pytest.mark.parametrize("kind", ["experiment", "scorer"])
+@pytest.mark.parametrize("backend", ["local", slurm.NATIVE])
+def test_restart_abandons_unsubmitted_intent(tmp_path, scheduler, kind, backend):
+    old = slurm.NativeSlurm(tmp_path, "previous")
+    old.connect()
+    path = interrupted_intent(old, kind)
+    scheduler.live["789"] = ("unrelated", "RUNNING", "/other")
+    with slurm.managed_compute(tmp_path, "restart", backend):
+        record = json.loads(path.read_text())
+        assert record["done"] and record["state"] == "ABANDONED" and not record["id"]
+        assert not slurm.compute_state(tmp_path).get("jobs")
+    assert slurm.time.sleep.call_count == 2
+    slurm.NativeSlurm(tmp_path, "again").recover()
+    assert slurm.time.sleep.call_count == 2
+    assert list(scheduler.live) == ["789"]
+    assert {a[0] for a in scheduler.calls} <= {"scontrol", "squeue"}
+    assert not any(a[:2] == ["scontrol", "release"] for a in scheduler.calls)
+
+
+@pytest.mark.parametrize("kind", ["experiment", "scorer"])
+def test_held_job_appears_on_last_check(tmp_path, scheduler, kind):
+    old = slurm.NativeSlurm(tmp_path, "previous")
+    old.connect()
+    scheduler.lose_response = True
+    with pytest.raises(slurm.SlurmError, match="timed out"):
+        old.submit(kind, "job.sh", stage=kind, key=uuid4().hex)
+    restart = slurm.NativeSlurm(tmp_path, "restart")
+    queue = restart._queue
+    with patch.object(restart, "_queue", side_effect=[[], [], queue(), [], []]) as poll:
+        restart.recover()
+    assert poll.call_count == 5  # two misses, discovery, confirmation, workspace check
+    record = json.loads((scheduler.history["100"] / "job.json").read_text())
+    assert record["id"] == "100" and record["state"] == "STOPPED" and record["done"]
+    assert not scheduler.live
+    assert sum(a[0] == "scancel" for a in scheduler.calls) == 1
+    assert not any(a[:2] == ["scontrol", "release"] for a in scheduler.calls)
+
+
+@pytest.mark.parametrize("problem", ["outage", "wrong_directory", "duplicate", "wrong_user",
+                                      "wrong_cluster", "invalid_state"])
+def test_interrupted_intent_requires_verified_absence(tmp_path, scheduler, problem):
+    old = slurm.NativeSlurm(tmp_path, "previous")
+    old.connect()
+    path = interrupted_intent(old)
+    record = json.loads(path.read_text())
+    tag = "neurico-" + record["key"]
+    if problem in {"wrong_user", "wrong_cluster", "invalid_state"}:
+        record[{"wrong_user": "user", "wrong_cluster": "cluster", "invalid_state": "state"}[problem]] = "other"
+        path.write_text(json.dumps(record))
+    elif problem == "wrong_directory":
+        scheduler.live["100"] = (tag, "PENDING", "/other")
+    elif problem == "duplicate":
+        scheduler.live["100"] = scheduler.live["101"] = (tag, "PENDING", str(tmp_path))
+    else:
+        slurm.time.sleep.side_effect = lambda seconds: setattr(scheduler, "offline", True)
+    with pytest.raises(slurm.SlurmError, match="cleanup pending"):
+        slurm.NativeSlurm(tmp_path, "restart").recover()
+    assert json.loads(path.read_text()) == record
+    assert not any(a[0] == "scancel" for a in scheduler.calls)
+    if problem == "outage":
+        scheduler.offline = False
+        slurm.time.sleep.reset_mock(side_effect=True)
+        slurm.NativeSlurm(tmp_path, "retry").recover()
+        assert slurm.time.sleep.call_count == 2
+        assert json.loads(path.read_text())["state"] == "ABANDONED"
+
+
+def test_interrupted_intent_deadline_keeps_record_pending(tmp_path, scheduler):
+    service = slurm.NativeSlurm(tmp_path, "previous")
+    service.connect()
+    path = interrupted_intent(service)
+    slurm.time.monotonic = Mock(side_effect=[0, 0, 1, slurm.CLEANUP_SECONDS])
+    with pytest.raises(slurm.SlurmError, match="Timed out waiting for cancellation"):
+        service.cancel()
+    assert not json.loads(path.read_text())["done"]
+
+
+def test_retry_interrupted_submission_requires_new_key(tmp_path, scheduler, monkeypatch, capsys):
+    from core import hitl_slurm
+    from core.hitl_tool_client import HitlToolClientError
+
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        path = interrupted_intent(service)
+        key = json.loads(path.read_text())["key"]
+        with pytest.raises(slurm.SlurmError, match="ABANDONED") as error:
+            service.submit("experiment", "job.sh", stage="experiment", key=key)
+        monkeypatch.setattr(hitl_slurm, "post_to_runtime", Mock(side_effect=HitlToolClientError(
+            f"HITL_ERROR command_rejected\n{error.value}"
+        )))
+        assert hitl_slurm.main(["submit", "job.sh", "--key", key]) != 0
+        output = capsys.readouterr()
+        assert "fresh key" in output.out and "Retry the same submission" not in output.err
+        job = service.submit("experiment", "job.sh", stage="experiment", key=uuid4().hex)
+        assert job["state"] == "PENDING"
+        assert sum(a[0] == "sbatch" for a in scheduler.calls) == 1
+
+
+def test_live_list_reconciles_lost_sbatch_response(tmp_path, scheduler):
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        scheduler.lose_response = True
+        key = uuid4().hex
+        with pytest.raises(slurm.SlurmError, match="timed out"):
+            service.submit("experiment", "job.sh", stage="execution", key=key)
+        listing = service.worker_command("execution", {"operation": "list", "all": True}, metadata={})
+        assert not listing["active"] and listing["inactive"][0]["state"] == "STOPPED"
+        assert not scheduler.live
+        with pytest.raises(slurm.SlurmError, match="fresh key"):
+            service.submit("experiment", "job.sh", stage="execution", key=key)
+        assert sum(a[0] == "sbatch" for a in scheduler.calls) == 1
+
+
 def test_reused_id_never_cancelled(tmp_path, scheduler):
     old = slurm.NativeSlurm(tmp_path, "interrupted")
     old.connect()
@@ -508,14 +628,17 @@ def test_interrupted_scoring_discards_existing_output(tmp_path, scheduler, isola
 
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
-@pytest.mark.parametrize("entry", [
-    "hitl_research", "hitl_autoresearch", "hitl_continue_autoresearch", "hitl_construct_baseline",
+@pytest.mark.parametrize(("entry", "focused"), [
+    ("hitl_research", False), ("hitl_research", True),
+    ("hitl_autoresearch", False), ("hitl_autoresearch", True),
+    ("hitl_continue_autoresearch", None), ("hitl_construct_baseline", None),
 ])
-def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, monkeypatch):
+def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, focused, monkeypatch):
     from core.runner import ResearchRunner
 
     old = slurm.NativeSlurm(tmp_path, "interrupted")
     old.connect()
+    unsubmitted = interrupted_intent(old, "scorer")
     old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
 
     runner = ResearchRunner.__new__(ResearchRunner)
@@ -535,6 +658,7 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, mo
 
     def verify(*args, **kwargs):
         assert not scheduler.live
+        assert json.loads(unsubmitted.read_text())["state"] == "ABANDONED"
         assert slurm.service_for(tmp_path).interrupted == ["100"]
         assert slurm.service_for(tmp_path).scorer_options == resources.arguments()
         raise ReachedRecovery
@@ -543,6 +667,8 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, mo
     monkeypatch.setattr(boundary, check)
     resources = ScorerResources(gpu_count=0, cpus=3)
     run_args = {entry: "cli", "scorer_resources": resources.to_dict()}
+    if focused is not None:
+        run_args["focused_autoresearch"] = focused
     scheduler.offline = True
     with pytest.raises(slurm.SlurmError, match="cleanup pending"):
         runner.run_research("idea", hitl_mode=mode, **run_args)
