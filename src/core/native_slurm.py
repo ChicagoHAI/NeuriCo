@@ -24,6 +24,7 @@ from uuid import uuid4
 from core.compute_backend import normalize_compute_backend
 from core.hitl_paths import hitl_run_control_dir
 from core.hitl_run_control import (
+    HitlRunStopRequested,
     active_hitl_run_stop_control,
     hitl_run_stop_requested,
     raise_if_hitl_run_stop_requested,
@@ -562,6 +563,9 @@ class NativeSlurm:
                 self._save_accounting(job, *accounting)
                 self.accounting_since.pop(key, None)
                 return
+            # Reconciliation can issue another queue query. Cleanup must still
+            # be able to use the same helper after Stop.
+            raise_if_hitl_run_stop_requested()
             if self._reconcile_preemption(job, rows, accounting, previous):
                 self.accounting_since.pop(key, None)
                 return
@@ -585,6 +589,7 @@ class NativeSlurm:
                 continue
             # Lost sbatch responses leave held allocations. A failed lookup
             # blocks finish, but must not shut down monitoring of other jobs.
+            raise_if_hitl_run_stop_requested()
             try:
                 self.cancel(kind=job["kind"], key=job["key"], abort_on_failure=False)
             except SlurmError as exc:
@@ -592,16 +597,23 @@ class NativeSlurm:
 
         if pending or phase_finish:
             # A shared queue failure invalidates the whole observation.
+            raise_if_hitl_run_stop_requested()
             try:
                 rows = self.check_workspace() if phase_finish else self._queue()
             except (SlurmError, OSError):
                 self.preemption_checks.clear()
+                raise_if_hitl_run_stop_requested()
                 raise
             for job in pending:
+                # On Stop, unwind the lock before starting another job's poll.
+                raise_if_hitl_run_stop_requested()
                 try:
                     self._refresh_job(job, rows)
                 except (SlurmError, OSError) as exc:
                     errors[job["key"]] = str(exc) or type(exc).__name__
+        # Stop can also arrive during the last poll, including an empty queue
+        # check at phase finish. Never return a partial or stopped observation.
+        raise_if_hitl_run_stop_requested()
         return errors
 
     def refresh(self, kind, *, phase_finish=False):
@@ -945,7 +957,10 @@ class NativeSlurm:
             while not job["done"]:
                 if hitl_run_stop_requested():
                     return {"stopped": True, "return_code": None}
-                self.refresh("scorer")
+                try:
+                    self.refresh("scorer")
+                except HitlRunStopRequested:
+                    return {"stopped": True, "return_code": None}
                 if not job["done"]:
                     for _ in range(POLL_SECONDS * 4):
                         if hitl_run_stop_requested():

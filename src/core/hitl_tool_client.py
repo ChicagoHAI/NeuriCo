@@ -39,6 +39,9 @@ def command_error(command_name: str, problem: str, example: str) -> int:
 
 
 def runtime_error(command_name: str, problem: str) -> int:
+    if problem.startswith("HITL_RUN_STOPPED"):
+        print(problem)
+        return 2
     if problem.startswith("HITL_ERROR"):
         first_line, _, rest = problem.partition("\n")
         print(first_line)

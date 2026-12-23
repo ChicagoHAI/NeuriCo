@@ -8912,6 +8912,8 @@ class HitlRuntime:
         )
 
     def _start_idea_tool_server(self) -> None:
+        from core.hitl_run_control import HitlRunStopRequested
+
         runtime = self
         token = secrets.token_urlsafe(24)
         max_request_bytes = 1_000_000
@@ -9104,6 +9106,8 @@ class HitlRuntime:
                         )
                         return
                     self._send_json(404, {"error": f"Unknown HITL endpoint: {self.path}"})
+                except HitlRunStopRequested as exc:
+                    self._send_json(409, {"error": f"HITL_RUN_STOPPED\n{exc}"})
                 except HitlActiveWorkerRequestError as exc:
                     self._send_json(
                         409,

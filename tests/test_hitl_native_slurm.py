@@ -2858,6 +2858,205 @@ def cleanup_clock(scheduler):
     return clock
 
 
+@pytest.fixture(params=["user_requested", "budget_exhausted"])
+def monitoring_stop(tmp_path, cleanup_clock, request, monkeypatch):
+    from core import hitl_run_control as control
+    from core.hitl_lock import hitl_workspace_run_lease
+
+    run = control.HitlRunStopControl(tmp_path, "run")
+    clock = Mock(time=lambda: 1_800_000_000 + cleanup_clock(), monotonic=cleanup_clock)
+    monkeypatch.setattr(control, "time", clock)
+    with hitl_workspace_run_lease(tmp_path, owner={"request_id": "run"}), control.activate_hitl_run_stop_control(run):
+        run.configure_budget(60 if request.param == "budget_exhausted" else None)
+
+        def stop():
+            assert not run.requested()
+            if request.param == "budget_exhausted":
+                cleanup_clock.return_value = 60
+            else:
+                # A different process writes the Stop request on behalf of the UI.
+                control.HitlRunStopControl(tmp_path, "run").request(requested_by="interface")
+
+        yield stop
+        assert run.requested() and run.stop_reason() == request.param
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("operation", ["list", "finish"])
+def test_stop_during_accounting_releases_lock_for_cleanup(
+    tmp_path, scheduler, cleanup_clock, monitoring_stop, monkeypatch, mode, focused, operation,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from core.hitl_run_control import HitlRunStopRequested
+
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        accepted = Mock()
+        monkeypatch.setattr(runtime, "_finish_tool_phase_locked", accepted)
+        owner = runtime._slurm_owner
+        try:
+            for _ in range(7):
+                runtime.slurm_command(dict(operation="submit", script="job.sh", key=uuid4().hex, owner=owner))
+            # Six jobs awaiting accounting and one still using compute.
+            scheduler.live = {"106": scheduler.live["106"]}
+            entered, stopping = Event(), Event()
+            queries, cancellations = [], []
+
+            def dispatch(argv, **kwargs):
+                if argv[0] == "sacct" and not cancellations:
+                    queries.append(argv[argv.index("-j") + 1])
+                    entered.set()
+                    assert stopping.wait(5)
+                    slurm.time.sleep(kwargs["timeout"])
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+                if argv[0] == "scancel":
+                    cancellations.append((argv[-1], cleanup_clock()))
+                return scheduler(argv, **kwargs)
+
+            def cleanup():
+                assert entered.wait(5)
+                monitoring_stop()
+                start = cleanup_clock()
+                stopping.set()
+                service.cancel()
+                return start
+
+            service.run = dispatch
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(cleanup)
+                with pytest.raises(HitlRunStopRequested):
+                    if operation == "list":
+                        runtime.slurm_command(dict(operation="list", owner=owner))
+                    else:
+                        runtime.finish_tool_phase({}, invocation=owner)
+                start = future.result(timeout=5)
+            assert queries == ["100"]
+            assert cancellations == [("106", start + 20)]
+            assert not scheduler.live and not service.outstanding_experiments()
+            assert not service.failure
+            accepted.assert_not_called()
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("boundary", ["empty", "last", "preemption"])
+def test_stop_at_last_phase_poll(
+    tmp_path, scheduler, cleanup_clock, monitoring_stop, monkeypatch, mode, focused, boundary,
+):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        accepted = Mock(return_value={"final": True})
+        monkeypatch.setattr(runtime, "_finish_tool_phase_locked", accepted)
+        try:
+            if boundary != "empty":
+                service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+                scheduler.live.clear()
+            if boundary == "preemption":
+                scheduler.score_state = "PREEMPTED"
+                assert service.refresh("experiment")
+                cleanup_clock.return_value = slurm.POLL_SECONDS
+            calls = []
+
+            def dispatch(argv, **kwargs):
+                response = scheduler(argv, **kwargs)
+                calls.append(argv[0])
+                if argv[0] == ("squeue" if boundary == "empty" else "sacct"):
+                    monitoring_stop()
+                return response
+
+            service.run = dispatch
+            proc = subprocess.run(["hitl-finish-phase", "--summary", "ready"],
+                                  env=runtime.idea_tool_env(), cwd=tmp_path,
+                                  text=True, capture_output=True, timeout=10)
+            service.run = scheduler
+            assert proc.returncode == 2 and "HITL_RUN_STOPPED" in proc.stdout, proc
+            assert "retry" not in proc.stdout.lower()
+            assert calls == (["squeue"] if boundary == "empty" else ["squeue", "sacct"])
+            accepted.assert_not_called()
+            service.cancel()
+            assert not service.outstanding_experiments()
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_stop_during_status_then_cleanup_retry(tmp_path, scheduler, monitoring_stop, outage):
+    from core.hitl_run_control import HitlRunStopRequested
+
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    job = service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+    scheduler.live.clear()
+
+    def stop_during_queue(argv, **kwargs):
+        assert argv[0] == "squeue"
+        monitoring_stop()
+        scheduler.offline = outage
+        return scheduler(argv, **kwargs)
+
+    service.run = stop_during_queue
+    with pytest.raises(HitlRunStopRequested):
+        service.worker_command("execution", dict(operation="status", id="100"), metadata={})
+    assert not job["done"] and not any(c[0] == "sacct" for c in scheduler.calls)
+    service.run = scheduler
+    if outage:
+        with pytest.raises(slurm.SlurmError, match="cleanup pending"):
+            service.close()
+        assert not json.loads((scheduler.history["100"] / "job.json").read_text())["done"]
+        scheduler.offline = False
+    scheduler.live["100"] = "neurico-" + job["key"], "REQUEUED", str(tmp_path)
+    service.close()
+    assert scheduler.cancelled == {"100"} and job["done"]
+
+
+def test_stop_between_interrupted_submissions(tmp_path, scheduler, monitoring_stop):
+    from core.hitl_run_control import HitlRunStopRequested
+
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    first, second = interrupted_intent(service), interrupted_intent(service)
+    cancel = service.cancel
+
+    def resolve_one(**kwargs):
+        monitoring_stop()
+        cancel(**kwargs)
+
+    with patch.object(service, "cancel", side_effect=resolve_one), pytest.raises(HitlRunStopRequested):
+        service.refresh("experiment")
+    assert json.loads(first.read_text())["done"]
+    assert not json.loads(second.read_text())["done"]
+    service.close()
+    assert json.loads(second.read_text())["done"]
+
+
+def test_stop_during_scorer_queue_check(tmp_path, scheduler, monitoring_stop):
+    scheduler.keep_scorer = True
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        calls = []
+
+        def dispatch(argv, **kwargs):
+            response = scheduler(argv, **kwargs)
+            calls.append(argv[0])
+            if argv[0] == "squeue" and calls.count("squeue") == 1:
+                monitoring_stop()
+            return response
+
+        service.run = dispatch
+        assert service.score(tmp_path, ["python", "eval.py"], None) == {"stopped": True, "return_code": None}
+        assert calls[-4:] == ["squeue", "scancel", "squeue", "sacct"]
+        assert not scheduler.live and not service.failure
+
+
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
 @pytest.mark.parametrize("action", ["stop", "abandon", "cancel"])

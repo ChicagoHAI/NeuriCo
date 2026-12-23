@@ -201,6 +201,12 @@ a registered ID still applies.
 
 ## Lifecycle
 
+Monitoring checks for Stop and budget expiry between scheduler calls and
+before returning a phase-finish observation. A call already in progress can
+run until its timeout. Once Stop is observed, monitoring releases the service
+lock so cleanup can run. Cancellation and recovery still verify termination,
+including when monitoring was already reconciling an interrupted submission.
+
 | Event | Required ordering |
 | --- | --- |
 | Normal phase finish | Block new submissions while checking all experiments. Require zero active or unresolved experiments before fingerprinting and review. |

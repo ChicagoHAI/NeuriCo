@@ -53,7 +53,7 @@ def main(argv=None):
                 previous, last_report = current, now
             time.sleep(15)
     except HitlToolClientError as exc:
-        if "key" in payload and not str(exc).startswith("HITL_WORKER_REQUEST_ACTIVE"):
+        if "key" in payload and not str(exc).startswith(("HITL_WORKER_REQUEST_ACTIVE", "HITL_RUN_STOPPED")):
             print(str(exc), file=sys.stderr)
             print(f"If retrying this submission, use only --key {payload['key']}", file=sys.stderr)
             return 2
