@@ -429,8 +429,8 @@ class NativeSlurm:
             return True
         return False
 
-    def _held_array_tasks(self, job):
-        """Read Slurm's expanded membership before release, while all tasks are pending."""
+    def _held_job_tasks(self, job) -> list[int] | None:
+        """Return Slurm's task indices, or None only for a verified ordinary job."""
         for attempt in range(3):
             raise_if_hitl_run_stop_requested()
             try:
@@ -439,21 +439,25 @@ class NativeSlurm:
                     "-u", self.user, "--states=all", "-o", "%F|%K|%j|%T|%Z", timeout=5,
                 )
                 ids = set()
-                for line in result.stdout.splitlines():
+                rows = result.stdout.splitlines()
+                for line in rows:
                     fields = line.split("|", 4)
                     if (len(fields) != 5 or fields[0] != job["id"]
-                            or fields[2:] != ["neurico-" + job["key"], "PENDING", job["cwd"]]
-                            or not re.fullmatch(r"[0-9]{1,10}", fields[1])
+                            or fields[2:] != ["neurico-" + job["key"], "PENDING", job["cwd"]]):
+                        raise SlurmError("Invalid held job identity or state")
+                    if len(rows) == 1 and fields[1] == "N/A":
+                        return None
+                    if (not re.fullmatch(r"[0-9]{1,10}", fields[1])
                             or int(fields[1]) >= 0xfffffffe
                             or int(fields[1]) in ids):
                         raise SlurmError("Invalid held array task")
                     ids.add(int(fields[1]))
                 if ids:
                     return sorted(ids)
-                raise SlurmError("No held array tasks found")
+                raise SlurmError("No held job found")
             except (SlurmError, UnicodeError) as exc:
                 if attempt == 2:
-                    raise SlurmError("Could not verify Slurm array membership") from exc
+                    raise SlurmError("Could not verify held Slurm job layout") from exc
                 time.sleep(1)
 
     def _read_accounting(self, job, *, timeout=20):
@@ -732,7 +736,7 @@ class NativeSlurm:
                     self.abort(error)
                 raise error
 
-    def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None, array=None):
+    def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None):
         with self.lock:
             raise_if_hitl_run_stop_requested()
             if self.closed or kind not in ("experiment", "scorer") or not re.fullmatch("[a-f0-9]{32}", key):
@@ -752,7 +756,7 @@ class NativeSlurm:
             job = dict(version=2, launch=self.launch, workspace=str(self.root), cwd=str(cwd),
                        kind=kind, stage=stage, metadata=metadata or {}, user=self.user, cluster=self.cluster,
                        script=str(script), key=key, id="", state="SUBMITTING", done=False,
-                       submitted_at=utc_now(), array=array)
+                       submitted_at=utc_now(), array=None)
             self._save(job)
             directory = self._directory(job)
             result = self.command(
@@ -771,8 +775,12 @@ class NativeSlurm:
             self._save(job, id=jid, state="HELD")
             raise_if_hitl_run_stop_requested()
             try:
-                if array:
-                    self._save(job, array_task_ids=self._held_array_tasks(job))
+                if kind == "experiment":
+                    tasks = self._held_job_tasks(job)
+                    if tasks is None:
+                        self._save(job, array=False)
+                    else:
+                        self._save(job, array=True, array_task_ids=tasks)
                     raise_if_hitl_run_stop_requested()
                 self.command("scontrol", "release", jid)
             except (SlurmError, OSError) as exc:
@@ -782,8 +790,8 @@ class NativeSlurm:
                 # Preserve the failed attempt even if cancellation updates HELD
                 # to a queue state or cleanup must continue on the next launch.
                 job["interrupted_submission"] = True
-                job["reason"] = ("Could not verify Slurm array membership"
-                                 if array and "array_task_ids" not in job
+                job["reason"] = ("Could not verify or save held Slurm job layout"
+                                 if job["array"] is None
                                  else "Submission could not be completed")
                 try:
                     self._save(job)
@@ -875,24 +883,18 @@ class NativeSlurm:
             script = (self.root / payload["script"]).resolve()
             if not script.is_relative_to(self.root) or not script.is_file():
                 raise SlurmError("Expected a batch script in this workspace")
-            array = False
             for line in script.read_text().splitlines():
                 # Slurm stops reading directives at the first executable line.
                 line = line.lstrip()
                 if line and not line.startswith("#"):
                     break
-                if line.startswith(("#SBATCH", "#SLURM")):
-                    directive = line.removeprefix("#SBATCH") if line.startswith("#SBATCH") else line[6:]
-                    options = shlex.split(directive, comments=True)
-                    if any(opt == "--array" or opt.startswith(("--array=", "-a")) for opt in options):
-                        array = True
                 if line.startswith("#SBATCH") and re.search(
                     r"\s(?:--clusters?\b|-M|hetjob\b)", line
                 ):
                     raise SlurmError("Managed jobs must target one local Slurm cluster.")
             try:
                 job = self.submit("experiment", script, key=payload["key"], stage=stage,
-                                  metadata=metadata, array=array)
+                                  metadata=metadata)
             except SubmissionFailed as exc:
                 return self._summary(exc.job)
         else:

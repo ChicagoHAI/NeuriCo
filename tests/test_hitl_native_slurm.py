@@ -128,7 +128,8 @@ class Scheduler:
                 jid = next(arg.split("=")[1] for arg in argv if arg.startswith("--jobs="))
                 name, state, cwd = self.live[jid]
                 assert argv[-1] == "%F|%K|%j|%T|%Z"
-                output = "".join(f"{jid}|{i}|{name}|{state}|{cwd}\n" for i in self.array_ids[jid])
+                indices = self.array_ids.get(jid, ["N/A"])
+                output = "".join(f"{jid}|{i}|{name}|{state}|{cwd}\n" for i in indices)
                 return subprocess.CompletedProcess(argv, 0, output, "")
             assert "%i|%j|%T|%M|%r|%Z" in argv
             output = "".join(f"{i}|{name}|{state}|{self.elapsed.get(i, '0:00')}|"
@@ -150,8 +151,12 @@ class Scheduler:
             jid = argv[-1]
             record = json.loads((self.history[jid] / "job.json").read_text())
             assert record["id"] == jid and record["state"] == "HELD"
+            if record["kind"] == "experiment":
+                assert record["array"] is (jid in self.array_ids)
             if record.get("array"):
                 assert record["array_task_ids"] == sorted(self.array_ids[jid])
+            else:
+                assert "array_task_ids" not in record
             if record["kind"] == "scorer" and not self.keep_scorer:
                 cwd = Path(record["cwd"])
                 assert cwd != Path(record["workspace"])
@@ -1312,7 +1317,7 @@ def test_live_replacement_during_real_slurm_wait(
 
         def observe_wait(argv, **kwargs):
             response = scheduler(argv, **kwargs)
-            if argv[0] == "squeue" and scheduler.live:
+            if argv[0] == "squeue" and "--array" not in argv and scheduler.live:
                 (private / "wait-observed").touch()
             return response
 
@@ -1968,7 +1973,8 @@ def test_replacement_reconstructs_experiments(tmp_path, scheduler, mode, focused
             assert (tmp_path / first["stderr"]) == scheduler.history["100"] / "slurm_100_4294967294.err"
             for _ in range(2):
                 command("submit", "job.sh")
-            assert len([c for c in scheduler.calls if c[0] == "squeue"]) == 1
+            assert sum(c[0] == "squeue" and "--array" not in c for c in scheduler.calls) == 1
+            assert sum(c[0] == "squeue" and "--array" in c for c in scheduler.calls) == 3
             secret = "test-credential-123456789"
             monkeypatch.setenv("OPENAI_API_KEY", secret)
 
@@ -2072,10 +2078,13 @@ def test_feedback_array_logs_and_transient_updates(tmp_path, scheduler, directiv
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("directive", ["--array=1,4,9%2", "--arr=1,4,9", "-va1,4,9"])
 @pytest.mark.parametrize("final", ["success", "failure", "cancel", "requeue"])
-def test_managed_array_handoff_and_finish(tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, final):
+def test_managed_array_handoff_and_finish(
+    tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, final, directive,
+):
     PipelineState(tmp_path, focused_autoresearch=focused)
-    (tmp_path / "array.sh").write_text("#!/bin/bash\n#SBATCH --array=1,4,9%2\ntrue\n")
+    (tmp_path / "array.sh").write_text(f"#!/bin/bash\n#SBATCH {directive}\ntrue\n")
     scheduler.array_ids["100"] = [9, 1, 4]
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
         runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
@@ -2147,17 +2156,18 @@ def test_managed_array_handoff_and_finish(tmp_path, scheduler, cleanup_clock, mo
             runtime.clear_idea_tool_context()
 
 
+@pytest.mark.parametrize("indices", [None, [0]])
 @pytest.mark.parametrize("problem", ["empty", "duplicate", "wrong_id", "foreign", "bad_index",
-                                    "timeout", "transient", "write"])
-def test_held_array_verification_before_release(tmp_path, scheduler, problem):
-    scheduler.array_ids["100"] = [3]
-    (tmp_path / "array.sh").write_text("#!/bin/bash\n#SBATCH --array=3\ntrue\n")
+                                    "mixed", "wrong_cwd", "running", "timeout", "transient", "write"])
+def test_held_job_verification_before_release(tmp_path, scheduler, problem, indices):
+    if indices is not None:
+        scheduler.array_ids["100"] = indices
     attempts = 0
     write = slurm.atomic_write_json
 
     def fail_write(path, record):
-        if problem == "write" and "array_task_ids" in record:
-            raise OSError("membership write failed")
+        if problem == "write" and record.get("array") is not None:
+            raise OSError("layout write failed")
         write(path, record)
 
     def probe(argv, **kwargs):
@@ -2165,6 +2175,7 @@ def test_held_array_verification_before_release(tmp_path, scheduler, problem):
         result = scheduler(argv, **kwargs)
         if argv[0] == "squeue" and "--array" in argv:
             attempts += 1
+            index = "|0|" if indices else "|N/A|"
             if problem == "timeout":
                 raise subprocess.TimeoutExpired(argv, 5)
             if problem == "empty" or (problem == "transient" and attempts == 1):
@@ -2176,22 +2187,78 @@ def test_held_array_verification_before_release(tmp_path, scheduler, problem):
             elif problem == "foreign":
                 result.stdout = result.stdout.replace("neurico-", "other-")
             elif problem == "bad_index":
-                result.stdout = result.stdout.replace("|3|", "|[3-7]|")
+                result.stdout = result.stdout.replace(index, "|[3-7]|")
+            elif problem == "mixed":
+                result.stdout += result.stdout.replace(index, "|N/A|" if indices else "|0|")
+            elif problem == "wrong_cwd":
+                result.stdout = result.stdout.replace(str(tmp_path), "/different")
+            elif problem == "running":
+                result.stdout = result.stdout.replace("|PENDING|", "|RUNNING|")
         return result
 
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
         service.run = probe
-        payload = dict(operation="submit", script="array.sh", key=uuid4().hex)
+        payload = dict(operation="submit", script="job.sh", key=uuid4().hex)
         with patch.object(slurm, "atomic_write_json", fail_write):
             result = service.worker_command("execution", payload, metadata={})
         releases = [c for c in scheduler.calls if c[:2] == ["scontrol", "release"]]
         if problem == "transient":
             assert attempts == 2 and len(releases) == 1 and not result["done"]
+            assert service.jobs[result["key"]].get("array_task_ids") == indices
         else:
+            assert attempts == (1 if problem == "write" else 3)
             assert not releases and scheduler.cancelled == {"100"}
-            assert result["state"] == "SUBMISSION_FAILED" and "membership" in result["reason"]
+            assert result["state"] == "SUBMISSION_FAILED" and "held Slurm job layout" in result["reason"]
             retry = service.worker_command("execution", payload, metadata={})
             assert retry["state"] == "SUBMISSION_FAILED" and len(scheduler.history) == 1
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("interruption", ["stop", "crash"])
+def test_held_job_interruption(tmp_path, scheduler, mode, focused, interruption):
+    from core.hitl_run_control import HitlRunStopControl, HitlRunStopRequested, activate_hitl_run_stop_control
+
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    scheduler.array_ids["100"] = [0, 2, 4, 6]
+    (tmp_path / "job.sh").write_text("#!/bin/bash\n#SBATCH --array=0-6:2%2\ntrue\n")
+    control = HitlRunStopControl(tmp_path, "run")
+
+    def interrupt(argv, **kwargs):
+        response = scheduler(argv, **kwargs)
+        if argv[0] == "squeue" and "--array" in argv:
+            if interruption == "crash":
+                raise SystemExit
+            control.request(requested_by="test")
+        return response
+
+    # Simulate controller loss without running the normal service teardown.
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    service.run = interrupt
+    key = uuid4().hex
+    with activate_hitl_run_stop_control(control), patch.dict(slurm._SERVICES, {tmp_path.resolve(): service}):
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        try:
+            with pytest.raises(SystemExit if interruption == "crash" else HitlRunStopRequested):
+                runtime.slurm_command(dict(operation="submit", owner=runtime._slurm_owner,
+                                           key=key, script="job.sh"))
+        finally:
+            runtime.clear_idea_tool_context()
+        path = scheduler.history["100"] / "job.json"
+        held = json.loads(path.read_text())
+        assert held["state"] == "HELD" and not held["done"]
+        if interruption == "stop":
+            assert held["array_task_ids"] == [0, 2, 4, 6]
+            service.close()
+        else:
+            assert held["array"] is None and "array_task_ids" not in held
+    with slurm.managed_compute(tmp_path, "restart", slurm.NATIVE):
+        assert json.loads(path.read_text())["done"] and not scheduler.live
+        assert scheduler.cancelled == {"100"}
+        assert not any(c[:2] == ["scontrol", "release"] for c in scheduler.calls)
 
 
 @pytest.mark.parametrize("problem", ["missing", "duplicate", "conflict", "unexpected", "active"])
@@ -2199,7 +2266,7 @@ def test_array_partial_accounting_blocks_restart(tmp_path, scheduler, cleanup_cl
     old = slurm.NativeSlurm(tmp_path, "old")
     old.connect()
     scheduler.array_ids["100"] = list(range(0, 20, 2))
-    job = old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex, array=True)
+    job = old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
     scheduler.live.clear()
     rows = [(i, "COMPLETED", "0:0") for i in scheduler.array_ids["100"]]
     scheduler.array_results["100"] = rows[:-1] + {
@@ -2230,7 +2297,7 @@ def test_ordinary_job_ignores_array_examples(tmp_path, scheduler):
         result = service.worker_command("execution", dict(operation="submit", script="job.sh",
                                                         key=uuid4().hex), metadata={})
         assert "array_task_ids" not in service.jobs[result["key"]]
-    assert not any("--array" in c for c in scheduler.calls)
+    assert [c[0] for c in scheduler.calls if "--array" in c] == ["squeue"]
 
 
 def test_large_array_does_not_combine_incomplete_snapshots(tmp_path, scheduler):
@@ -2256,7 +2323,7 @@ def test_invalid_array_membership_does_not_block_other_cleanup(tmp_path, schedul
     old = slurm.NativeSlurm(tmp_path, "old")
     old.connect()
     scheduler.array_ids["100"] = [1, 2]
-    old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex, array=True)
+    old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
     old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
     path = scheduler.history["100"] / "job.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "array_task_ids": invalid}))
@@ -2487,7 +2554,7 @@ def test_restart_array_preemption(tmp_path, scheduler, cleanup_clock, state, cod
     scheduler.array_ids["100"] = [1, 9]
     old = slurm.NativeSlurm(tmp_path, "previous")
     old.connect()
-    job = old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex, array=True)
+    job = old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
     name, _, cwd = scheduler.live.pop("100")
     scheduler.live["100_1"] = name, state, cwd
     scheduler.array_results["100"] = [(1, state, code), (9, "PREEMPTED", "0:15")]
@@ -2508,7 +2575,7 @@ def test_array_preemption_evidence_resets(tmp_path, scheduler, cleanup_clock, ta
     scheduler.array_ids["100"] = [1, 9]
     service = slurm.NativeSlurm(tmp_path, "run")
     service.connect()
-    job = service.submit("experiment", "job.sh", stage="execution", key=uuid4().hex, array=True)
+    job = service.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
     name, _, cwd = scheduler.live.pop("100")
     scheduler.live["100_1"] = name, "COMPLETED", cwd
     scheduler.array_results["100"] = [(1, "COMPLETED", "0:0"), (9, "PREEMPTED", "0:15")]

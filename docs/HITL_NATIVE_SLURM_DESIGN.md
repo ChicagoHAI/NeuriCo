@@ -113,18 +113,24 @@ omit per-task outcomes. Use `status` for the full failure details.
 The job directory remains private to the runtime. The helper exposes experiment
 log locations relative to the workspace. For non-array scripts, `stdout` and
 `stderr` use Slurm's non-array index 4294967294. Array or unknown layouts
-receive filename patterns. The optional `array` flag captures the script layout
+receive filename patterns. The optional `array` flag captures the scheduler's layout
 at submission so later edits cannot change historical log paths.
 
 ### Array membership and completion
 
-Keep one registry entry per submission. For an experiment with an array
-directive, query [squeue --array](https://slurm.schedmd.com/squeue.html)
-after saving the held job ID and before release. Verify the job ID, name,
-working directory, pending state and distinct numeric indices. Store the
-sorted indices in `array_task_ids`. A concurrency limit does not reduce the
-expected task set. Retry discovery up to three attempts. If discovery or
-storage fails, cancel the held job through failed submission cleanup.
+Keep one registry entry per submission. For every managed experiment, query
+[squeue --array](https://slurm.schedmd.com/squeue.html) after saving the held
+job ID and before release. Verify the job ID, name, working directory and
+pending state on every row. Slurm determines the layout even when the script
+uses abbreviated or combined options.
+
+Exactly one row with `%K` equal to `N/A` means an ordinary job. Save `array=false`
+without task IDs. For distinct numeric indices, save `array=true` and the sorted
+indices in `array_task_ids`, even for a single task at index zero. A concurrency
+limit does not reduce the expected task set. Leave the layout unknown until
+verified. Retry empty, mixed, duplicate or invalid responses up to three total
+attempts. If discovery or storage fails, cancel the held job through failed
+submission cleanup. Private scorer submissions skip this query.
 
 After the array leaves the queue, use [sacct --array](https://slurm.schedmd.com/sacct.html)
 for both monitoring and cleanup. Require one snapshot covering precisely
