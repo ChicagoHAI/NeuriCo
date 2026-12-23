@@ -208,6 +208,7 @@ def run_scorer(
     error: Optional[str] = None
 
     stopped = False
+    launch = None
     try:
         from core.agent_runner import run_prebuilt_cli_agent
 
@@ -227,6 +228,8 @@ def run_scorer(
         stopped = bool(launch.get("stopped"))
         if stopped:
             error = "scorer stopped by the user"
+        elif service and launch.get("error"):
+            error = launch["error"]
         elif launch.get("timed_out"):
             error = f"scorer timed out after {timeout}s"
             print(f"⏱️  {error}")
@@ -239,30 +242,34 @@ def run_scorer(
     elapsed = time.time() - start_time
 
     results: Optional[Dict[str, Any]] = None
-    if service and error:
-        # A failed batch job can leave a syntactically valid partial result.
+    results_err = None
+    if service and (launch is None or stopped):
+        # Only a verified terminal attempt may publish output from a batch job.
         pass
     elif not results_path.exists():
         results_err = f"{RESULTS_FILE_NAME} was not produced"
-        error = f"{error}; {results_err}" if error else results_err
     else:
         try:
             parsed_results = json.loads(results_path.read_text(encoding='utf-8'))
         except UnicodeDecodeError as e:
-            read_err = f"results.json is not valid UTF-8: {e}"
-            error = f"{error}; {read_err}" if error else read_err
+            results_err = f"results.json is not valid UTF-8: {e}"
         except OSError as e:
-            read_err = f"results.json could not be read: {e}"
-            error = f"{error}; {read_err}" if error else read_err
+            results_err = f"results.json could not be read: {e}"
         except json.JSONDecodeError as e:
-            json_err = f"results.json is not valid JSON: {e}"
-            error = f"{error}; {json_err}" if error else json_err
+            results_err = f"results.json is not valid JSON: {e}"
         else:
             if isinstance(parsed_results, dict):
                 results = parsed_results
             else:
-                json_err = "results.json must contain a JSON object"
-                error = f"{error}; {json_err}" if error else json_err
+                results_err = "results.json must contain a JSON object"
+
+    failure_detail = None
+    if results_err:
+        if service:
+            # Reader exceptions can contain private worktree paths or file content.
+            reason = results_err.partition(":")[0]
+            failure_detail = f"{error}; {reason}" if error else reason
+        error = f"{error}; {results_err}" if error else results_err
 
     success = return_code == 0 and results is not None and error is None
 
@@ -283,6 +290,7 @@ def run_scorer(
         'elapsed_time': elapsed,
         'error': error,
         'stopped': stopped,
+        **({"failure_detail": failure_detail} if failure_detail else {}),
     }
 
 

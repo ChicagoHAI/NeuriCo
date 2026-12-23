@@ -512,7 +512,10 @@ def run_isolated_scorer(
         result = dict(raw_result)
         results = result.get("results")
         if not isinstance(results, dict):
-            raise HitlScoringWorkspaceError("Runtime scorer returned no structured results.")
+            message = "Runtime scorer returned no structured results."
+            if detail := result.get("failure_detail"):
+                message += f" {detail}"
+            raise HitlScoringWorkspaceError(message)
         scorer_results = scorer_work_dir / "scoring" / "results.json"
         scorer_results.parent.mkdir(parents=True, exist_ok=True)
         scorer_results.write_text(

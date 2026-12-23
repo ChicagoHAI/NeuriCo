@@ -28,7 +28,7 @@ The local process cleanup rule applies to managed HITL workers with or without S
 2. **Own jobs for the lifetime of the workspace lease.** Enter `managed_compute` in `_with_hitl_workspace_run_ownership` before previous budget finalization, initial resume or interrupted attempt recovery. Recover jobs from all launch IDs, including on a switch back to local. Check client availability, cluster identity and queue access. Reuse the service from worker HTTP requests and background scoring threads.
 3. **Use one registry and the existing worker tool server.** Add `hitl-slurm list` alongside submit, status, wait and cancel. Check the current worker, stage, command profile, approval and stop state. Retain the existing permissions for Resource Finder, Rule Maker and Experiment Runner execution and revisions, including additional resource finding and iterative candidate execution. Planning, proposal work and read-only tasks cannot submit jobs.
 4. **Separate worker exit from stage completion.** Verify local cleanup, revoke the old invocation and let HITL decide whether work continues. Check every outstanding experiment before admitting a fresh finish. Scoring can begin asynchronously while the worker waits.
-5. **Dispatch the sealed scorer privately.** `run_isolated_scorer` binds the public workspace service to the existing isolated callback. The batch job uses the resolved research interpreter and the isolated worktree. Require completion and a successful exit before parsing results. Preserve the existing scoring handoff on scheduler interruption. Do not change evaluator sealing, artifact snapshots, score caching, manager decisions or frontier selection.
+5. **Dispatch the sealed scorer privately.** `run_isolated_scorer` binds the public workspace service to the existing isolated callback. The batch job uses the resolved research interpreter and the isolated worktree. Follow the [scoring rules](#scoring-errors-and-results) for completed jobs. Preserve the existing scoring handoff on scheduler interruption. Do not change evaluator sealing, artifact snapshots, score caching, manager decisions or frontier selection.
 6. **Confirm cleanup on abandonment.** Cover rollback, retry from a checkpoint, scorer worktree disposal, publication, Stop, budget expiry and lease exit. If ownership or termination cannot be verified, preserve records and block destructive recovery.
 
 ## Worker replacement and local cleanup
@@ -100,6 +100,26 @@ numeric directory as authorization to cancel a managed job.
 | Controller interruption | At the next launch, verify and cancel outstanding managed jobs before calling any HITL recovery routine. Never release a prior held job or adopt a running allocation. |
 | Scoring interrupted | Confirm the old allocation has stopped before deleting or recreating its worktree. Use valid cached evidence under existing HITL checks. If scoring is still approved and uncached, submit a new isolated scorer job. Never rerun the experiment solely because scoring stopped. |
 | Publication or successful exit | Confirm the run is clear before publishing, marking success or releasing ownership. Retain records for diagnosis even if archiving fails. |
+
+## Scoring errors and results
+
+Auto and Full HITL, including focused runs, use the same scoring path. [NativeSlurm._score](../src/core/native_slurm.py) reads the single matching row from the scorer job's existing accounting record. It converts the [Slurm exit and signal pair](https://slurm.schedmd.com/job_exit_code.html) to a [Python subprocess return code](https://docs.python.org/3/library/subprocess.html#subprocess.CompletedProcess.returncode) when available.
+
+| Verified outcome | Return code | Diagnostic |
+| --- | --- | --- |
+| `COMPLETED` with `0:0` | 0 | None |
+| `FAILED` with `7:0` | 7 | Job ID, state and exit code |
+| `OUT_OF_MEMORY` with `0:9` | −9 | Job ID, state and terminating signal |
+| `TIMEOUT` with `0:15` | −15 | Set `timed_out=True`. Include the configured Slurm limit when available. |
+| Failed state without a reliable process exit, including `NODE_FAIL` with `0:0` | `None` | Keep the job ID and failure state. Never infer success or invent exit code 1. |
+
+[run_scorer](../src/core/scorer.py) reads `scoring/results.json` after a verified terminal outcome, using the same JSON validation as local scoring. Success requires exit zero, a JSON object and no execution error. If the evaluator writes `{"score": 0.75}` and exits 7, the runtime retains the checkpoint and review copy with `success=False` and `return_code=7`.
+
+A scheduler exception, ambiguous accounting or a run Stop skips the file entirely. A verified external `CANCELLED` outcome counts as a failed attempt unless the runtime has requested Stop. The existing interruption and recovery rules still apply.
+
+When no usable object exists after a verified attempt, [run_isolated_scorer](../src/core/hitl_scoring_workspace.py) appends the native diagnostic and a short file validation reason to the missing-results exception. This internal `failure_detail` excludes private paths and raw log text. The local message remains `Runtime scorer returned no structured results.`
+
+[test_scorer.py](../tests/test_scorer.py) pins the local result fields and messages. [test_hitl_native_slurm.py](../tests/test_hitl_native_slurm.py) checks each outcome above with and without output, exercises invalid files and verifies checkpoint and review copy publication.
 
 ## Verification and remaining deployment checks
 

@@ -19,7 +19,7 @@ from core.autoresearch import CheckpointManager
 from core.hitl import HitlRuntime, HitlValidationError
 from core.hitl_frontier import HitlFrontierStore
 from core.hitl_paths import hitl_launch_requests_dir
-from core.hitl_scoring_workspace import run_isolated_scorer
+from core.hitl_scoring_workspace import HitlScoringWorkspaceError, run_isolated_scorer
 from core.hitl_stage_runtime import run_worker_with_replacements
 from core.hitl_workspace_guard import HitlWorkspaceWriteGuard
 from core.idea_manager import IdeaManager
@@ -98,6 +98,8 @@ class Scheduler:
         self.offline = False
         self.lose_response = False
         self.score_state = "COMPLETED"
+        self.score_exit = "0:0"
+        self.score_output = b'{"score": 0.75}'
         self.keep_scorer = False
 
     def __call__(self, argv, **kwargs):
@@ -133,7 +135,8 @@ class Scheduler:
                 cwd = Path(record["cwd"])
                 assert cwd != Path(record["workspace"])
                 assert "eval.py" in Path(record["script"]).read_text()
-                (cwd / "scoring/results.json").write_text('{"score": 0.75}')
+                if self.score_output is not None:
+                    (cwd / "scoring/results.json").write_bytes(self.score_output)
                 self.live.pop(jid)
         elif binary == "scancel":
             jid = argv[-1]
@@ -141,7 +144,7 @@ class Scheduler:
             self.live.pop(jid)
         elif binary == "sacct":
             jid = argv[argv.index("-j") + 1]
-            output = f"{jid}|neurico-{self.history[jid].name}|{self.score_state}|0:0\n"
+            output = f"{jid}|neurico-{self.history[jid].name}|{self.score_state}|{self.score_exit}\n"
         else:
             pytest.fail(str(argv))
         return subprocess.CompletedProcess(argv, 0, output, "")
@@ -344,11 +347,19 @@ def test_reused_id_never_cancelled(tmp_path, scheduler):
     assert not any(a[0] == "scancel" for a in scheduler.calls)
 
 
-@pytest.mark.parametrize("state", ["COMPLETED", "FAILED"])
-def test_real_isolated_scoring_dispatch(tmp_path, scheduler, state, monkeypatch):
-    from core.hitl_scoring_workspace import HitlScoringWorkspaceError
+@pytest.mark.parametrize("state", ["TIMEOUT", "NODE_FAIL"])
+def test_scorer_without_process_exit_or_resource_metadata(state):
+    launch = slurm._scorer_launch_result({
+        "id": "100", "state": state, "outcomes": [("100", state, "0:0")],
+    })
+    assert launch == {
+        "stopped": False, "timed_out": state == "TIMEOUT", "return_code": None,
+        "error": f"Slurm scoring job 100 failed ({state}, exit 0:0)",
+    }
 
-    scheduler.score_state = state
+
+@pytest.fixture
+def isolated_score(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     scoring = tmp_path / "scoring"
     scoring.mkdir()
@@ -360,24 +371,140 @@ def test_real_isolated_scoring_dispatch(tmp_path, scheduler, state, monkeypatch)
 
     def score():
         return run_isolated_scorer(work_dir=tmp_path, source_sha=sha, sealed_dir=sealed,
+            temporary_ref="refs/neurico/test-score",
             scorer=lambda cwd: run_scorer(cwd, timeout=None, idea={}))
 
+    return score
+
+
+def assert_no_score(workspace):
+    assert not (workspace / "scoring/results.json").exists()
+    assert subprocess.run(["git", "show-ref", "--verify", "--quiet", "refs/neurico/test-score"],
+                          cwd=workspace).returncode == 1
+
+
+@pytest.mark.parametrize(("state", "code", "expected"), [
+    ("COMPLETED", "0:0", 0),
+    ("FAILED", "7:0", 7),
+    ("COMPLETED", "7:0", 7),
+    ("OUT_OF_MEMORY", "0:9", -9),
+    ("TIMEOUT", "0:15", -15),
+    ("NODE_FAIL", "0:0", None),
+    ("FAILED", "0:0", None),
+    ("CANCELLED", "0:15", -15),
+    ("FAILED", "", None),
+])
+@pytest.mark.parametrize("has_output", [True, False])
+def test_real_isolated_scoring_dispatch(
+    tmp_path, scheduler, isolated_score, state, code, expected, has_output, monkeypatch
+):
+    scheduler.score_state = state
+    scheduler.score_exit = code
+    if not has_output:
+        scheduler.score_output = None
     resources = ScorerResources(gpu_type="a100", gpu_count=2, account="science", time="02:00:00")
     monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--partition=wrong --time=10")
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE, scorer_resources=resources.to_dict()):
-        if state == "COMPLETED":
-            assert score()["results"] == {"score": 0.75}
+        if has_output:
+            result = isolated_score()
+            assert result["success"] is (expected == 0)
+            assert result["return_code"] == expected
+            assert result["stopped"] is False
+            assert "failure_detail" not in result
+            assert result["results"] == {"score": 0.75}
+            public = tmp_path / "scoring/results.json"
+            assert Path(result["results_path"]) == public
+            assert json.loads(public.read_bytes()) == result["results"]
+            checkpoint = subprocess.check_output(["git", "rev-parse", "refs/neurico/test-score"],
+                                                 cwd=tmp_path, text=True).strip()
+            assert checkpoint == result["scored_checkpoint_sha"]
+            saved = subprocess.check_output(["git", "show", f"{checkpoint}:scoring/results.json"],
+                                            cwd=tmp_path)
+            assert json.loads(saved) == result["results"]
+            error = result["error"]
+            if expected == 0:
+                assert error is None
         else:
-            with pytest.raises(HitlScoringWorkspaceError, match="no structured results"):
-                score()
-            assert not (scoring / "results.json").exists()
+            with pytest.raises(HitlScoringWorkspaceError, match="no structured results") as exc:
+                isolated_score()
+            error = str(exc.value)
+            assert "results.json was not produced" in error
+            assert_no_score(tmp_path)
+        if expected != 0:
+            assert "Slurm scoring job 100" in error and state in error
+            assert "None" not in error
+            if code:
+                assert f"exit {code}" in error
+            if expected and expected < 0:
+                assert f"signal {-expected}" in error
+            if state == "TIMEOUT":
+                assert "time limit 02:00:00" in error
     record = json.loads((scheduler.history["100"] / "job.json").read_text())
-    assert record["state"] == state and record["done"]
+    assert record["state"] == ("FAILED" if state == "COMPLETED" and expected else state)
+    assert record["done"] and record["outcomes"] == [["100", state, code]]
     assert record["metadata"]["resources"] == list(resources.arguments())
     batch, = [call for call in scheduler.calls if call[0] == "sbatch"]
     assert batch[-len(resources.arguments())-1:-1] == list(resources.arguments())
     assert sum(arg.startswith("--time=") for arg in batch) == 1
     assert not Path(record["cwd"]).exists()
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    (b"{", "is not valid JSON"),
+    (b"[]", "must contain a JSON object"),
+    (b"\xff", "is not valid UTF-8"),
+    (b"{}", "could not be read"),
+])
+def test_invalid_score_preserves_safe_diagnostic(tmp_path, scheduler, isolated_score, monkeypatch,
+                                                 payload, reason):
+    scheduler.score_state = "OUT_OF_MEMORY"
+    scheduler.score_exit = "0:9"
+    scheduler.score_output = payload
+    if payload == b"{}":
+        original = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path.name == "results.json":
+                raise PermissionError(f"private detail {path}")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE):
+        with pytest.raises(HitlScoringWorkspaceError) as exc:
+            isolated_score()
+    assert str(exc.value) == (
+        "Runtime scorer returned no structured results. "
+        f"Slurm scoring job 100 failed (OUT_OF_MEMORY, exit 0:9, signal 9); results.json {reason}"
+    )
+    assert_no_score(tmp_path)
+
+
+@pytest.mark.parametrize("interruption", ["stop", "unverified"])
+def test_interrupted_scoring_discards_existing_output(tmp_path, scheduler, isolated_score,
+                                                        interruption, monkeypatch):
+    from contextlib import nullcontext
+
+    stopped = False
+    monkeypatch.setattr(slurm, "hitl_run_stop_requested", lambda: stopped)
+
+    def interrupt(argv, **kwargs):
+        nonlocal stopped
+        response = scheduler(argv, **kwargs)
+        if argv[0] == "sacct":
+            # The evaluator wrote valid JSON before the last scheduler response.
+            if interruption == "stop":
+                stopped = True
+            else:
+                response.stdout += response.stdout.replace("COMPLETED", "FAILED")
+        return response
+
+    failure = pytest.raises(slurm.SlurmError, match="Cannot verify accounting")
+    with failure if interruption == "unverified" else nullcontext():
+        with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+            service.run = interrupt
+            with pytest.raises(HitlScoringWorkspaceError, match="no structured results"):
+                isolated_score()
+    assert_no_score(tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["auto", "full"])

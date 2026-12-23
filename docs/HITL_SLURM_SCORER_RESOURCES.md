@@ -112,7 +112,7 @@ For example, choosing two GPUs of type `a100` with the other example defaults sh
 | Already scored or cached | Reuse existing evidence. Editing resources alone never triggers a rescore. |
 | Submission rejected or scheduler unavailable | Preserve the scheduler error and recovery state. No local execution or silent resource fallback. |
 
-Keep the current approval, isolated checkpoint, artifact, scoring and frontier logic. A separate issue remains in `_score`, which collapses terminal outcomes other than completion into return code 1. Improving node failure, timeout and OOM classification is independent of resource selection. Do not promise that editing settings automatically retries a previously finalized failure.
+Keep the current approval, isolated checkpoint, artifact, scoring and frontier logic. See [scoring errors and results](HITL_NATIVE_SLURM_DESIGN.md#scoring-errors-and-results) for how the runtime reports exit status, signals and timeouts. Editing settings does not retry a previously finalized failure.
 
 ## Acceptance tests and rollout
 

@@ -53,6 +53,40 @@ class SlurmError(RuntimeError):
     """A scheduler operation failed or could not be verified."""
 
 
+def _scorer_launch_result(job):
+    """Translate the single scorer allocation's verified sacct row to a launch result."""
+    outcomes = job.get("outcomes", [])
+    if len(outcomes) != 1 or outcomes[0][0] != job["id"]:
+        raise SlurmError(f"Cannot verify accounting for scorer job {job['id']}")
+    _, state, code = outcomes[0]
+    if job["state"] == state == "COMPLETED" and code == "0:0":
+        return {"return_code": 0, "timed_out": False, "stopped": False}
+
+    # Slurm reports status:signal. A failed allocation can report 0:0
+    # even when the evaluator never ran.
+    return_code = None
+    details = [state]
+    if re.fullmatch(r"[0-9]{1,3}:[0-9]{1,3}", code):
+        status, signal = map(int, code.split(":"))
+        details.append(f"exit {code}")
+        if signal:
+            return_code = -signal
+            details.append(f"signal {signal}")
+        elif status:
+            return_code = status
+    if state == "TIMEOUT":
+        for option in job.get("metadata", {}).get("resources", ()):
+            if re.fullmatch(r"--time=[0-9:-]{1,32}", option):
+                details.append(f"time limit {option.removeprefix('--time=')}")
+                break
+    return {
+        "return_code": return_code,
+        "timed_out": state == "TIMEOUT",
+        "stopped": False,
+        "error": f"Slurm scoring job {job['id']} failed ({', '.join(details)})",
+    }
+
+
 def service_for(work_dir: Path) -> NativeSlurm | None:
     return _SERVICES.get(Path(work_dir).resolve())
 
@@ -454,7 +488,9 @@ class NativeSlurm:
                         if hitl_run_stop_requested():
                             break
                         time.sleep(0.25)
-            return {"return_code": 0 if job["state"] == "COMPLETED" else 1}
+            if hitl_run_stop_requested():
+                return {"stopped": True, "return_code": None}
+            return _scorer_launch_result(job)
         finally:
             self.cancel(kind="scorer", key=key)
 

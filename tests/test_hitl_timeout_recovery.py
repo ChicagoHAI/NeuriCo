@@ -432,7 +432,8 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
             assert resources == changed.arguments()
             scorer_calls.append(True)
             (cwd / "scoring/results.json").write_text('{"score": 0.75}')
-            return {"done": True, "state": "COMPLETED"}
+            return {"id": "100", "done": True, "state": "COMPLETED",
+                    "outcomes": [("100", "COMPLETED", "0:0")]}
 
         monkeypatch.setattr(service, "submit", submit)
     runtime = orchestrator._create_hitl_runtime("experiment_runner")
