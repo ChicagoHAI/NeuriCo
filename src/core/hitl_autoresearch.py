@@ -7,6 +7,7 @@ neutral checkpoint, history, and iteration-result primitives.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -91,7 +92,7 @@ from core.hitl_runtime_state import (
     HitlRuntimeStateError,
     worker_command_requires_resume,
 )
-from core.native_slurm import check_scoring_interruption
+from core.native_slurm import check_scoring_interruption, service_for
 from core.hitl_scoring_workspace import (
     discard_isolated_scoring_workspace,
     prepare_isolated_scoring_artifacts,
@@ -8728,10 +8729,14 @@ def run_hitl_autoresearch_loop(
         )
         from core.dsi_slurm_remote import dsi_slurm_remote_workspace
 
-        # Provision a dsi-cluster remote workspace for this experiment attempt.
-        # No-op unless --compute-backend is exactly dsi-slurm, so local and modal
-        # runs behave exactly as before (dsi_remote_info stays None).
-        with dsi_slurm_remote_workspace(idea, comment_work_dir) as dsi_remote_info:
+        # Managed native jobs keep private logs across worker replacements.
+        # Skip legacy workspace setup and its per-attempt artifact archive.
+        workspace = (
+            nullcontext(None)
+            if service_for(comment_work_dir) is not None
+            else dsi_slurm_remote_workspace(idea, comment_work_dir)
+        )
+        with workspace as dsi_remote_info:
             if dsi_remote_info is not None:
                 print(f"DSI remote workspace: {dsi_remote_info['remote_root']}")
             launch = build_comment_handler_launch(

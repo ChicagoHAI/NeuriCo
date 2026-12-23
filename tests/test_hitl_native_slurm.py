@@ -1464,3 +1464,79 @@ def test_corrupt_preferences_can_be_replaced(tmp_path, scheduler):
     with slurm.managed_compute(tmp_path, "retry", slurm.NATIVE,
                                scorer_resources=ScorerResources().to_dict()):
         assert not view.live_status()["scorer_resources_error"]
+
+
+def _experiment_callback(tmp_path, mode, backend, monkeypatch):
+    from core import hitl_autoresearch as research
+    from core.compute_backend import attach_runtime_compute_backend
+
+    idea = attach_runtime_compute_backend({"idea": {}}, backend)
+    logs = tmp_path / ".neurico" / "attempt"
+    logs.mkdir(parents=True)
+    monkeypatch.delenv("NEURICO_DSI_REMOTE_ROOT", raising=False)
+    monkeypatch.delenv("NEURICO_DSI_RSYNC_REMOTE_ROOT", raising=False)
+    agent = Mock(return_value={"success": True})
+    monkeypatch.setattr("core.agent_runner.run_prebuilt_cli_agent", agent)
+    with patch.object(research.HitlAutoResearchController, "run", autospec=True) as run:
+        research.run_hitl_autoresearch_loop(
+            idea, "test", tmp_path, logs, 1, hitl_manager=Mock(), hitl_mode=mode,
+        )
+    callback = run.call_args.args[0].hitl_comment_mode
+
+    def invoke(name):
+        return callback(idea, tmp_path, "prompt", name, logs_dir=logs)
+
+    return invoke, agent, logs
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+def test_managed_artifacts_survive_worker_handoff(tmp_path, scheduler, monkeypatch, mode, focused):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        invoke, agent, logs = _experiment_callback(tmp_path, mode, slurm.NATIVE, monkeypatch)
+        job = service.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+        private = tmp_path / ".neurico" / "runs" / "run" / "slurm" / job["key"]
+        record = (private / "job.json").read_bytes()
+        output = private / f"slurm_{job['id']}_0.out"
+        output.write_text("running")
+        public = tmp_path / "dsi-slurm-artifacts" / job["id"] / "result"
+        archived = logs / "dsi-slurm-artifacts" / job["id"] / "previous"
+        for path in (public, archived):
+            path.parent.mkdir(parents=True)
+            path.write_text(path.name)
+        before = HitlWorkspaceWriteGuard.public_fingerprint(tmp_path)
+        agent.side_effect = [{"success": False}, {"success": True}]
+        for name, success in (("initial", False), ("replacement", True)):
+            assert invoke(name)["success"] is success
+            assert public.read_text() == "result"
+            assert archived.read_text() == "previous"
+            assert HitlWorkspaceWriteGuard.public_fingerprint(tmp_path) == before
+            assert (private / "job.json").read_bytes() == record
+            assert output.read_text() == "running"
+            env = agent.call_args.kwargs["env"]
+            assert "NEURICO_DSI_REMOTE_ROOT" not in env
+            assert "NEURICO_DSI_RSYNC_REMOTE_ROOT" not in env
+
+
+@pytest.mark.parametrize("backend", ["dsi-slurm", slurm.NATIVE, "local"])
+def test_artifacts_without_managed_native_service(tmp_path, monkeypatch, backend):
+    invoke, agent, logs = _experiment_callback(tmp_path, "full", backend, monkeypatch)
+    relative = Path("dsi-slurm-artifacts/123/output")
+    (tmp_path / relative).parent.mkdir(parents=True)
+    (tmp_path / relative).write_text("legacy")
+    remote = {"remote_root": "/remote", "rsync_remote_root": "host:/remote"}
+    with (
+        patch("core.dsi_slurm_remote.create_remote_workspace", return_value=remote) as create,
+        patch("core.dsi_slurm_remote.remove_remote_workspace") as remove,
+    ):
+        assert invoke("worker")["success"]
+    assert create.called == remove.called == (backend == "dsi-slurm")
+    env = agent.call_args.kwargs["env"]
+    assert ("NEURICO_DSI_REMOTE_ROOT" in env) == (backend != "local")
+    if backend == "local":
+        assert (tmp_path / relative).read_text() == "legacy"
+        assert not (logs / relative).exists()
+    else:
+        assert (logs / relative).read_text() == "legacy"
+        assert not (tmp_path / relative).exists()
