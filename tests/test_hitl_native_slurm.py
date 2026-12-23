@@ -1936,3 +1936,226 @@ def test_feedback_snapshot_bound_and_verification_priority(tmp_path, scheduler):
                 service.refresh("experiment", phase_finish=True)
         finally:
             scheduler.live.clear()
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("requeued", [False, True])
+def test_preemption_across_worker_replacement(tmp_path, scheduler, monkeypatch, mode, focused, requeued):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    clock = Mock(return_value=0)
+    slurm.time.monotonic = clock
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        accepted = Mock(return_value={"final": True})
+        monkeypatch.setattr(runtime, "_finish_tool_phase_locked", accepted)
+
+        def cli(*args, code=0):
+            proc = subprocess.run(["hitl-slurm", *args], env=runtime.idea_tool_env(), cwd=tmp_path,
+                                  timeout=10, text=True, capture_output=True)
+            assert proc.returncode == code, (proc.stdout, proc.stderr)
+            return json.loads(proc.stdout)
+
+        def finish():
+            return runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)
+
+        try:
+            job = cli("submit", "job.sh")
+            name, _, cwd = scheduler.live["100"]
+            scheduler.live["100"] = name, "PREEMPTED", cwd
+            scheduler.score_state = "PREEMPTED"
+            scheduler.score_exit = "0:15"
+            assert cli("status", "100")["reason"] == "PREEMPTED"
+            with pytest.raises(HitlValidationError, match="100"):
+                finish()
+            assert not any(c[0] == "sacct" for c in scheduler.calls)
+            scheduler.live.clear()
+            pending = cli("status", "100")
+            assert pending["state"] == "PENDING" and not pending["done"]
+            assert "requeued" in pending["reason"]
+            runtime.end_slurm_worker()
+            prompt = runtime.begin_slurm_worker("replacement", replacement=True)
+            assert "100 (PENDING)" in prompt and "requeued" in prompt
+            clock.return_value = slurm.POLL_SECONDS - 1
+            assert cli("list", "--all")["inactive"] == []
+            with pytest.raises(HitlValidationError, match="requeued"):
+                finish()
+            accepted.assert_not_called()
+            clock.return_value = slurm.POLL_SECONDS
+            if requeued:
+                for state in ("REQUEUED", "REQUEUE_HOLD", "PENDING", "RUNNING", "SUSPENDED", "RUNNING"):
+                    scheduler.live["100"] = name, state, cwd
+                    current = cli("status", "100")
+                    assert not current["done"] and current["key"] == job["key"]
+                    assert current["state"] == ("RUNNING" if state == "RUNNING" else "PENDING")
+                    with pytest.raises(HitlValidationError, match="100"):
+                        finish()
+                assert not service.preemption_checks
+                scheduler.live.clear()
+                scheduler.score_state, scheduler.score_exit = "COMPLETED", "0:0"
+                final = cli("wait", "100")
+                assert final["state"] == "COMPLETED" and final["reason"] is None
+            else:
+                final = cli("wait", "100", code=1)
+                assert final["state"] == "FAILED" and final["reason"] == "PREEMPTED"
+                assert final["outcomes"] == [["100", "PREEMPTED", "0:15"]]
+            assert final["done"] and not service.preemption_checks
+            assert cli("list")["active"] == []
+            history, = cli("list", "--all")["inactive"]
+            assert history["state"] == final["state"] and history["reason"] == final["reason"]
+            saved = json.loads((scheduler.history["100"] / "job.json").read_text())
+            assert saved["done"] and saved["state"] == scheduler.score_state
+            assert finish()["final"]
+            accepted.assert_called_once()
+            assert len(scheduler.history) == 1
+            assert not any(c[0] == "scancel" for c in scheduler.calls)
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("event", ["requeue", "queue_error", "account_error", "missing", "changed",
+                                   "account_requeued", "other_poll", "identity"])
+def test_preemption_confirmation_resets(tmp_path, scheduler, event):
+    clock = Mock(return_value=0)
+    slurm.time.monotonic = clock
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        job = service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+        name, _, cwd = scheduler.live.pop("100")
+        scheduler.score_state = "PREEMPTED"
+        assert service.refresh("experiment") == [job]
+        clock.return_value = 30
+
+        def interrupt(argv, **kwargs):
+            if argv[0] == "sacct":
+                if event == "missing":
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if event == "account_error":
+                    return subprocess.CompletedProcess(argv, 1, "", "offline")
+                if event == "changed":
+                    scheduler.timing["100"] = "15|2026-12-22T10:27:00+00:00"
+                if event == "account_requeued":
+                    scheduler.score_state = "REQUEUED"
+                if event == "requeue":
+                    scheduler.live["100"] = name, "PENDING", cwd
+                if event == "identity":
+                    scheduler.live["100"] = "unrelated", "RUNNING", "/other"
+                if event == "queue_error":
+                    scheduler.offline = True
+            return scheduler(argv, **kwargs)
+
+        if event == "other_poll":
+            scheduler.live["100"] = name, "RUNNING", cwd
+            service.check_workspace()
+            scheduler.live.clear()
+        try:
+            with patch.object(service, "run", interrupt):
+                if event in {"queue_error", "account_error", "identity"}:
+                    with pytest.raises(slurm.SlurmError):
+                        service.refresh("experiment")
+                else:
+                    assert service.refresh("experiment") == [job]
+            assert not job["done"]
+            if event == "requeue":
+                assert job["state"] == "PENDING"
+        finally:
+            scheduler.offline = False
+            scheduler.live.clear()
+        scheduler.score_state = "PREEMPTED"
+        assert service.refresh("experiment") == [job]
+        clock.return_value += slurm.POLL_SECONDS
+        assert not service.refresh("experiment")
+        assert job["done"] and job["reason"] == "PREEMPTED"
+
+
+@pytest.mark.parametrize("requeued", [False, True])
+def test_preempted_private_scorer(tmp_path, scheduler, isolated_score, requeued):
+    now = 0
+    scheduler.score_state = "PREEMPTED"
+    scheduler.score_exit = "0:15"
+
+    def tick(seconds):
+        nonlocal now
+        now += seconds
+        assert now < 60
+        if requeued and now == 15:
+            record = json.loads((scheduler.history["100"] / "job.json").read_text())
+            scheduler.live["100"] = "neurico-" + record["key"], "REQUEUED", record["cwd"]
+        if requeued and now == 30:
+            scheduler.live.clear()
+            scheduler.score_state, scheduler.score_exit = "COMPLETED", "0:0"
+
+    slurm.time.monotonic = lambda: now
+    slurm.time.sleep.side_effect = tick
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        result = isolated_score()
+        assert result["success"] is requeued
+        assert result["results"] == {"score": 0.75}
+        if not requeued:
+            assert "PREEMPTED" in result["error"] and result["return_code"] == -15
+        assert service.failure is None and not service.preemption_checks
+        assert len(scheduler.history) == 1 and not service.outstanding_experiments()
+        assert now == (30 if requeued else 15)
+
+
+def test_preemption_after_delayed_accounting_and_queue_outage(tmp_path, scheduler):
+    clock = Mock(return_value=0)
+    slurm.time.monotonic = clock
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        job = service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+        scheduler.live.clear()
+        scheduler.score_state = "UNKNOWN"
+        assert service.refresh("experiment") == [job]
+        clock.return_value = 121
+        with pytest.raises(slurm.SlurmError, match="No terminal accounting"):
+            service.refresh("experiment")
+        scheduler.score_state = "PREEMPTED"
+        assert service.refresh("experiment") == [job]
+        scheduler.offline = True
+        try:
+            with pytest.raises(slurm.SlurmError, match="offline"):
+                service.refresh("experiment")
+        finally:
+            scheduler.offline = False
+        clock.return_value += slurm.POLL_SECONDS
+        assert service.refresh("experiment") == [job]
+        clock.return_value += slurm.POLL_SECONDS
+        assert service.refresh("experiment") == []
+        assert job["reason"] == "PREEMPTED" and job["done"]
+
+
+@pytest.mark.parametrize("kind", ["experiment", "scorer"])
+def test_restart_cancels_requeue_during_preemption_check(tmp_path, scheduler, kind):
+    old = slurm.NativeSlurm(tmp_path, "previous")
+    old.connect()
+    scheduler.keep_scorer = True
+    job = old.submit(kind, "job.sh", key=uuid4().hex, stage=kind)
+    name, _, cwd = scheduler.live.pop("100")
+    scheduler.score_state = "PREEMPTED"
+    assert old.refresh(kind) == [job]
+    assert job["state"] == "ACCOUNTING" and not job["done"]
+    scheduler.live["100"] = name, "REQUEUED", cwd
+    with slurm.managed_compute(tmp_path, "restart", slurm.NATIVE) as service:
+        assert not scheduler.live and not service.preemption_checks
+        record = json.loads((scheduler.history["100"] / "job.json").read_text())
+        assert record["done"] and record["state"] == "STOPPED"
+        assert sum(c[0] == "scancel" for c in scheduler.calls) == 1
+
+
+def test_preemption_does_not_block_other_job_results(tmp_path, scheduler):
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        for _ in range(2):
+            service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+        scheduler.live.clear()
+
+        def account(argv, **kwargs):
+            if argv[0] == "sacct":
+                scheduler.score_state = "PREEMPTED" if "100" in argv else "COMPLETED"
+            return scheduler(argv, **kwargs)
+
+        service.run = account
+        history = service.worker_command("execution", {"operation": "list", "all": True}, metadata={})
+        assert [j["id"] for j in history["active"]] == ["100"]
+        assert [(j["id"], j["state"]) for j in history["inactive"]] == [("101", "COMPLETED")]
+        slurm.time.sleep.assert_not_called()

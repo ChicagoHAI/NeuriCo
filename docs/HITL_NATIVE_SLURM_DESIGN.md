@@ -133,6 +133,23 @@ cleanup, request [cancellation](https://slurm.schedmd.com/scancel.html) by ID
 and name and confirm inactivity in a fresh query. Never use the existence of a
 numeric directory as authorization to cancel a managed job.
 
+### Preemption and requeue
+
+While a job appears in the queue as `PREEMPTED`, it still blocks phase
+completion. Slurm can [transition it to another state](https://slurm.schedmd.com/job_state_codes.html).
+After it leaves the queue, require two matching accounting observations of
+preemption at least one polling interval (15 seconds) apart, then check the
+queue again. A reappearing allocation, conflicting identity, missing evidence
+or failed verification invalidates the pending confirmation. While checking,
+show the worker `PENDING` with a requeue explanation. Once confirmed, record
+the terminal outcome and show `FAILED` with reason `PREEMPTED` for a preempted
+allocation. This is a conservative observation rule, not a guarantee against
+a later manual requeue.
+
+Experiments and private scoring use the same checks. Confirmation survives a
+worker handoff in memory. A controller restart still cleans up unfinished
+records before recovery. NeuriCo never requests a requeue or resubmits the job.
+
 ## Lifecycle
 
 | Event | Required ordering |

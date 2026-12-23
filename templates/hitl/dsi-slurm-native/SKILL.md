@@ -35,6 +35,9 @@ Never run the sealed scorer yourself.
    If a listed job has an `error`, its state is the last known
    state. Monitor other jobs independently and retry verification of that
    job before finishing. Do not resubmit just because monitoring failed.
+   If Slurm preempts a job, keep monitoring the same ID while it is active.
+   Slurm may run it again. Only consider retrying after a terminal failure,
+   and inspect existing outputs first.
    Inspect `stdout` and `stderr` or use `stdout_pattern` and `stderr_pattern`
    inside the returned `logs` directory for array tasks. Files may only
    appear once execution begins. Keep scientific

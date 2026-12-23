@@ -49,7 +49,8 @@ for the research environment. Keep scientific results in the requested paths.
 Do not submit directly with sbatch or srun, use SSH, run heavy work locally,
 or invoke the sealed scorer. Wait for every job before hitl-finish-phase.
 If the helper is unavailable this phase does not permit batch jobs."""
-# Treat preemption, requeue, suspended, completing and unknown states as live.
+# PREEMPTED in the queue can still transition to a requeue. Only accounting
+# can confirm it, after repeated observations with no matching allocation.
 TERMINAL = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED",
             "NODE_FAIL", "OUT_OF_MEMORY", "REVOKED", "TIMEOUT"}
 POLL_SECONDS = 15
@@ -214,6 +215,7 @@ class NativeSlurm:
         self.jobs = {}
         self.cluster = ""
         self.accounting_since = {}
+        self.preemption_checks = {}
         self.observations = {}
         self.scorer_options: tuple[str, ...] = ()
 
@@ -265,6 +267,7 @@ class NativeSlurm:
         self.jobs[job["key"]] = job
         if job["done"]:
             self.observations.pop(job["key"], None)
+            self.preemption_checks.pop(job["key"], None)
         self._publish()
 
     def _publish(self):
@@ -319,6 +322,10 @@ class NativeSlurm:
             reason = None if reason in {"", "None", "N/A", "(null)"} else reason
             rows.append(QueueRow(task.split("_")[0].split("+")[0], name, state, directory,
                                  reason, _elapsed(elapsed)))
+        # Even a poll for a different job can observe a requeue in the gap.
+        if self.preemption_checks:
+            for row in rows:
+                self.preemption_checks.pop(row.name.removeprefix("neurico-"), None)
         return rows
 
     def check_workspace(self):
@@ -374,7 +381,7 @@ class NativeSlurm:
             return True
         return False
 
-    def _account(self, job):
+    def _read_accounting(self, job):
         result = self.command("sacct", "-X", "-n", "-P", "-j", job["id"],
                               "-o", "JobID,JobName%64,State,ExitCode,ElapsedRaw,End")
         outcomes = []
@@ -387,7 +394,7 @@ class NativeSlurm:
             if task.split("_")[0] != job["id"]:
                 continue
             state = raw.split()[0] if raw else ""
-            if state not in TERMINAL:
+            if state not in TERMINAL and state != "PREEMPTED":
                 return
             outcomes.append((task, state, code))
             if len(fields) > 4 and re.fullmatch(r"[0-9]{1,12}", fields[4]):
@@ -395,36 +402,71 @@ class NativeSlurm:
             if len(fields) > 5 and (end := _finished_at(fields[5])):
                 ends.append(end)
         if outcomes:
-            state, reason = "COMPLETED", None
-            for _, raw, code in outcomes:
-                if raw == "COMPLETED" and code == "0:0":
-                    continue
-                state = "FAILED" if raw == "COMPLETED" else raw
-                reason = state
-                if state == "FAILED" and re.fullmatch(r"\d+:\d+", code):
-                    status, signal = code.split(":")
-                    if signal != "0":
-                        reason = f"Process terminated by signal {signal}"
-                    elif status != "0":
-                        reason = f"Process exited with code {status}"
-                break
-            self._save(job, done=True, state=state, reason=reason, outcomes=outcomes,
-                       elapsed_seconds=max(durations, default=None), finished_at=max(ends, default=None))
+            return outcomes, max(durations, default=None), max(ends, default=None)
+
+    def _save_accounting(self, job, outcomes, elapsed, finished):
+        state, reason = "COMPLETED", None
+        for _, raw, code in outcomes:
+            if raw == "COMPLETED" and code == "0:0":
+                continue
+            state = "FAILED" if raw == "COMPLETED" else raw
+            reason = state
+            if state == "FAILED" and re.fullmatch(r"\d+:\d+", code):
+                status, signal = code.split(":")
+                if signal != "0":
+                    reason = f"Process terminated by signal {signal}"
+                elif status != "0":
+                    reason = f"Process exited with code {status}"
+            break
+        self._save(job, done=True, state=state, reason=reason, outcomes=outcomes,
+                   elapsed_seconds=elapsed, finished_at=finished)
+
+    def _reconcile_preemption(self, job, rows, accounting, previous):
+        """Return True if we verified either a live job or a final outcome."""
+        if any(row.jid == job["id"] for row in rows):
+            return False
+        # sacct may still show the previous attempt during a requeue. Require
+        # matching polls separated by real time, without sleeping under lock.
+        outcomes, elapsed, finished = accounting
+        signature = (sorted(outcomes), elapsed, finished)
+        now = time.monotonic()
+        first = previous[1] if previous and previous[0] == signature else now
+        if now - first < POLL_SECONDS:
+            self.preemption_checks[job["key"]] = (signature, first)
+            return False
+        # A requeue could land between squeue and sacct.
+        latest = self._queue()
+        if self._inspect(job, latest):
+            return True
+        if any(row.jid == job["id"] for row in latest):
+            return False
+        self._save_accounting(job, *accounting)
+        return True
 
     def _refresh_job(self, job, rows):
+        key = job["key"]
+        # Discard evidence on a failed, missing or contradictory observation.
+        previous = self.preemption_checks.pop(key, None)
         if self._inspect(job, rows):
-            self.accounting_since.pop(job["key"], None)
+            self.accounting_since.pop(key, None)
             return
-        self._account(job)
-        if job["done"]:
-            self.accounting_since.pop(job["key"], None)
-            return
-        start = self.accounting_since.setdefault(job["key"], time.monotonic())
-        if time.monotonic() - start > 120:
+        accounting = self._read_accounting(job)
+        reason = "Waiting for final results"
+        if accounting:
+            if not any(state == "PREEMPTED" for _, state, _ in accounting[0]):
+                self._save_accounting(job, *accounting)
+                self.accounting_since.pop(key, None)
+                return
+            if self._reconcile_preemption(job, rows, accounting, previous):
+                self.accounting_since.pop(key, None)
+                return
+            reason = "Checking whether Slurm requeued the preempted job"
+        start = self.accounting_since.setdefault(key, time.monotonic())
+        if key not in self.preemption_checks and time.monotonic() - start > 120:
             raise SlurmError(f"No terminal accounting for {job['id']}. Check sacct before retrying.")
         if job["state"] != "ACCOUNTING":
             self._save(job, state="ACCOUNTING")
-        self.observations[job["key"]] = dict(observed_at=utc_now(), reason="Waiting for final results")
+        self.observations[key] = dict(observed_at=utc_now(), reason=reason)
 
     def _refresh_jobs(self, jobs, *, phase_finish=False):
         """Under the service lock, return per-job errors for this observation only."""
@@ -445,7 +487,11 @@ class NativeSlurm:
 
         if pending or phase_finish:
             # A shared queue failure invalidates the whole observation.
-            rows = self.check_workspace() if phase_finish else self._queue()
+            try:
+                rows = self.check_workspace() if phase_finish else self._queue()
+            except (SlurmError, OSError):
+                self.preemption_checks.clear()
+                raise
             for job in pending:
                 try:
                     self._refresh_job(job, rows)
@@ -651,7 +697,7 @@ class NativeSlurm:
             if not compact and job.get("outcomes"):
                 summary["outcomes"] = job["outcomes"]
         elif state == "ACCOUNTING":
-            summary["reason"] = "Waiting for final results"
+            summary["reason"] = summary["reason"] or "Waiting for final results"
         elif summary["state"] in {"PENDING", "RUNNING"} and state != summary["state"]:
             summary["reason"] = summary["reason"] or state
         summary["logs"] = str(self._directory(job).relative_to(self.root))
