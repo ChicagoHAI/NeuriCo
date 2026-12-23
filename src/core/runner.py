@@ -225,7 +225,9 @@ def _with_hitl_workspace_run_ownership(method):
             else "autoresearch"
         )
         from core.hitl_run_control import (
+            HitlRunStopControl,
             LocalCleanupPending,
+            activate_hitl_run_stop_control,
             active_hitl_run_stop_control,
             require_local_cleanup,
         )
@@ -250,14 +252,20 @@ def _with_hitl_workspace_run_ownership(method):
                 },
                 install_control=not bool(arguments.arguments["hitl_research"]),
             )
-            from core.native_slurm import managed_backend, managed_compute
+            from core.native_slurm import NATIVE, managed_backend, managed_compute
             from core.pipeline_orchestrator import PipelineState
 
             PipelineState.require_compatible_workflow(work_dir, workflow)
             backend = managed_backend(work_dir, arguments.arguments["compute_backend"])
             arguments.arguments["compute_backend"] = backend
+            launch_id = control.request_id if control else uuid4().hex
+            # Direct Ordinary runs may inherit native Slurm from the workspace.
+            # The scorer thread must be able to wake a worker held for approval.
+            if backend == NATIVE and control is None:
+                control = HitlRunStopControl(work_dir, launch_id)
+                stack.enter_context(activate_hitl_run_stop_control(control))
             service = stack.enter_context(managed_compute(
-                work_dir, control.request_id if control else uuid4().hex, backend,
+                work_dir, launch_id, backend,
                 scorer_resources=resources,
             ))
             if baseline_construction:

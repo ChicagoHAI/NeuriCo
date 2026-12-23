@@ -244,6 +244,12 @@ Auto and Full HITL, including focused runs, use the same scoring path. [NativeSl
 
 A scheduler exception, ambiguous accounting or a run Stop skips the file entirely. A verified external `CANCELLED` outcome counts as a failed attempt unless the runtime has requested Stop. The existing interruption and recovery rules still apply.
 
+Direct managed runs use the same stop control as launcher-managed runs when
+native Slurm is selected explicitly or restored from the workspace. A scheduler
+failure signals `slurm_failure` to the waiting worker and manager and preserves
+the approved scoring handoff for restart. A verified evaluator failure without
+usable results still goes to the manager for repair.
+
 When no usable object exists after a verified attempt, [run_isolated_scorer](../src/core/hitl_scoring_workspace.py) appends the native diagnostic and a short file validation reason to the missing-results exception. This internal `failure_detail` excludes private paths and raw log text. The local message remains `Runtime scorer returned no structured results.`
 
 [test_scorer.py](../tests/test_scorer.py) pins the local result fields and messages. [test_hitl_native_slurm.py](../tests/test_hitl_native_slurm.py) checks each outcome above with and without output, exercises invalid files and verifies checkpoint and review copy publication.

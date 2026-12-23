@@ -810,21 +810,8 @@ def test_interrupted_scoring_discards_existing_output(tmp_path, scheduler, isola
     assert_no_score(tmp_path)
 
 
-@pytest.mark.parametrize("mode", ["auto", "full"])
-@pytest.mark.parametrize(("entry", "focused"), [
-    ("hitl_research", False), ("hitl_research", True),
-    ("hitl_autoresearch", False), ("hitl_autoresearch", True),
-    ("hitl_continue_autoresearch", None), ("hitl_construct_baseline", None),
-])
-def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, focused, monkeypatch):
+def direct_runner(tmp_path):
     from core.runner import ResearchRunner
-
-    old = slurm.NativeSlurm(tmp_path, "interrupted")
-    old.connect()
-    unsubmitted = interrupted_intent(old, "scorer")
-    old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
-    scheduler.keep_scorer = True
-    old.submit("scorer", "job.sh", stage="scorer", key=uuid4().hex)
 
     runner = ResearchRunner.__new__(ResearchRunner)
     runner.use_github = False
@@ -833,6 +820,81 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, fo
         "title": "Study", "metadata": {"local_workspace": str(tmp_path)},
     }}
     runner.runs_dir = tmp_path.parent
+    return runner
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("launcher", [False, True])
+def test_ordinary_evaluator_failure_still_requests_repair(
+    tmp_path, scheduler, isolated_score, monkeypatch, mode, focused, launcher,
+):
+    from contextlib import nullcontext
+    from core.hitl_run_control import HitlRunStopControl, activate_hitl_run_stop_control
+
+    runner = direct_runner(tmp_path)
+    scheduler.score_state = "FAILED"
+    scheduler.score_exit = "7:0"
+    scheduler.score_output = None
+    manager = Mock()
+    outer = HitlRunStopControl(tmp_path, "launcher") if launcher else None
+
+    class Checked(Exception):
+        pass
+
+    def check(*args):
+        control = slurm.active_hitl_run_stop_control()
+        if launcher:
+            assert control is outer
+        assert control.request_id == slurm.service_for(tmp_path).launch
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=manager, hitl_mode=mode)
+        runtime._run_protected_scoring_handler(
+            lambda approval: isolated_score(), {}, finalize_failure=Mock(),
+        )
+        assert not control.requested()
+        manager.resume_worker_request.assert_called_once()
+        review = manager.resume_worker_request.call_args.kwargs
+        assert review["manager_review_kind"] == "scoring_failure"
+        assert "FAILED, exit 7:0" in review["prompt"]
+        raise Checked
+
+    monkeypatch.setattr("core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume", check)
+    with activate_hitl_run_stop_control(outer) if launcher else nullcontext():
+        with pytest.raises(Checked):
+            runner.run_research("idea", hitl_research="web", hitl_mode=mode,
+                                compute_backend=slurm.NATIVE, focused_autoresearch=focused)
+        assert slurm.active_hitl_run_stop_control() is outer
+    assert_no_score(tmp_path)
+
+
+def test_direct_local_ordinary_does_not_install_control(tmp_path, monkeypatch):
+    class Checked(Exception):
+        pass
+
+    def check(*args):
+        assert slurm.active_hitl_run_stop_control() is None
+        raise Checked
+
+    monkeypatch.setattr("core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume", check)
+    with pytest.raises(Checked):
+        direct_runner(tmp_path).run_research("idea", hitl_research="cli", compute_backend="local")
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize(("entry", "focused"), [
+    ("hitl_research", False), ("hitl_research", True),
+    ("hitl_autoresearch", False), ("hitl_autoresearch", True),
+    ("hitl_continue_autoresearch", None), ("hitl_construct_baseline", None),
+])
+def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, focused, monkeypatch):
+    old = slurm.NativeSlurm(tmp_path, "interrupted")
+    old.connect()
+    unsubmitted = interrupted_intent(old, "scorer")
+    old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
+    scheduler.keep_scorer = True
+    old.submit("scorer", "job.sh", stage="scorer", key=uuid4().hex)
+
+    runner = direct_runner(tmp_path)
     boundary = {
         "hitl_research": "core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume",
         "hitl_construct_baseline": "core.hitl_autoresearch.managed_baseline_construction_eligibility",
