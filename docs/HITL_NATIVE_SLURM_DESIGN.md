@@ -211,7 +211,7 @@ including when monitoring was already reconciling an interrupted submission.
 | --- | --- |
 | Normal phase finish | Block new submissions while checking all experiments. Require zero active or unresolved experiments before fingerprinting and review. |
 | Worker replacement during a live run | Revoke the old invocation and confirm local cleanup. Preserve managed jobs. The replacement can inspect, wait for or cancel existing experiments. A disconnect alone does not end a runtime-owned scoring request. |
-| Local cleanup unconfirmed | Block replacement, rollback and publication. Report the unresolved cleanup and preserve recovery state. |
+| Local cleanup unconfirmed | Still cancel independently verified Slurm jobs during restart and workspace cleanup. Report both failures if necessary. Preserve unresolved records and block replacement, rollback and publication until both checks pass. |
 | Failed run, abandoned attempt or provider failure limit | Cancel and confirm outstanding managed work in the abandoned scope, including any abandoned scorer, before rollback or retry. Prevent untracked workspace writers from being overwritten. |
 | Human approval, rejection or repair | Preserve the held command. No submission while a review is pending. On rejection or repair, finish cleanup before restoring or reopening execution. |
 | User Stop or deadline | Reject new submissions, wake waiters, cancel live jobs, verify termination, join scorer threads and then run the existing stop or budget finalizer. Keep the stop pending if confirmation fails. |

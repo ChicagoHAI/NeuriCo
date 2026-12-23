@@ -252,9 +252,9 @@ def _finalize_stopped_run(
     try:
         from core.native_slurm import NativeSlurm
 
-        # Stop may arrive while the worker is still acquiring the runner lease.
-        NativeSlurm(work_dir, control.request_id).recover()
+        # Preserve the original reason even if cleanup blocks finalization.
         stop_reason = control.stop_reason()
+        NativeSlurm(work_dir, control.request_id).recover()
         if request.get("workflow") == "ordinary":
             from core.pipeline_orchestrator import ResearchPipelineOrchestrator
 

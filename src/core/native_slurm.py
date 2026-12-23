@@ -5,7 +5,7 @@ HTTP worker requests, background scoring and cleanup within one launch.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -109,6 +109,24 @@ def _diagnostic(text):
 
 class SlurmError(RuntimeError):
     """A scheduler operation failed or could not be verified."""
+
+
+@contextmanager
+def _workspace_cleanup(work_dir):
+    """Defer a local verification error until independent Slurm cleanup finishes."""
+    local_error = None
+    try:
+        require_local_cleanup(work_dir)
+    except Exception as exc:
+        local_error = exc
+    try:
+        yield
+    except (SlurmError, OSError) as exc:
+        if local_error is not None:
+            raise SlurmError(f"Local cleanup blocked: {local_error}\nSlurm cleanup blocked: {exc}") from exc
+        raise
+    if local_error is not None:
+        raise local_error
 
 
 class SubmissionFailed(SlurmError):
@@ -297,7 +315,10 @@ class NativeSlurm:
 
     def recover(self):
         """Run under the workspace lease, before any HITL restore or retry."""
-        require_local_cleanup(self.root)
+        with _workspace_cleanup(self.root):
+            self._recover_slurm()
+
+    def _recover_slurm(self):
         runs = self.root / ".neurico" / "runs"
         if not runs.exists():
             return
@@ -984,15 +1005,14 @@ class NativeSlurm:
 
 
 def cleanup(work_dir, *, kind=None):
-    if kind is None:
-        require_local_cleanup(work_dir)
-    service = service_for(work_dir)
-    if service:
-        service.cancel(kind=kind)
-        if service.failure:
-            raise service.failure
-        if kind is None:
-            service.check_workspace()
+    with _workspace_cleanup(work_dir) if kind is None else nullcontext():
+        service = service_for(work_dir)
+        if service:
+            service.cancel(kind=kind)
+            if service.failure:
+                raise service.failure
+            if kind is None:
+                service.check_workspace()
 
 
 def check_scoring_interruption(work_dir):

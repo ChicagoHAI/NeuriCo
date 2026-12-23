@@ -877,6 +877,171 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, fo
     assert slurm.service_for(tmp_path) is None
 
 
+def unresolved_local_group(work_dir, pgid):
+    from core import hitl_run_control as control
+
+    with pytest.raises(control.LocalCleanupPending):
+        control.record_local_cleanup_failure(work_dir, pgid, PermissionError("unconfirmed worker"))
+    return slurm.hitl_run_control_dir(work_dir) / f"local-cleanup-{pgid}.json"
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("entry,boundary", [
+    ("hitl_research", "core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume"),
+    ("hitl_autoresearch", "core.hitl_autoresearch.finalize_previous_budget_exhaustion_if_needed"),
+])
+def test_runner_local_cleanup_blocker_still_cancels_slurm(tmp_path, scheduler, mode, focused, entry, boundary):
+    from core.runner import ResearchRunner
+
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.use_github = False
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {
+        "title": "Study", "metadata": {"local_workspace": str(tmp_path)},
+    }}
+    runner.runs_dir = tmp_path.parent
+
+    def resume():
+        runner.run_research("idea", hitl_mode=mode, focused_autoresearch=focused, **{entry: "cli"})
+
+    old = slurm.NativeSlurm(tmp_path, "previous")
+    old.connect()
+    scheduler.keep_scorer = True
+    scheduler.array_ids["100"] = [0, 3]
+    for kind in ("experiment", "scorer"):
+        old.submit(kind, "job.sh", key=uuid4().hex, stage=kind)
+    marker = unresolved_local_group(tmp_path, 12345)
+    with (patch(boundary, side_effect=RuntimeError("reached HITL recovery")) as recovery,
+          patch("core.hitl_run_control.local_group_exists", return_value=True) as exists):
+        with pytest.raises(RuntimeError, match="unconfirmed worker"):
+            resume()
+        recovery.assert_not_called()
+        assert marker.exists() and not scheduler.live
+        assert scheduler.cancelled == {"100", "101"}
+        assert slurm.service_for(tmp_path) is None
+        for directory in scheduler.history.values():
+            record = json.loads((directory / "job.json").read_text())
+            assert record["done"] and record["state"] == "STOPPED"
+        exists.return_value = False
+        with pytest.raises(RuntimeError, match="reached HITL recovery"):
+            resume()
+        recovery.assert_called_once()
+        assert not marker.exists()
+        assert sum(c[0] == "scancel" for c in scheduler.calls) == 2
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("reason,finalizer", [
+    ("user_requested", "recover_interrupted_hitl_autoresearch_attempt"),
+    ("budget_exhausted", "finalize_budget_exhausted_autoresearch"),
+])
+def test_stop_recovery_waits_for_local_cleanup_after_slurm(
+    tmp_path, scheduler, mode, focused, reason, finalizer,
+):
+    from core.hitl_paths import hitl_launch_status_path
+    from core.hitl_run_control import HitlRunStopControl
+
+    service = slurm.NativeSlurm(tmp_path, "previous")
+    service.connect()
+    service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+    marker = unresolved_local_group(tmp_path, 12345)
+    control = HitlRunStopControl(tmp_path, "run")
+    control.request(requested_by=reason)
+    request = dict(request_id="run", workflow="autoresearch", hitl_mode=mode,
+                   focused_autoresearch=focused, compute_backend=slurm.NATIVE)
+
+    def finalize():
+        return worker._finalize_stopped_run(work_dir=tmp_path, request=request, control=control)
+
+    with (patch("core.hitl_run_control.local_group_exists", return_value=True) as exists,
+          patch("core.hitl_autoresearch." + finalizer, return_value=None) as restore):
+        assert finalize() == 1
+        restore.assert_not_called()
+        assert scheduler.cancelled == {"100"} and marker.exists() and control.requested()
+        status = json.loads(hitl_launch_status_path(tmp_path).read_text())
+        assert status["recovery_required"] and "unconfirmed worker" in status["message"]
+        assert status["reason"] == reason
+        exists.return_value = False
+        assert finalize() == 0
+        restore.assert_called_once()
+        assert not marker.exists() and not control.path.exists()
+        assert sum(c[0] == "scancel" for c in scheduler.calls) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_workspace_cleanup_verifies_real_local_group_before_restore(tmp_path, scheduler):
+    from core.hitl_artifact_snapshots import restore_hitl_checkpoint_with_artifacts
+
+    with slurm.managed_compute(tmp_path, "live", slurm.NATIVE) as service:
+        service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+        scheduler.keep_scorer = True
+        service.submit("scorer", "job.sh", key=uuid4().hex, stage="scorer")
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              start_new_session=True) as process:
+            try:
+                marker = unresolved_local_group(tmp_path, process.pid)
+                # Private scorer teardown must leave experiments alone.
+                slurm.cleanup(tmp_path, kind="scorer")
+                assert scheduler.cancelled == {"101"} and marker.exists()
+                with patch("core.autoresearch.CheckpointManager") as checkpoints:
+                    with pytest.raises(RuntimeError, match="unconfirmed worker"):
+                        restore_hitl_checkpoint_with_artifacts(
+                            tmp_path, checkpoint_sha="a" * 40, artifact_snapshot_id=None,
+                        )
+                    checkpoints.assert_not_called()
+                assert scheduler.cancelled == {"100", "101"} and not scheduler.live
+                assert process.poll() is None and marker.exists()
+            finally:
+                process.kill()
+        slurm.cleanup(tmp_path)
+        assert not marker.exists()
+        assert sum(c[0] == "scancel" for c in scheduler.calls) == 2
+
+
+@pytest.mark.parametrize("path", ["restart", "workspace"])
+@pytest.mark.parametrize("problem", ["other_host", "permission", "malformed"])
+def test_local_and_slurm_cleanup_errors_preserve_retry(tmp_path, scheduler, path, problem):
+    from core import hitl_run_control as control
+
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    for _ in range(2):
+        old.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+    original = scheduler.live["100"]
+    scheduler.live["100"] = ("foreign", "RUNNING", "/other")
+    marker = unresolved_local_group(tmp_path, 12345)
+    if problem == "other_host":
+        marker.write_text(json.dumps({**json.loads(marker.read_text()), "host": "previous-node"}))
+    elif problem == "malformed":
+        marker.write_text("{")
+    saved = marker.read_bytes()
+    with (patch.object(control, "local_group_exists", side_effect=PermissionError("denied")) as exists,
+          pytest.raises(slurm.SlurmError) as failure):
+        if path == "restart":
+            with slurm.managed_compute(tmp_path, "restart", "local"):
+                pytest.fail("must not switch to local before cleanup")
+        else:
+            with patch.dict(slurm._SERVICES, {tmp_path.resolve(): old}):
+                slurm.cleanup(tmp_path)
+    if problem == "permission":
+        exists.assert_called_once_with(12345)
+    else:
+        exists.assert_not_called()
+    assert "Local cleanup blocked" in str(failure.value)
+    assert "Conflicting" in str(failure.value) and "100" in str(failure.value)
+    assert marker.read_bytes() == saved
+    assert scheduler.cancelled == {"101"} and list(scheduler.live) == ["100"]
+    assert not json.loads((scheduler.history["100"] / "job.json").read_text())["done"]
+    scheduler.live["100"] = original
+    unresolved_local_group(tmp_path, 12345)
+    with (patch.object(control, "local_group_exists", return_value=False),
+          slurm.managed_compute(tmp_path, "retry", "local")):
+        assert not marker.exists() and not scheduler.live
+        assert [c[-1] for c in scheduler.calls if c[0] == "scancel"] == ["101", "100"]
+
+
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
 def test_registry_corruption_blocks_hitl_after_verified_cleanup(tmp_path, scheduler, mode, focused):
