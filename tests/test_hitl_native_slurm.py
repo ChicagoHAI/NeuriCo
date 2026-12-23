@@ -1724,6 +1724,82 @@ def test_release_timeout_requires_verified_cleanup(tmp_path, scheduler, cleanup)
     assert not scheduler.live and len(scheduler.history) == 1
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("failure", ["HELD", "PENDING", "STOPPED"])
+def test_compute_summary_failure_during_worker_job(tmp_path, scheduler, caplog, mode, focused, failure):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+        key = uuid4().hex
+        publish = service._publish
+
+        def fail_summary():
+            if service.jobs[key]["state"] == failure:
+                raise OSError("summary unavailable")
+            publish()
+
+        def command(operation, **kwargs):
+            return runtime.slurm_command(dict(operation=operation, owner=runtime._slurm_owner, **kwargs))
+
+        try:
+            with patch.object(service, "_publish", fail_summary):
+                job = command("submit", script="job.sh", key=key)
+                assert job["id"] == "100" and job["state"] == "PENDING"
+                assert command("submit", script="job.sh", key=key)["id"] == "100"
+                assert len(scheduler.history) == 1
+                assert sum(c[:2] == ["scontrol", "release"] for c in scheduler.calls) == 1
+                name, _, cwd = scheduler.live["100"]
+                scheduler.live["100"] = name, "RUNNING", cwd
+                assert command("status", id="100")["state"] == "RUNNING"
+                assert slurm.compute_state(tmp_path)["jobs"] == {"100": "RUNNING"}
+                assert command("cancel", id="100")["state"] == "CANCELLED"
+            assert "Failed to update compute summary" in caplog.text
+            record = json.loads((scheduler.history["100"] / "job.json").read_text())
+            assert record["done"] and record["state"] == "STOPPED"
+            assert not scheduler.live and not service.refresh("experiment", phase_finish=True)
+        finally:
+            runtime.clear_idea_tool_context()
+    with slurm.managed_compute(tmp_path, "next", slurm.NATIVE):
+        assert slurm.compute_state(tmp_path)["jobs"] == {}
+
+
+def test_compute_summary_failure_during_scoring(tmp_path, scheduler, isolated_score, caplog):
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        with patch.object(service, "_publish", side_effect=OSError("summary unavailable")):
+            result = isolated_score()
+        assert result["success"] and result["results"] == {"score": 0.75}
+        assert "Failed to update compute summary" in caplog.text
+        assert json.loads((scheduler.history["100"] / "job.json").read_text())["done"]
+        assert not scheduler.live and service.failure is None
+
+
+def test_compute_summary_required_at_startup(tmp_path, scheduler):
+    with patch.object(slurm.NativeSlurm, "_publish", side_effect=OSError("backend unavailable")):
+        with pytest.raises(OSError, match="backend unavailable"):
+            with slurm.managed_compute(tmp_path, "run", slurm.NATIVE):
+                pytest.fail("backend selection must be persisted before launch")
+    assert not scheduler.history and slurm.service_for(tmp_path) is None
+
+
+def test_job_record_required_before_release(tmp_path, scheduler):
+    write = slurm.atomic_write_json
+
+    def fail_held(path, record):
+        if path.name == "job.json" and record["state"] == "HELD":
+            raise OSError("job record unavailable")
+        write(path, record)
+
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        with patch.object(slurm, "atomic_write_json", fail_held):
+            with pytest.raises(OSError, match="job record unavailable"):
+                service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+        assert not any(c[:2] == ["scontrol", "release"] for c in scheduler.calls)
+    assert scheduler.cancelled == {"100"} and not scheduler.live
+
+
 def test_failed_release_still_cancels_on_record_error(tmp_path, scheduler, monkeypatch):
     service = slurm.NativeSlurm(tmp_path, "run")
     service.connect()

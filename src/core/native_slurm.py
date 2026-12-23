@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,8 @@ from core.hitl_run_control import (
 from core.hitl_util import atomic_write_json, utc_now
 from core.security import sanitize_text
 from core.slurm_resources import ScorerResources
+
+logger = logging.getLogger(__name__)
 
 NATIVE = "dsi-slurm-native"
 WORKER_INSTRUCTIONS = """Managed native Slurm (shared filesystem)
@@ -268,7 +271,11 @@ class NativeSlurm:
         if job["done"]:
             self.observations.pop(job["key"], None)
             self.preemption_checks.pop(job["key"], None)
-        self._publish()
+        # The job record is durable. A stale summary must not prevent release or cleanup.
+        try:
+            self._publish()
+        except OSError:
+            logger.warning("Failed to update compute summary", exc_info=True)
 
     def _publish(self):
         live = {j["id"] or j["key"]: j["state"] for j in self.jobs.values() if not j["done"]}
