@@ -382,10 +382,14 @@ class NativeSlurm:
         return False
 
     def _read_accounting(self, job):
+        columns = "JobID,JobName%64,State,ExitCode,ElapsedRaw,End"
+        if job["kind"] == "scorer":
+            columns += ",Restarts"
         result = self.command("sacct", "-X", "-n", "-P", "-j", job["id"],
-                              "-o", "JobID,JobName%64,State,ExitCode,ElapsedRaw,End")
+                              "-o", columns)
         outcomes = []
         durations, ends = [], []
+        restarts = None
         for line in result.stdout.splitlines():
             fields = line.split("|")
             if len(fields) < 4 or fields[1] != "neurico-" + job["key"]:
@@ -401,10 +405,12 @@ class NativeSlurm:
                 durations.append(int(fields[4]))
             if len(fields) > 5 and (end := _finished_at(fields[5])):
                 ends.append(end)
+            if len(fields) > 6 and re.fullmatch(r"[0-9]{1,10}", fields[6]):
+                restarts = int(fields[6])
         if outcomes:
-            return outcomes, max(durations, default=None), max(ends, default=None)
+            return outcomes, max(durations, default=None), max(ends, default=None), restarts
 
-    def _save_accounting(self, job, outcomes, elapsed, finished):
+    def _save_accounting(self, job, outcomes, elapsed, finished, restarts):
         state, reason = "COMPLETED", None
         for _, raw, code in outcomes:
             if raw == "COMPLETED" and code == "0:0":
@@ -419,7 +425,8 @@ class NativeSlurm:
                     reason = f"Process exited with code {status}"
             break
         self._save(job, done=True, state=state, reason=reason, outcomes=outcomes,
-                   elapsed_seconds=elapsed, finished_at=finished)
+                   elapsed_seconds=elapsed, finished_at=finished,
+                   **({"restarts": restarts} if job["kind"] == "scorer" else {}))
 
     def _reconcile_preemption(self, job, rows, accounting, previous):
         """Return True if we verified either a live job or a final outcome."""
@@ -427,8 +434,8 @@ class NativeSlurm:
             return False
         # sacct may still show the previous attempt during a requeue. Require
         # matching polls separated by real time, without sleeping under lock.
-        outcomes, elapsed, finished = accounting
-        signature = (sorted(outcomes), elapsed, finished)
+        outcomes, elapsed, finished, restarts = accounting
+        signature = (sorted(outcomes), elapsed, finished, restarts)
         now = time.monotonic()
         first = previous[1] if previous and previous[0] == signature else now
         if now - first < POLL_SECONDS:
@@ -775,7 +782,16 @@ class NativeSlurm:
         if script.resolve() != script:
             raise SlurmError("Unexpected symlink in Slurm scorer path")
         script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text("#!/bin/bash\nexec " + shlex.join(cmd) + "\n")
+        # Slurm reruns this script in the same worktree after a requeue.
+        # Record the execution only after stale output has been removed.
+        marker = script.with_suffix(".attempt")
+        script.write_text(
+            "#!/bin/bash\nset -e\n"
+            f"cd -- {shlex.quote(str(cwd))}\n"
+            "rm -f -- scoring/results.json\n"
+            f'printf "%s\\n" "${{SLURM_RESTART_COUNT:-0}}" > {shlex.quote(str(marker))}\n'
+            f"exec {shlex.join(cmd)}\n"
+        )
         options = self.scorer_options
         if not any(opt.startswith("--time=") for opt in options):
             options += (f"--time={max(1, ((timeout or 600) + 59) // 60)}",)
@@ -793,7 +809,17 @@ class NativeSlurm:
                         time.sleep(0.25)
             if hitl_run_stop_requested():
                 return {"stopped": True, "return_code": None}
-            return _scorer_launch_result(job)
+            result = _scorer_launch_result(job)
+            # A requeued allocation may fail before the script even starts.
+            # Nonzero exits can still supply valid JSON, so exit status alone
+            # cannot establish which execution produced the file.
+            try:
+                started = marker.read_text(encoding="ascii").strip()
+            except (OSError, UnicodeError):
+                started = None
+            if job.get("restarts") is None or started != str(job["restarts"]):
+                result["results_unverified"] = True
+            return result
         finally:
             self.cancel(kind="scorer", key=key)
 

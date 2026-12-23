@@ -104,6 +104,7 @@ class Scheduler:
         self.reasons = {}
         self.elapsed = {}
         self.timing = {}
+        self.restarts = {}
         self.score_state = "COMPLETED"
         self.score_exit = "0:0"
         self.score_output = b'{"score": 0.75}'
@@ -144,6 +145,7 @@ class Scheduler:
                 cwd = Path(record["cwd"])
                 assert cwd != Path(record["workspace"])
                 assert "eval.py" in Path(record["script"]).read_text()
+                Path(record["script"]).with_suffix(".attempt").write_text("0\n")
                 if self.score_output is not None:
                     (cwd / "scoring/results.json").write_bytes(self.score_output)
                 self.live.pop(jid)
@@ -153,9 +155,12 @@ class Scheduler:
             self.live.pop(jid)
         elif binary == "sacct":
             jid = argv[argv.index("-j") + 1]
-            assert argv[-1].endswith(",ElapsedRaw,End")
+            record = json.loads((self.history[jid] / "job.json").read_text())
+            scorer = record["kind"] == "scorer"
+            assert argv[-1].endswith(",ElapsedRaw,End,Restarts" if scorer else ",ElapsedRaw,End")
+            restart = f"|{self.restarts.get(jid, 0)}" if scorer else ""
             output = (f"{jid}|neurico-{self.history[jid].name}|{self.score_state}|{self.score_exit}"
-                      f"|{self.timing.get(jid, '0|Unknown')}\n")
+                      f"|{self.timing.get(jid, '0|Unknown')}{restart}\n")
         else:
             pytest.fail(str(argv))
         return subprocess.CompletedProcess(argv, 0, output, "")
@@ -2083,6 +2088,10 @@ def test_preempted_private_scorer(tmp_path, scheduler, isolated_score, requeued)
             record = json.loads((scheduler.history["100"] / "job.json").read_text())
             scheduler.live["100"] = "neurico-" + record["key"], "REQUEUED", record["cwd"]
         if requeued and now == 30:
+            record = json.loads((scheduler.history["100"] / "job.json").read_text())
+            scheduler.restarts["100"] = 1
+            Path(record["script"]).with_suffix(".attempt").write_text("1\n")
+            (Path(record["cwd"]) / "scoring/results.json").write_bytes(b'{"score": 0.85}')
             scheduler.live.clear()
             scheduler.score_state, scheduler.score_exit = "COMPLETED", "0:0"
 
@@ -2091,7 +2100,7 @@ def test_preempted_private_scorer(tmp_path, scheduler, isolated_score, requeued)
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
         result = isolated_score()
         assert result["success"] is requeued
-        assert result["results"] == {"score": 0.75}
+        assert result["results"] == {"score": 0.85 if requeued else 0.75}
         if not requeued:
             assert "PREEMPTED" in result["error"] and result["return_code"] == -15
         assert service.failure is None and not service.preemption_checks
@@ -2159,3 +2168,106 @@ def test_preemption_does_not_block_other_job_results(tmp_path, scheduler):
         assert [j["id"] for j in history["active"]] == ["100"]
         assert [(j["id"], j["state"]) for j in history["inactive"]] == [("101", "COMPLETED")]
         slurm.time.sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("last", [
+    "missing", "invalid", "fresh", "nonzero", "cleanup_failed", "never_started", "unknown_restart",
+])
+def test_requeued_scorer_only_accepts_final_execution(tmp_path, scheduler, mode, focused, last):
+    """Actually restart the generated batch script with the same job ID and worktree."""
+    from core import hitl_autoresearch as research
+    from core.compute_backend import attach_runtime_compute_backend
+
+    root = tmp_path / "research workspace"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    PipelineState(root, focused_autoresearch=focused)
+    scoring = root / "scoring"
+    scoring.mkdir()
+    (scoring / "interface.md").write_text("interface\n")
+    (scoring / "targets.json").write_text("{}")
+    (scoring / "eval.py").write_text("""
+import os, signal
+from pathlib import Path
+out = Path("scoring/results.json")
+assert not out.exists(), "stale result visible to evaluator"
+if "SLURM_RESTART_COUNT" not in os.environ:
+    out.write_text('{"attempt": 1}')
+    os.kill(os.getpid(), signal.SIGTERM)
+case = os.environ["FINAL_CASE"]
+if case == "invalid":
+    out.write_text("{")
+elif case != "missing":
+    out.write_text('{"attempt": 2}')
+if case == "nonzero":
+    raise SystemExit(7)
+""")
+    sealed = seal_scoring_files(root)
+    source = CheckpointManager(root).create_checkpoint("source").sha
+    scheduler.keep_scorer = True
+    executions = []
+
+    def dispatch(argv, **kwargs):
+        response = scheduler(argv, **kwargs)
+        if argv[:2] != ["scontrol", "release"]:
+            return response
+        jid = argv[-1]
+        record = json.loads((scheduler.history[jid] / "job.json").read_text())
+        cwd = Path(record["cwd"])
+        script = record["script"]
+        env = dict(kwargs["env"], FINAL_CASE=last)
+        first = subprocess.run(["/bin/bash", script], cwd=cwd, env=env, timeout=10)
+        executions.append(first.returncode)
+        assert first.returncode == -15
+        assert json.loads((cwd / "scoring/results.json").read_text()) == {"attempt": 1}
+        scheduler.restarts[jid] = "Unknown" if last == "unknown_restart" else 1
+        if last == "never_started":
+            scheduler.score_state = "NODE_FAIL"
+        else:
+            env["SLURM_RESTART_COUNT"] = "1"
+            if last == "cleanup_failed":
+                env["PATH"] = str(tmp_path / "unavailable")
+            second = subprocess.run(["/bin/bash", script], cwd=cwd, env=env, timeout=10)
+            executions.append(second.returncode)
+            if second.returncode:
+                scheduler.score_state = "FAILED"
+                scheduler.score_exit = f"{second.returncode}:0"
+        scheduler.live.pop(jid)
+        return response
+
+    idea = attach_runtime_compute_backend({"idea": {}}, slurm.NATIVE)
+    with slurm.managed_compute(root, "run", slurm.NATIVE) as service:
+        service.run = dispatch
+        with patch.object(research.HitlAutoResearchController, "run", autospec=True) as run:
+            research.run_hitl_autoresearch_loop(
+                idea, "test", root, root / ".neurico/history", 1, hitl_manager=Mock(), hitl_mode=mode,
+            )
+        controller = run.call_args.args[0]
+
+        def score():
+            return controller._score_candidate_in_private_workspace(
+                source_sha=source, sealed_scoring={"path": sealed},
+                temporary_ref="refs/neurico/test-score",
+            )
+
+        if last in {"fresh", "nonzero"}:
+            result = score()
+            assert result["success"] is (last == "fresh")
+            assert result["results"] == {"attempt": 2}
+            assert json.loads((scoring / "results.json").read_text()) == result["results"]
+            saved = subprocess.check_output(
+                ["git", "show", "refs/neurico/test-score:scoring/results.json"], cwd=root,
+            )
+            assert json.loads(saved) == result["results"]
+        else:
+            reason = {"missing": "was not produced", "invalid": "not valid JSON"}.get(
+                last, "Could not verify results.json")
+            with pytest.raises(HitlScoringWorkspaceError, match=reason):
+                score()
+            assert_no_score(root)
+        assert executions == ([-15] if last == "never_started" else [
+            -15, {"nonzero": 7, "cleanup_failed": 127}.get(last, 0),
+        ])
+        assert len(scheduler.history) == 1

@@ -246,6 +246,8 @@ def run_scorer(
     if service and (launch is None or stopped):
         # Only a verified terminal attempt may publish output from a batch job.
         pass
+    elif service and launch.get("results_unverified"):
+        results_err = "Could not verify results.json belongs to the final Slurm execution"
     elif not results_path.exists():
         results_err = f"{RESULTS_FILE_NAME} was not produced"
     else:
