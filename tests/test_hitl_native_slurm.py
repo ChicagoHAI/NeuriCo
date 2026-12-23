@@ -640,6 +640,8 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, fo
     old.connect()
     unsubmitted = interrupted_intent(old, "scorer")
     old.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
+    scheduler.keep_scorer = True
+    old.submit("scorer", "job.sh", stage="scorer", key=uuid4().hex)
 
     runner = ResearchRunner.__new__(ResearchRunner)
     runner.use_github = False
@@ -675,8 +677,18 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, fo
     assert ScorerResources.load(tmp_path) is None
     check.assert_not_called()
     scheduler.offline = False
+    original = scheduler.live["100"]
+    scheduler.live["100"] = ("foreign", "RUNNING", "/another/workspace")
+    with pytest.raises(slurm.SlurmError, match="Conflicting"):
+        runner.run_research("idea", hitl_mode=mode, **run_args)
+    check.assert_not_called()
+    assert list(scheduler.live) == ["100"]
+    assert json.loads(unsubmitted.read_text())["state"] == "ABANDONED"
+    assert json.loads((scheduler.history["101"] / "job.json").read_text())["state"] == "STOPPED"
+    scheduler.live["100"] = original
     with pytest.raises(ReachedRecovery):
         runner.run_research("idea", hitl_mode=mode, **run_args)
+    assert [a[-1] for a in scheduler.calls if a[0] == "scancel"] == ["101", "100"]
     assert ScorerResources.load(tmp_path) == resources
     check.assert_called_once()
     assert slurm.service_for(tmp_path) is None
@@ -771,7 +783,146 @@ def test_outage_preserves_scorer_slot(tmp_path, scheduler):
         assert not slot.exists()
 
 
-def test_cancel_waits_for_actual_termination(tmp_path, scheduler):
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("reason", ["interface", "budget_exhausted"])
+def test_stop_cleans_other_workers_jobs_before_reporting_conflicts(
+    tmp_path, scheduler, mode, focused, reason,
+):
+    from core.hitl_run_control import HitlRunStopControl, activate_hitl_run_stop_control
+
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    control = HitlRunStopControl(tmp_path, "run")
+    with activate_hitl_run_stop_control(control), pytest.raises(slurm.SlurmError, match="Conflicting"):
+        with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+            runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+            runtime.prepare_idea_tool_context(hitl_stage="execution")
+
+            def launch(prompt, prefix, *, record_continuation):
+                assert record_continuation
+                runtime.register_worker_prompt(prompt)
+                for _ in range(4):
+                    runtime.slurm_command(dict(operation="submit", script="job.sh",
+                                               key=uuid4().hex, owner=runtime._slurm_owner))
+                for jid in ("100", "102"):
+                    scheduler.live[jid] = ("unrelated", "RUNNING", "/elsewhere")
+                control.request(requested_by=reason)
+                return {"stopped": True}
+
+            try:
+                with pytest.raises(slurm.SlurmError) as failure:
+                    run_worker_with_replacements(
+                        runtime=runtime, launch_worker=launch, prompt="Execute", log_prefix="worker",
+                        phase="execution", worker_name="runner",
+                    )
+                assert service.closed and service.failure is failure.value
+                assert str(failure.value).count("Conflicting") == 2
+                assert {j["id"] for j in service.outstanding_experiments()} == {"100", "102"}
+                assert set(slurm.compute_state(tmp_path)["jobs"]) == {"100", "102"}
+            finally:
+                runtime.clear_idea_tool_context()
+    assert set(scheduler.live) == {"100", "102"}
+    assert [a[-1] for a in scheduler.calls if a[0] == "scancel"] == ["101", "103"]
+
+
+@pytest.mark.parametrize("problem", ["timeout", "rejected", "write"])
+def test_independent_job_errors_and_scoped_retry(tmp_path, scheduler, problem):
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    scheduler.keep_scorer = True
+    first, second, scorer = [
+        service.submit(kind, "job.sh", stage=kind, key=uuid4().hex)
+        for kind in ("experiment", "experiment", "scorer")
+    ]
+    original_save = service._save
+
+    def save(job, **changes):
+        if job is first and problem == "write" and changes.get("done"):
+            raise OSError("cannot write job record")
+        original_save(job, **changes)
+
+    def cancel(argv, **kwargs):
+        if argv[0] == "scancel" and argv[-1] == "100":
+            if problem == "timeout":
+                raise subprocess.TimeoutExpired(argv, 15)
+            if problem == "rejected":
+                return subprocess.CompletedProcess(argv, 1, "", "cancel refused")
+        return scheduler(argv, **kwargs)
+
+    with patch.object(service, "run", cancel), patch.object(service, "_save", save):
+        with pytest.raises(slurm.SlurmError) as failure:
+            service.cancel(kind="experiment")
+    detail = {"timeout": "timed out", "rejected": "cancel refused", "write": "cannot write"}[problem]
+    assert detail in str(failure.value) and "100" in str(failure.value)
+    assert not first["done"] and second["done"] and second["state"] == "STOPPED"
+    assert not scorer["done"] and "102" in scheduler.live
+    service.cancel(key=first["key"])
+    assert first["done"] and list(scheduler.live) == ["102"]
+    service.cancel()
+    assert not scheduler.live
+
+
+def test_multiple_timeouts_leave_time_for_other_jobs_and_confirmation(tmp_path, scheduler):
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    jobs = [service.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+            for _ in range(6)]
+    elapsed = 0
+    attempted = []
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def slow_cancel(argv, **kwargs):
+        if argv[0] == "scancel":
+            attempted.append(argv[-1])
+            if argv[-1] != "105":
+                advance(kwargs["timeout"])
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return scheduler(argv, **kwargs)
+
+    service.run = slow_cancel
+    slurm.time.monotonic = lambda: elapsed
+    slurm.time.sleep.side_effect = advance
+    with pytest.raises(slurm.SlurmError) as failure:
+        service.cancel()
+    assert attempted == [j["id"] for j in jobs]
+    assert elapsed < slurm.CLEANUP_SECONDS
+    assert jobs[-1]["done"] and "105: " not in str(failure.value)
+    assert all(f"{j['id']}: scancel unavailable or timed out" in str(failure.value)
+               for j in jobs[:-1])
+    assert all(not j["done"] and j["id"] in scheduler.live for j in jobs[:-1])
+
+
+def test_queue_outage_keeps_conflicts_and_unconfirmed_cancellations(tmp_path, scheduler):
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    jobs = [service.submit("experiment", "job.sh", stage="execution", key=uuid4().hex)
+            for _ in range(2)]
+    scheduler.live["100"] = ("foreign", "RUNNING", "/another/workspace")
+
+    def lose_queue(argv, **kwargs):
+        result = scheduler(argv, **kwargs)
+        if argv[0] == "scancel":
+            scheduler.offline = True
+        return result
+
+    service.run = lose_queue
+    with pytest.raises(slurm.SlurmError) as failure:
+        service.cancel()
+    assert "100: Conflicting" in str(failure.value)
+    assert "101: squeue failed: offline" in str(failure.value)
+    assert not any(job["done"] for job in jobs)
+    assert list(scheduler.live) == ["100"]
+    scheduler.offline = False
+    service.cancel(key=jobs[1]["key"])
+    assert jobs[1]["done"] and not jobs[0]["done"]
+    assert [a[-1] for a in scheduler.calls if a[0] == "scancel"] == ["101"]
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_cancel_waits_for_actual_termination(tmp_path, scheduler, lost_response):
     with slurm.managed_compute(tmp_path, "live", slurm.NATIVE) as service:
         job = service.submit("experiment", "job.sh", stage="experiment_runner", key=uuid4().hex)
         calls = []
@@ -780,6 +931,8 @@ def test_cancel_waits_for_actual_termination(tmp_path, scheduler):
             result = scheduler(argv, **kwargs)
             if argv[0] == "scancel":
                 scheduler.live[job["id"]] = "neurico-" + job["key"], "COMPLETING", str(tmp_path)
+                if lost_response:
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
             elif argv[0] == "squeue":
                 calls.append(result.stdout)
                 if "COMPLETING" in result.stdout:

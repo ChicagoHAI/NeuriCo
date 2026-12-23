@@ -353,43 +353,72 @@ class NativeSlurm:
             if not jobs:
                 return
             deadline = time.monotonic() + CLEANUP_SECONDS
-            sent = set()
+            # Track one request per submission, including ambiguous replies.
+            sent: dict[str, str | None] = {}
+            failures = []
             checks = 0
-            try:
-                while jobs:
+            while jobs:
+                # A failed queue query invalidates the snapshot for every job.
+                try:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise SlurmError("Timed out waiting for cancellation")
                     rows = self._queue(timeout=min(20, remaining))
-                    checks += 1
-                    for job in jobs[:]:
+                except (SlurmError, OSError) as exc:
+                    for job in jobs:
+                        reason = sent.get(job["key"])
+                        detail = f"{reason}; {exc}" if reason else str(exc)
+                        failures.append(f"{job['id'] or job['key']}: {detail}")
+                    break
+
+                checks += 1
+                pending = []
+                for index, job in enumerate(jobs):
+                    token = job["key"]
+                    try:
                         active = self._inspect(job, rows)
                         if active is None:
-                            # Every remaining intent was checked in every snapshot.
-                            # Release requires a durable ID, so an absent intent
-                            # cannot have been released by this controller.
-                            if checks < SUBMISSION_ABSENCE_CHECKS:
+                            # Each remaining intent was absent in every snapshot.
+                            # Release requires a durable ID.
+                            if checks >= SUBMISSION_ABSENCE_CHECKS:
+                                self._save(job, done=True, state="ABANDONED")
                                 continue
-                            self._save(job, done=True, state="ABANDONED")
-                            jobs.remove(job)
                         elif not active:
-                            self._save(job, done=True, state="STOPPED" if job["key"] in sent else "INACTIVE")
-                            jobs.remove(job)
-                        elif job["key"] not in sent:
+                            self._save(job, done=True, state="STOPPED" if token in sent else "INACTIVE")
+                            continue
+                        elif sent.get(token) and job["state"] != "COMPLETING":
+                            failures.append(f"{job['id']}: {sent[token]}")
+                            continue
+                        elif token not in sent:
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 raise SlurmError("Cancellation deadline exceeded")
-                            self.command("scancel", "--job-name=neurico-" + job["key"],
-                                         job["id"], check=False, timeout=min(15, remaining))
-                            sent.add(job["key"])
-                    if jobs:
-                        time.sleep(min(3, max(0, deadline - time.monotonic())))
-            except SlurmError as exc:
-                ids = ", ".join(j["id"] or j["key"] for j in jobs)
-                error = SlurmError(f"Slurm cleanup pending for {ids}. Check the queue and retry. {exc}")
+                            # Reserve time for later requests and a confirmation poll.
+                            timeout = min(15, remaining / (len(jobs) - index + 1))
+                            try:
+                                self.command("scancel", "--job-name=neurico-" + token,
+                                             job["id"], timeout=timeout)
+                            except SlurmError as exc:
+                                # A job can finish while scancel is in flight.
+                                # Confirm on a fresh snapshot before reporting it.
+                                sent[token] = str(exc)
+                            else:
+                                sent[token] = None
+                        pending.append(job)
+                    except (SlurmError, OSError) as exc:
+                        # Leave this record unresolved for retry. Other verified
+                        # jobs still need cancellation and termination checks.
+                        failures.append(f"{job['id'] or token}: {exc}")
+                jobs = pending
+                if jobs:
+                    time.sleep(min(3, max(0, deadline - time.monotonic())))
+
+            if failures:
+                detail = "; ".join(failures)
+                error = SlurmError(f"Slurm cleanup pending for {detail}. Check the queue and retry.")
                 if service_for(self.root) is self:
                     self.abort(error)
-                raise error from exc
+                raise error
 
     def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None):
         with self.lock:

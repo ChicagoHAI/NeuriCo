@@ -123,6 +123,10 @@ A replacement in the same run can monitor or cancel existing allocations,
 even if the previous worker exited during a local `hitl-slurm wait`. The
 runtime blocks phase finish while any experiment is active or unverified.
 Abandoning an attempt, Stop and budget expiry cancel managed jobs.
+If cleanup fails for one job, NeuriCo still cancels and verifies the other
+jobs it can identify. It reports unresolved jobs together and blocks recovery
+until cleanup succeeds. If the queue is unavailable, NeuriCo cannot verify
+ownership or termination and leaves outstanding records pending.
 
 If NeuriCo cannot confirm local cleanup, it blocks replacement and records
 the host and process group in `.neurico/hitl/control/local-cleanup-<pgid>.json`.
