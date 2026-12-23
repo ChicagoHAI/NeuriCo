@@ -22,7 +22,7 @@ from core.slurm_resources import ScorerResources
 from interactive.channel import WebChannel
 from interactive.hitl_web_portal_server import HitlWebPortalServer
 
-CUSTOM = ScorerResources("compute", 2, "a100", 12, "48G", "1-02:30:00",
+CUSTOM = ScorerResources("ai+s", 2, "a100", 12, "48G", "1-02:30:00",
                          "project", "normal", "avx2&ssd", "node[01-02]")
 
 
@@ -67,13 +67,14 @@ def terminal(controller, monkeypatch, answers):
 def test_terminal_real_request(tmp_path, setup, monkeypatch, mode, focused, workflow):
     controller = next(iter(setup.values())).controller
     answers = ["codex", workflow, "y" if mode == "auto" else "n", NATIVE,
-               "compute", "-1", "2", "a100", "0", "12", "bad", "48g", "01:60:00",
+               "ai+s --exclusive", "ai+s", "-1", "2", "a100", "0", "12", "bad", "48g", "01:60:00",
                "1-02:30:00", "y", "project", "normal", "avx2&ssd", "node[01-02]",
                "y" if focused else "n"]
     if workflow == "autoresearch":
         answers.extend(["single", "single", "3", "7200"])
     status, output = terminal(controller, monkeypatch, answers + ["n", "n"])
     assert status == "accepted", output
+    assert "Invalid Slurm partition" in output
     assert "Host memory must" in output and "Time per scoring job must" in output
     request = read_request(tmp_path)
     assert request["scorer_resources"] == CUSTOM.to_dict()
@@ -167,6 +168,11 @@ def test_browser_real_request(portal, tmp_path, mode, focused, workflow):
     page.select_option("#run-workflow", workflow)
     page.select_option("#run-hitl-mode", mode)
     page.locator("#run-focused-autoresearch").set_checked(focused)
+    page.fill("#run-scorer-partition", "ai+s --exclusive")
+    submit_form(page, 400)
+    assert "Invalid Slurm partition" in page.inner_text(".run-panel [role=alert]")
+    assert not hitl_launch_requests_dir(tmp_path).exists()
+    page.fill("#run-scorer-partition", "ai+s")
     submit_form(page)
     request = read_request(tmp_path)
     assert request["version"] == 9 and request["interface"] == "web"
@@ -206,6 +212,9 @@ def test_browser_workspace_drafts_and_validation(portal, tmp_path):
 
 
 @pytest.mark.parametrize("field,value", [
+    ("partition", "+"), ("partition", "+ai"), ("partition", "ai+s,general"),
+    ("partition", "ai+s\n--exclusive"), ("partition", "ai+s;id"),
+    ("account", "ai+s"), ("qos", "ai+s"), ("gpu_type", "ai+s"),
     ("partition", ""), ("partition", "--chdir=/tmp"), ("gpu_count", -1), ("gpu_count", True),
     ("gpu_count", "2"), ("gpu_count", 1.2), ("gpu_type", "a100:9"), ("gpu_type", "a,b"),
     ("cpus", 0), ("cpus", False), ("cpus", "1"), ("time", "00:00:00"), ("time", "1-24:00:00"),
@@ -220,7 +229,7 @@ def test_reject_invalid_fields(field, value):
 
 def test_resource_arguments():
     assert CUSTOM.arguments() == (
-        "--partition=compute", "--gres=gpu:a100:2", "--cpus-per-task=12", "--mem=48G",
+        "--partition=ai+s", "--gres=gpu:a100:2", "--cpus-per-task=12", "--mem=48G",
         "--time=1-02:30:00", "--account=project", "--qos=normal",
         "--constraint=avx2&ssd", "--exclude=node[01-02]",
     )

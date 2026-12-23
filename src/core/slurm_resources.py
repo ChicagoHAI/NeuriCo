@@ -12,6 +12,7 @@ from core.hitl_util import atomic_write_json
 _REQUIRED = ("partition", "gpu_count", "cpus", "memory", "time")
 _NAME = r"[A-Za-z0-9_.][A-Za-z0-9_.-]*"
 _PATTERNS = {
+    "partition": r"[A-Za-z0-9_.][A-Za-z0-9_.+-]*",
     "constraint": r"(?!-)[A-Za-z0-9_.&|*()\[\],-]+",
     "exclude": r"(?!-)[A-Za-z0-9_.\[\],-]+",
 }

@@ -698,7 +698,8 @@ def test_real_isolated_scoring_dispatch(
     scheduler.score_exit = code
     if not has_output:
         scheduler.score_output = None
-    resources = ScorerResources(gpu_type="a100", gpu_count=2, account="science", time="02:00:00")
+    resources = ScorerResources(partition="ai+s", gpu_type="a100", gpu_count=2,
+                                account="science", time="02:00:00")
     monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--partition=wrong --time=10")
     with slurm.managed_compute(tmp_path, "run", slurm.NATIVE, scorer_resources=resources.to_dict()):
         if has_output:
@@ -741,6 +742,7 @@ def test_real_isolated_scoring_dispatch(
     assert record["metadata"]["resources"] == list(resources.arguments())
     batch, = [call for call in scheduler.calls if call[0] == "sbatch"]
     assert batch[-len(resources.arguments())-1:-1] == list(resources.arguments())
+    assert [arg for arg in batch if arg.startswith("--partition=")] == ["--partition=ai+s"]
     assert sum(arg.startswith("--time=") for arg in batch) == 1
     assert not Path(record["cwd"]).exists()
 
