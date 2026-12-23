@@ -381,12 +381,12 @@ class NativeSlurm:
             return True
         return False
 
-    def _read_accounting(self, job):
+    def _read_accounting(self, job, *, timeout=20):
         columns = "JobID,JobName%64,State,ExitCode,ElapsedRaw,End"
         if job["kind"] == "scorer":
             columns += ",Restarts"
         result = self.command("sacct", "-X", "-n", "-P", "-j", job["id"],
-                              "-o", columns)
+                              "-o", columns, timeout=timeout)
         outcomes = []
         durations, ends = [], []
         restarts = None
@@ -428,7 +428,7 @@ class NativeSlurm:
                    elapsed_seconds=elapsed, finished_at=finished,
                    **({"restarts": restarts} if job["kind"] == "scorer" else {}))
 
-    def _reconcile_preemption(self, job, rows, accounting, previous):
+    def _reconcile_preemption(self, job, rows, accounting, previous, *, deadline=None):
         """Return True if we verified either a live job or a final outcome."""
         if any(row.jid == job["id"] for row in rows):
             return False
@@ -442,7 +442,7 @@ class NativeSlurm:
             self.preemption_checks[job["key"]] = (signature, first)
             return False
         # A requeue could land between squeue and sacct.
-        latest = self._queue()
+        latest = self._queue(timeout=20 if deadline is None else self._cleanup_timeout(deadline))
         if self._inspect(job, latest):
             return True
         if any(row.jid == job["id"] for row in latest):
@@ -520,8 +520,33 @@ class NativeSlurm:
                 ))
             return [j for j in jobs if not j["done"]]
 
+    @staticmethod
+    def _cleanup_timeout(deadline, slots=1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SlurmError("Timed out waiting for cancellation")
+        return min(20, remaining / slots)
+
+    def _confirm_inactive(self, job, rows, sent, deadline, slots):
+        """An absent allocation may be between executions of the same job."""
+        token = job["key"]
+        previous = self.preemption_checks.pop(token, None)
+        accounting = self._read_accounting(job, timeout=self._cleanup_timeout(deadline, slots))
+        if not accounting:
+            return False
+        if any(state == "PREEMPTED" for _, state, _ in accounting[0]):
+            self._reconcile_preemption(job, rows, accounting, previous, deadline=deadline)
+            # A successful reconciliation can also mean the job is live again.
+            return job["done"]
+        reason = "Cancelled by runtime" if token in sent else "Final outcome unavailable"
+        if job.get("interrupted_submission"):
+            reason = job.get("reason") or INTERRUPTED_REASON
+        self._save(job, done=True, state="STOPPED" if token in sent else "INACTIVE",
+                   reason=reason)
+        return True
+
     def cancel(self, *, kind=None, key=None, abort_on_failure=True):
-        """Acknowledge cleanup only after a fresh all-state queue check."""
+        """Keep ownership through queue gaps until termination is verified."""
         with self.lock:
             jobs = [j for j in self.jobs.values() if not j["done"]
                     and (kind is None or j["kind"] == kind)
@@ -529,19 +554,18 @@ class NativeSlurm:
             if not jobs:
                 return
             deadline = time.monotonic() + CLEANUP_SECONDS
-            # Track one request per submission, including ambiguous replies.
+            # One request per visible execution, including ambiguous replies.
             sent: dict[str, str | None] = {}
+            absent = set()
             failures = []
             checks = 0
             while jobs:
                 # A failed queue query invalidates the snapshot for every job.
                 try:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise SlurmError("Timed out waiting for cancellation")
-                    rows = self._queue(timeout=min(20, remaining))
+                    rows = self._queue(timeout=self._cleanup_timeout(deadline))
                 except (SlurmError, OSError) as exc:
                     for job in jobs:
+                        self.preemption_checks.pop(job["key"], None)
                         reason = sent.get(job["key"])
                         detail = f"{reason}; {exc}" if reason else str(exc)
                         failures.append(f"{job['id'] or job['key']}: {detail}")
@@ -549,32 +573,38 @@ class NativeSlurm:
 
                 checks += 1
                 pending = []
+                inactive = []
                 for index, job in enumerate(jobs):
                     token = job["key"]
                     try:
+                        previous = set(job["state"].split(","))
                         active = self._inspect(job, rows)
                         if active is None:
                             # Each remaining intent was absent in every snapshot.
                             # Release requires a durable ID.
                             if checks >= SUBMISSION_ABSENCE_CHECKS:
                                 self._save(job, done=True, state="ABANDONED", reason=INTERRUPTED_REASON)
-                                continue
-                        elif not active:
-                            reason = "Cancelled by runtime" if token in sent else "Final outcome unavailable"
-                            if job.get("interrupted_submission"):
-                                reason = job.get("reason") or INTERRUPTED_REASON
-                            self._save(job, done=True, state="STOPPED" if token in sent else "INACTIVE",
-                                       reason=reason)
+                            else:
+                                pending.append(job)
                             continue
-                        elif sent.get(token) and job["state"] != "COMPLETING":
+                        if not active:
+                            absent.add(token)
+                            inactive.append(job)
+                            continue
+                        # A request for the old execution may have raced a requeue,
+                        # even when squeue never showed a gap between executions.
+                        current = set(job["state"].split(","))
+                        requeued = ("REQUEUED" in current - previous
+                                    or "PREEMPTED" in previous - current)
+                        if (token in absent or requeued) and job["state"] != "COMPLETING":
+                            absent.discard(token)
+                            sent.pop(token, None)
+                        if sent.get(token) and job["state"] != "COMPLETING":
                             failures.append(f"{job['id']}: {sent[token]}")
                             continue
-                        elif token not in sent:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise SlurmError("Cancellation deadline exceeded")
+                        if token not in sent:
                             # Reserve time for later requests and a confirmation poll.
-                            timeout = min(15, remaining / (len(jobs) - index + 1))
+                            timeout = min(15, self._cleanup_timeout(deadline, len(jobs) - index + 1))
                             try:
                                 self.command("scancel", "--job-name=neurico-" + token,
                                              job["id"], timeout=timeout)
@@ -588,7 +618,15 @@ class NativeSlurm:
                     except (SlurmError, OSError) as exc:
                         # Leave this record unresolved for retry. Other verified
                         # jobs still need cancellation and termination checks.
+                        self.preemption_checks.pop(token, None)
                         failures.append(f"{job['id'] or token}: {exc}")
+                # Send all live cancellations before waiting for accounting.
+                for index, job in enumerate(inactive):
+                    try:
+                        if not self._confirm_inactive(job, rows, sent, deadline, len(inactive) - index + 1):
+                            pending.append(job)
+                    except (SlurmError, OSError) as exc:
+                        failures.append(f"{job['id']}: {exc}")
                 jobs = pending
                 if jobs:
                     time.sleep(min(3, max(0, deadline - time.monotonic())))

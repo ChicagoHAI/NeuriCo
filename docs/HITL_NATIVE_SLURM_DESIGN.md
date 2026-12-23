@@ -130,7 +130,8 @@ only if its tag and working directory identify one job. Check array tasks and
 treat suspended, completing and requeued jobs as live. For completed work, use
 [sacct](https://slurm.schedmd.com/sacct.html) for terminal evidence. For
 cleanup, request [cancellation](https://slurm.schedmd.com/scancel.html) by ID
-and name and confirm inactivity in a fresh query. Never use the existence of a
+and name and confirm inactivity with a fresh queue query and terminal
+accounting for each registered job ID. Never use the existence of a
 numeric directory as authorization to cancel a managed job.
 
 ### Preemption and requeue
@@ -149,6 +150,16 @@ a later manual requeue.
 Experiments and private scoring use the same checks. Confirmation survives a
 worker handoff in memory. A controller restart still cleans up unfinished
 records before recovery. NeuriCo never requests a requeue or resubmits the job.
+
+Worker cancellation, phase abandonment, Stop, scorer teardown and restart
+cleanup use the same preemption checks. Each cleanup pass requests cancellation
+of visible jobs before checking accounting for jobs missing from the queue.
+If a job reappears after a gap or transitions through preemption to a new
+execution, verify its identity and cancel it again. Missing or nonterminal
+accounting keeps the job outstanding within the shared 60-second cleanup
+window. A verification error or timeout leaves the record open for retry
+and blocks recovery. The separate rule for interrupted submissions without
+a registered ID still applies.
 
 ## Lifecycle
 

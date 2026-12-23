@@ -105,6 +105,7 @@ class Scheduler:
         self.elapsed = {}
         self.timing = {}
         self.restarts = {}
+        self.cancelled = set()
         self.score_state = "COMPLETED"
         self.score_exit = "0:0"
         self.score_output = b'{"score": 0.75}'
@@ -153,13 +154,15 @@ class Scheduler:
             jid = argv[-1]
             assert "--job-name=" + self.live[jid][0] in argv
             self.live.pop(jid)
+            self.cancelled.add(jid)
         elif binary == "sacct":
             jid = argv[argv.index("-j") + 1]
             record = json.loads((self.history[jid] / "job.json").read_text())
-            scorer = record["kind"] == "scorer"
+            scorer = record.get("kind", record.get("owner")) == "scorer"
             assert argv[-1].endswith(",ElapsedRaw,End,Restarts" if scorer else ",ElapsedRaw,End")
             restart = f"|{self.restarts.get(jid, 0)}" if scorer else ""
-            output = (f"{jid}|neurico-{self.history[jid].name}|{self.score_state}|{self.score_exit}"
+            state = "CANCELLED" if jid in self.cancelled else self.score_state
+            output = (f"{jid}|neurico-{self.history[jid].name}|{state}|{self.score_exit}"
                       f"|{self.timing.get(jid, '0|Unknown')}{restart}\n")
         else:
             pytest.fail(str(argv))
@@ -902,7 +905,7 @@ def test_queued_scorer_stop(tmp_path, scheduler, reason):
         result = service.score(tmp_path, ["python", "eval.py"], None)
         assert result["stopped"]
         assert not scheduler.live
-        assert scheduler.calls[-1][0] == "squeue"
+        assert [a[0] for a in scheduler.calls[-2:]] == ["squeue", "sacct"]
         assert sum(a[0] == "scancel" for a in scheduler.calls) == 1
 
 
@@ -2168,6 +2171,7 @@ def test_preemption_does_not_block_other_job_results(tmp_path, scheduler):
         assert [j["id"] for j in history["active"]] == ["100"]
         assert [(j["id"], j["state"]) for j in history["inactive"]] == [("101", "COMPLETED")]
         slurm.time.sleep.assert_not_called()
+        scheduler.live["100"] = "neurico-" + scheduler.history["100"].name, "REQUEUED", str(tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
@@ -2271,3 +2275,172 @@ if case == "nonzero":
             -15, {"nonzero": 7, "cleanup_failed": 127}.get(last, 0),
         ])
         assert len(scheduler.history) == 1
+
+
+@pytest.fixture
+def cleanup_clock(scheduler):
+    clock = Mock(return_value=0)
+    slurm.time.monotonic = clock
+
+    def advance(seconds):
+        clock.return_value += seconds
+
+    slurm.time.sleep.side_effect = advance
+    return clock
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("action", ["stop", "abandon", "cancel"])
+@pytest.mark.parametrize("requeue", [False, True])
+def test_worker_cleanup_during_preemption(tmp_path, scheduler, cleanup_clock, mode, focused, action, requeue):
+    from core.hitl_run_control import (
+        activate_hitl_run_stop_control, HitlRunStopControl, HitlRunStopRequested,
+    )
+
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    control = HitlRunStopControl(tmp_path, "run")
+    scheduler.score_state = "PREEMPTED"
+    with activate_hitl_run_stop_control(control), slurm.managed_compute(
+        tmp_path, "run", slurm.NATIVE
+    ) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        key = uuid4().hex
+
+        def launch(prompt, prefix, **kwargs):
+            runtime.register_worker_prompt(prompt)
+            owner = runtime._slurm_owner
+            runtime.slurm_command(dict(operation="submit", script="job.sh", key=key, owner=owner))
+            name, _, cwd = scheduler.live.pop("100")
+
+            def dispatch(argv, **kwargs):
+                result = scheduler(argv, **kwargs)
+                if argv[0] == "sacct" and "100" not in scheduler.cancelled:
+                    assert not service.jobs[key]["done"]
+                    if requeue and cleanup_clock() >= slurm.POLL_SECONDS:
+                        # Reappear between the final accounting read and queue check.
+                        scheduler.live["100"] = name, "REQUEUED", cwd
+                return result
+
+            service.run = dispatch
+            if action == "stop":
+                control.request(requested_by="interface")
+                return {"stopped": True}
+            if action == "cancel":
+                runtime.slurm_command(dict(operation="cancel", id="100", owner=owner))
+                assert service.jobs[key]["done"]
+            raise RuntimeError("provider disconnected")
+
+        try:
+            with pytest.raises(HitlRunStopRequested if action == "stop" else RuntimeError) as failure:
+                run_worker_with_replacements(runtime=runtime, launch_worker=launch, prompt="Execute",
+                    log_prefix="worker", phase="execution", worker_name="experiment_runner")
+            if action != "stop":
+                assert "provider disconnected" in str(failure.value)
+            assert slurm.POLL_SECONDS <= cleanup_clock() < slurm.CLEANUP_SECONDS
+            record = json.loads((scheduler.history["100"] / "job.json").read_text())
+            assert record["done"] and record["state"] == ("STOPPED" if requeue else "PREEMPTED")
+            assert not service.preemption_checks and not service.outstanding_experiments()
+            assert not scheduler.live
+            assert sum(c[0] == "scancel" for c in scheduler.calls) == int(requeue)
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("kind", ["experiment", "scorer"])
+@pytest.mark.parametrize("event", ["missing", "active", "outage", "identity", "changed"])
+def test_unverified_cleanup_blocks_recovery_but_cleans_peers(
+    tmp_path, scheduler, cleanup_clock, kind, event,
+):
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    scheduler.keep_scorer = True
+    scheduler.score_state = "PREEMPTED"
+    for _ in range(2):
+        old.submit(kind, "job.sh", key=uuid4().hex, stage=kind)
+    name, _, cwd = scheduler.live.pop("100")
+    restart = slurm.NativeSlurm(tmp_path, "restart")
+
+    def dispatch(argv, **kwargs):
+        response = scheduler(argv, **kwargs)
+        if argv[0] == "sacct" and "100" in argv and cleanup_clock() >= slurm.POLL_SECONDS:
+            if event == "missing":
+                response.stdout = ""
+            elif event == "active":
+                response.stdout = response.stdout.replace("PREEMPTED", "REQUEUED")
+            elif event == "outage":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            elif event == "identity":
+                scheduler.live["100"] = "foreign", "RUNNING", "/other"
+            else:
+                response.stdout = response.stdout.replace("|0|Unknown", f"|{cleanup_clock()}|Unknown")
+        return response
+
+    restart.run = dispatch
+    with pytest.raises(slurm.SlurmError, match="cleanup pending for 100"):
+        restart.recover()
+    assert not restart.preemption_checks
+    assert cleanup_clock() <= slurm.CLEANUP_SECONDS
+    path = scheduler.history["100"] / "job.json"
+    assert not json.loads(path.read_text())["done"]
+    assert list(slurm.compute_state(tmp_path)["jobs"]) == ["100"]
+    assert scheduler.cancelled == {"101"}
+    scheduler.live["100"] = name, "PENDING", cwd
+    with slurm.managed_compute(tmp_path, "retry", slurm.NATIVE):
+        assert not scheduler.live
+        assert json.loads(path.read_text())["state"] == "STOPPED"
+        assert [c[-1] for c in scheduler.calls if c[0] == "scancel"] == ["101", "100"]
+
+
+@pytest.mark.parametrize("kind", ["experiment", "scorer"])
+@pytest.mark.parametrize("transition", ["gap", "PREEMPTED", "RUNNING"])
+def test_requeue_after_cancel_request(tmp_path, scheduler, cleanup_clock, kind, transition):
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    scheduler.keep_scorer = True
+    job = service.submit(kind, "job.sh", key=uuid4().hex, stage=kind)
+    name, _, cwd = scheduler.live["100"]
+    scheduler.live["100"] = name, "RUNNING" if transition == "gap" else transition, cwd
+    scheduler.score_state = "PREEMPTED"
+
+    def dispatch(argv, **kwargs):
+        response = scheduler(argv, **kwargs)
+        if argv[0] == "scancel" and cleanup_clock() == 0:
+            scheduler.cancelled.clear()
+            if transition != "gap":
+                scheduler.live["100"] = name, "REQUEUED", cwd
+        if argv[0] == "sacct" and not scheduler.cancelled:
+            scheduler.live["100"] = name, "RUNNING", cwd
+        return response
+
+    service.run = dispatch
+    service.cancel()
+    assert job["done"] and job["state"] == "STOPPED"
+    assert not scheduler.live and not service.preemption_checks
+    assert sum(c[0] == "scancel" for c in scheduler.calls) == 2
+
+
+@pytest.mark.parametrize("reason", ["interface", "budget_exhausted"])
+def test_scorer_stop_in_preemption_gap(tmp_path, scheduler, cleanup_clock, reason):
+    from core.hitl_run_control import HitlRunStopControl, activate_hitl_run_stop_control
+
+    control = HitlRunStopControl(tmp_path, "run")
+    scheduler.keep_scorer = True
+    scheduler.score_state = "PREEMPTED"
+    with activate_hitl_run_stop_control(control), slurm.managed_compute(
+        tmp_path, "run", slurm.NATIVE
+    ) as service:
+        def dispatch(argv, **kwargs):
+            response = scheduler(argv, **kwargs)
+            if argv[:2] == ["scontrol", "release"]:
+                scheduler.live.clear()
+                control.request(requested_by=reason)
+            if argv[0] == "sacct" and not scheduler.cancelled:
+                scheduler.live["100"] = "neurico-" + scheduler.history["100"].name, "REQUEUED", str(tmp_path)
+            return response
+
+        service.run = dispatch
+        assert service.score(tmp_path, ["python", "eval.py"], None)["stopped"]
+        assert not scheduler.live and scheduler.cancelled == {"100"}
+        assert json.loads((scheduler.history["100"] / "job.json").read_text())["state"] == "STOPPED"
