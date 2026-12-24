@@ -235,6 +235,11 @@ report `Restarts`. If that count is unavailable or differs from the marker,
 the controller skips the result file. This protects against a restart which
 fails before cleanup. The check also applies when the evaluator exits nonzero.
 
+If Slurm reports success but the final execution cannot be verified, the
+runtime signals `slurm_failure` and keeps the approved checkpoint prepared
+for scoring on restart. A failed execution retains its original failure
+diagnostic and any unverified output stays excluded from review.
+
 Auto and Full HITL, including focused runs, use the same scoring path. [NativeSlurm._score](../src/core/native_slurm.py) reads the single matching row from the scorer job's existing accounting record. It converts the [Slurm exit and signal pair](https://slurm.schedmd.com/job_exit_code.html) to a [Python subprocess return code](https://docs.python.org/3/library/subprocess.html#subprocess.CompletedProcess.returncode) when available.
 
 | Verified outcome | Return code | Diagnostic |

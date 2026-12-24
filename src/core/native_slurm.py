@@ -1005,6 +1005,10 @@ class NativeSlurm:
             except (OSError, UnicodeError):
                 started = None
             if job.get("restarts") is None or started != str(job["restarts"]):
+                if result["return_code"] == 0:
+                    raise SlurmError(
+                        f"Cannot verify the final execution of Slurm scoring job {job['id']}"
+                    )
                 result["results_unverified"] = True
             return result
         finally:

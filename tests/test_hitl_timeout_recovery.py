@@ -500,8 +500,16 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
-@pytest.mark.parametrize("entry", ["hitl_research", "hitl_autoresearch"])
-@pytest.mark.parametrize("failure", ["Invalid account", "Accounting unavailable"])
+@pytest.mark.parametrize(("entry", "failure"), [
+    ("hitl_research", "Invalid account"),
+    ("hitl_research", "Accounting unavailable"),
+    ("hitl_autoresearch", "Invalid account"),
+    ("hitl_autoresearch", "Accounting unavailable"),
+    ("hitl_autoresearch", "missing marker"),
+    ("hitl_autoresearch", "invalid marker"),
+    ("hitl_autoresearch", "stale marker"),
+    ("hitl_autoresearch", "unknown restarts"),
+])
 def test_direct_native_scoring_failure_and_recovery(
     tmp_path, monkeypatch, mode, focused, entry, failure,
 ):
@@ -531,6 +539,8 @@ def test_direct_native_scoring_failure_and_recovery(
         "title": "Study", "metadata": {"local_workspace": str(tmp_path)},
     }}
     runner.runs_dir = tmp_path.parent
+    review = Mock(wraps=manager.review_initial_scoring_result)
+    manager.review_initial_scoring_result = review
     manager.resume_worker_request = Mock(side_effect=lambda **kwargs: manager.completed.set())
     wait = manager.wait_for_worker_request
 
@@ -551,13 +561,19 @@ def test_direct_native_scoring_failure_and_recovery(
         launches.append((service.launch, slurm.active_hitl_run_stop_control()))
         if len(launches) == 1 and failure == "Invalid account":
             raise slurm.SlurmError(failure)
-        (cwd / "scoring/results.json").write_text('{"score": 0.75}')
-        Path(script).with_suffix(".attempt").write_text("0\n")
-        if len(launches) == 1:
+        first = len(launches) == 1
+        (cwd / "scoring/results.json").write_text('{"score": 0.1}' if first else '{"score": 0.75}')
+        marker = Path(script).with_suffix(".attempt")
+        if first and failure == "invalid marker":
+            marker.write_bytes(b"\xff")
+        elif not first or failure != "missing marker":
+            marker.write_text("0\n")
+        if first and failure == "Accounting unavailable":
             # Output exists, but the scheduler cannot verify the outcome.
             service.refresh = Mock(side_effect=slurm.SlurmError(failure))
             return {"id": "100", "done": False}
-        return {"id": "100", "done": True, "state": "COMPLETED", "restarts": 0,
+        restarts = {"stale marker": 1, "unknown restarts": None}.get(failure, 0) if first else 0
+        return {"id": "100", "done": True, "state": "COMPLETED", "restarts": restarts,
                 "outcomes": [("100", "COMPLETED", "0:0")]}
 
     monkeypatch.setattr(slurm.NativeSlurm, "submit", submit)
@@ -587,8 +603,11 @@ def test_direct_native_scoring_failure_and_recovery(
     monkeypatch.setattr(boundary, resume)
     options = {entry: "cli", "hitl_mode": mode, "focused_autoresearch": focused}
     backend = slurm.NATIVE if failure == "Invalid account" else None
-    with pytest.raises(slurm.SlurmError, match=failure):
+    expected = (failure if failure in {"Invalid account", "Accounting unavailable"}
+                else "Cannot verify the final execution of Slurm scoring job 100")
+    with pytest.raises(slurm.SlurmError, match=expected):
         runner.run_research("idea", compute_backend=backend, **options)
+    review.assert_not_called()
     manager.resume_worker_request.assert_not_called()
     assert not scores and slurm.active_hitl_run_stop_control() is None
     launch, control = launches[0]
@@ -609,6 +628,8 @@ def test_direct_native_scoring_failure_and_recovery(
     assert len(launches) == 2 and launches[1][0] != launch
     assert launches[1][1].request_id == launches[1][0] and not launches[1][1].requested()
     assert len(scores) == 1 and scores[0]["success"]
+    review.assert_called_once()
+    assert review.call_args.kwargs["scorer_result"]["results"] == {"score": 0.75}
     assert HitlRuntimeState(tmp_path).pending_worker_command()["status"] == "resolved"
     assert subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=tmp_path, text=True).strip() == source
     manager.resume_worker_request.assert_not_called()

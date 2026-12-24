@@ -3043,9 +3043,12 @@ def test_preemption_does_not_block_other_job_results(tmp_path, scheduler):
 @pytest.mark.parametrize("focused", [False, True])
 @pytest.mark.parametrize("last", [
     "missing", "invalid", "fresh", "nonzero", "cleanup_failed", "never_started", "unknown_restart",
+    "nonzero_unknown_restart",
 ])
 def test_requeued_scorer_only_accepts_final_execution(tmp_path, scheduler, mode, focused, last):
     """Actually restart the generated batch script with the same job ID and worktree."""
+    from contextlib import nullcontext
+
     from core import hitl_autoresearch as research
     from core.compute_backend import attach_runtime_compute_backend
 
@@ -3070,7 +3073,7 @@ if case == "invalid":
     out.write_text("{")
 elif case != "missing":
     out.write_text('{"attempt": 2}')
-if case == "nonzero":
+if case in {"nonzero", "nonzero_unknown_restart"}:
     raise SystemExit(7)
 """)
     sealed = seal_scoring_files(root)
@@ -3091,7 +3094,7 @@ if case == "nonzero":
         executions.append(first.returncode)
         assert first.returncode == -15
         assert json.loads((cwd / "scoring/results.json").read_text()) == {"attempt": 1}
-        scheduler.restarts[jid] = "Unknown" if last == "unknown_restart" else 1
+        scheduler.restarts[jid] = "Unknown" if last.endswith("unknown_restart") else 1
         if last == "never_started":
             scheduler.score_state = "NODE_FAIL"
         else:
@@ -3107,7 +3110,10 @@ if case == "nonzero":
         return response
 
     idea = attach_runtime_compute_backend({"idea": {}}, slurm.NATIVE)
-    with slurm.managed_compute(root, "run", slurm.NATIVE) as service:
+    unverified = last == "unknown_restart"
+    expected = "Cannot verify the final execution of Slurm scoring job 100"
+    shutdown = pytest.raises(slurm.SlurmError, match=expected) if unverified else nullcontext()
+    with shutdown, slurm.managed_compute(root, "run", slurm.NATIVE) as service:
         service.run = dispatch
         with patch.object(research.HitlAutoResearchController, "run", autospec=True) as run:
             research.run_hitl_autoresearch_loop(
@@ -3131,15 +3137,23 @@ if case == "nonzero":
             )
             assert json.loads(saved) == result["results"]
         else:
-            reason = {"missing": "was not produced", "invalid": "not valid JSON"}.get(
-                last, "Could not verify results.json")
-            with pytest.raises(HitlScoringWorkspaceError, match=reason):
+            reason = {
+                "missing": "was not produced",
+                "invalid": "not valid JSON",
+                "unknown_restart": "no structured results",
+                "nonzero_unknown_restart": "exit 7:0.*Could not verify results.json",
+            }.get(last, "Could not verify results.json")
+            with pytest.raises(HitlScoringWorkspaceError, match=reason) as failure:
                 score()
-            assert_no_score(root)
-        assert executions == ([-15] if last == "never_started" else [
-            -15, {"nonzero": 7, "cleanup_failed": 127}.get(last, 0),
-        ])
-        assert len(scheduler.history) == 1
+    # Closing a failed service re-raises its error. Check evidence after shutdown.
+    if last not in {"fresh", "nonzero"}:
+        assert failure.type is HitlScoringWorkspaceError
+        assert_no_score(root)
+    assert (service.failure is not None) == unverified
+    assert executions == ([-15] if last == "never_started" else [
+        -15, {"nonzero": 7, "nonzero_unknown_restart": 7, "cleanup_failed": 127}.get(last, 0),
+    ])
+    assert len(scheduler.history) == 1
 
 
 @pytest.fixture
