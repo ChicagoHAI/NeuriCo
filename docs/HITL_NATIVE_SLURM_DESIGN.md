@@ -171,8 +171,12 @@ Before restart cleanup sends `scancel` for an experiment, persist
 `recovery_notice_pending` in its `job.json`. On verification keep the flag
 only if at least one task was cancelled. Scan completed records for pending
 warnings without including prior jobs in the current launch's list.
-A successful worker return acknowledges the warning. A failed launch or
-another controller interruption leaves it available for the next worker.
+The next managed worker receives the warning even after an allowed switch
+to local compute. Local workers receive no Slurm tools or permissions.
+A successful worker return acknowledges each warning independently. If a
+record cannot be updated, log the failure and retry that warning later.
+Worker replacement and live experiments continue. A failed launch or another
+controller interruption leaves the warning available for the next worker.
 
 Wait polls every 15 seconds. It writes progress to stderr on the first active
 observation, changes of state or reason, and after five minutes of silence.

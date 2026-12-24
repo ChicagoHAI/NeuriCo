@@ -4308,3 +4308,116 @@ def test_recovery_notice_keeps_verified_jobs_when_one_cleanup_fails(tmp_path, sc
     retry.acknowledge_recovery_notices()
     for directory in scheduler.history.values():
         assert not json.loads((directory / "job.json").read_text()).get("recovery_notice_pending")
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("error", [PermissionError, slurm.SlurmError])
+def test_notice_write_failure_preserves_worker_replacement(
+    tmp_path, scheduler, cleanup_clock, monkeypatch, caplog, mode, focused, error,
+):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    for _ in range(2):
+        old.submit("experiment", "job.sh", key=uuid4().hex, stage="experiment_runner")
+
+    with slurm.managed_compute(tmp_path, "current", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+        monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+        monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        write = service._write_record
+
+        def fail_one_notice(job, **changes):
+            if job["id"] == "100" and changes.get("recovery_notice_pending") is False:
+                raise error("historical record unavailable")
+            write(job, **changes)
+
+        monkeypatch.setattr(service, "_write_record", fail_one_notice)
+        owners = []
+
+        def launch(prompt, prefix, **kwargs):
+            owners.append(runtime._slurm_owner)
+            if len(owners) == 1:
+                assert "Cancelled on restart" in prompt
+                runtime.register_worker_prompt(prompt)
+                job = runtime.slurm_command(dict(operation="submit", script="job.sh",
+                                                  key=uuid4().hex, owner=owners[0]))
+                assert job["id"] == "102"
+                # Clean provider exit before phase completion requires a replacement.
+                return {"success": True, "return_code": 0}
+            assert len(owners) == 2 and owners[0] != owners[1]
+            assert service.interrupted == ["100"]
+            assert list(scheduler.live) == ["102"]
+            with pytest.raises(HitlValidationError, match="expired"):
+                runtime.slurm_command(dict(operation="list", owner=owners[0]))
+            scheduler.live.clear()
+            status = runtime.slurm_command(dict(operation="status", id="102", owner=owners[1]))
+            assert status["state"] == "COMPLETED"
+            runtime._phase_finish_result = {"status": "approved", "final": True}
+            return {"success": True, "return_code": 0}
+
+        try:
+            _, finish = run_worker_with_replacements(
+                runtime=runtime, launch_worker=launch, prompt="resume", log_prefix="run",
+                phase="execution", worker_name="experiment_runner",
+            )
+            assert finish["approved"] and len(owners) == 2
+            assert scheduler.cancelled == {"100", "101"}
+            assert "historical record unavailable" in caplog.text
+        finally:
+            runtime.clear_idea_tool_context()
+    with slurm.managed_compute(tmp_path, "retry", slurm.NATIVE) as retry:
+        assert retry.interrupted == ["100"]
+        retry.acknowledge_recovery_notices()
+        assert not retry.interrupted
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("workflow", ["ordinary", None], ids=["ordinary", "autoresearch"])
+def test_local_worker_receives_recovery_notice_without_slurm_access(
+    tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, workflow,
+):
+    PipelineState(tmp_path, workflow=workflow, focused_autoresearch=focused)
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    old.submit("experiment", "job.sh", key=uuid4().hex, stage="experiment_runner")
+    for attempt in ("failed", "success", "later"):
+        with slurm.managed_compute(tmp_path, attempt, "local") as service:
+            assert service is None and slurm.service_for(tmp_path) is None
+            assert slurm.managed_backend(tmp_path, None) == "local"
+            runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+            monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+            monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+            runtime.prepare_idea_tool_context(hitl_stage="execution")
+            before = len(scheduler.calls)
+
+            def launch(prompt, prefix, **kwargs):
+                assert ("Cancelled on restart: 100" in prompt) == (attempt != "later")
+                assert "hitl-slurm" not in prompt
+                assert "hitl-slurm" not in runtime._tool_context["allowed_worker_commands"]
+                assert not runtime._slurm_owner and runtime._slurm is None
+                with slurm.scoring_scope(tmp_path):
+                    assert slurm.scoring_service() is None
+                if attempt == "failed":
+                    raise RuntimeError("provider unavailable")
+                runtime._phase_finish_result = {"status": "approved", "final": True}
+                return {"success": True}
+
+            try:
+                args = dict(runtime=runtime, launch_worker=launch, prompt="resume", log_prefix="run",
+                            phase="execution", worker_name="experiment_runner")
+                if attempt == "failed":
+                    with pytest.raises(RuntimeError, match="provider unavailable"):
+                        run_worker_with_replacements(**args)
+                else:
+                    assert run_worker_with_replacements(**args)[1]["approved"]
+                assert len(scheduler.calls) == before
+            finally:
+                runtime.clear_idea_tool_context()
+        assert slurm.recovery_notices_for(tmp_path) is None
+    with slurm.managed_compute(tmp_path, "future", slurm.NATIVE) as service:
+        assert not service.interrupted
+    assert sum(a[0] == "scancel" for a in scheduler.calls) == 1

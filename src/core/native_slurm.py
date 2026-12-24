@@ -63,6 +63,8 @@ CLEANUP_SECONDS = 60
 SUBMISSION_ABSENCE_CHECKS = 3
 INTERRUPTED_REASON = "Submission was interrupted and cleanup was confirmed"
 _SERVICES: dict[Path, NativeSlurm] = {}
+# Scope pending warnings to the workspace lease without enabling native compute.
+_LOCAL_NOTICES: dict[Path, NativeSlurm] = {}
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,10 @@ def _scorer_launch_result(job):
 
 def service_for(work_dir: Path) -> NativeSlurm | None:
     return _SERVICES.get(Path(work_dir).resolve())
+
+
+def recovery_notices_for(work_dir: Path) -> NativeSlurm | None:
+    return service_for(work_dir) or _LOCAL_NOTICES.get(Path(work_dir).resolve())
 
 
 _SCORER = ContextVar("native_slurm_scorer", default=None)
@@ -324,9 +330,17 @@ class NativeSlurm:
     def acknowledge_recovery_notices(self):
         # Historical notices must not add old jobs to the current launch.
         with self.lock:
+            pending = []
             for job in self._recovery_notices:
-                self._write_record(job, recovery_notice_pending=False)
-            self._recovery_notices.clear()
+                try:
+                    self._write_record(job, recovery_notice_pending=False)
+                except (OSError, SlurmError) as exc:
+                    # Leave the warning pending. Failure to dismiss a historical
+                    # warning must never abandon the current worker's experiments.
+                    pending.append(job)
+                    logger.warning("Could not acknowledge Slurm recovery notice for job %s: %s",
+                                   job["id"], exc)
+            self._recovery_notices = pending
 
     def recover(self):
         """Run under the workspace lease, before any HITL restore or retry."""
@@ -1178,7 +1192,12 @@ def managed_compute(work_dir, launch_id, backend, *, scorer_resources=None, scor
             raise ValueError("Scoring resources require native Slurm.")
         if previous == NATIVE:
             atomic_write_json(hitl_run_control_dir(root) / "compute.json", {"backend": backend})
-        yield None
+        if service.interrupted:
+            _LOCAL_NOTICES[root] = service
+        try:
+            yield None
+        finally:
+            _LOCAL_NOTICES.pop(root, None)
         return
     if scoring_enabled:
         selection = (ScorerResources.parse(scorer_resources) if scorer_resources is not None

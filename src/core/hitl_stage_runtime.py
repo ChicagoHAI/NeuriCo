@@ -656,18 +656,22 @@ def run_worker_with_replacements(
     try:
         while True:
             prefix = f"{log_prefix}_recovery_{recovery_index}" if recovery_index else log_prefix
-            delivered = False
+            notices = getattr(runtime, "slurm_recovery_notices", None) if result_after_exit is None else None
+            interrupted = notices.interrupted if notices else []
             try:
                 if service:
                     prompt = runtime.begin_slurm_worker(prompt, replacement=bool(recovery_index))
+                if interrupted:
+                    prompt += ("\nCancelled on restart: " + ", ".join(interrupted)
+                               + ". Verify outputs before reuse and regenerate incomplete work only when authorized.")
                 result = launch_worker(
                     prompt, prefix, record_continuation=record_continuation and not recovery_index,
                 )
-                # A constructed prompt alone does not prove the worker received it.
-                delivered = bool(result.get("success"))
             finally:
                 if service:
-                    runtime.end_slurm_worker(success=delivered)
+                    runtime.end_slurm_worker()
+            if interrupted and result.get("success"):
+                notices.acknowledge_recovery_notices()
             finish = handle_result(result)
             if not finish.get("replacement"):
                 if finish.get("approved") and service and service.outstanding_experiments():

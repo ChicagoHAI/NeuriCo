@@ -173,8 +173,9 @@ record.
 
 After a controller interruption, launch the same workspace again. NeuriCo
 cancels verified outstanding jobs before existing HITL recovery. A warning
-about cancelled experiments survives repeated restarts until a managed Slurm
-worker receives it and exits successfully. Check partial outputs before reuse.
+about cancelled experiments survives repeated restarts until a managed worker
+receives it and exits successfully, including after an allowed switch to local
+compute. Check partial outputs before reuse.
 NeuriCo does not adopt prior allocations. When submission was interrupted before a job ID
 was saved, NeuriCo checks the queue up to three times, three seconds apart.
 If all three checks succeed and find no matching job, the registry marks

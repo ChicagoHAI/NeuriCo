@@ -7188,6 +7188,14 @@ class HitlRuntime:
                 and not context.get("baseline_construction")):
             context["allowed_worker_commands"].add("hitl-slurm")
 
+    @property
+    def slurm_recovery_notices(self):
+        from core.native_slurm import recovery_notices_for
+
+        if self._tool_context.get("command_profile") == "default":
+            return recovery_notices_for(self.work_dir)
+        return None
+
     def begin_slurm_worker(self, prompt: str, *, replacement: bool = False) -> str:
         if not self._slurm or self._tool_context.get("command_profile") != "default":
             return prompt
@@ -7208,19 +7216,14 @@ class HitlRuntime:
                 )
         if WORKER_INSTRUCTIONS not in prompt:
             prompt += "\n\n" + WORKER_INSTRUCTIONS
-        if self._slurm.interrupted:
-            prompt += ("\nCancelled on restart: " + ", ".join(self._slurm.interrupted)
-                       + ". Verify outputs before reuse and regenerate incomplete work only when authorized.")
         return prompt
 
-    def end_slurm_worker(self, *, success: bool = False) -> None:
+    def end_slurm_worker(self) -> None:
         if self._slurm:
             # The controller retains allocations across replacements. Only
             # the previous invocation's permission to issue requests expires.
             with self._slurm.lock:
-                owner, self._slurm_owner = self._slurm_owner, ""
-                if owner and success and self._slurm.interrupted:
-                    self._slurm.acknowledge_recovery_notices()
+                self._slurm_owner = ""
 
     def _validate_slurm_invocation(self, invocation: Optional[str]) -> None:
         """Called under the service lock, including between worker launches."""
