@@ -1,0 +1,31 @@
+name: Harbor adapter tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "integrations/harbor/**"
+      - ".github/workflows/harbor.yml"
+  pull_request:
+    paths:
+      - "integrations/harbor/**"
+      - ".github/workflows/harbor.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: integrations/harbor
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Run Harbor adapter tests
+        run: uv run --python 3.12 --extra dev pytest -q
