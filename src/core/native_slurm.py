@@ -918,12 +918,14 @@ class NativeSlurm:
         if summary["state"] == "FAILED":
             summary["reason"] = summary["reason"] or (
                 "Final outcome unavailable" if state == "INACTIVE" else state)
-            if not compact and job.get("outcomes"):
-                summary["outcomes"] = job["outcomes"]
         elif state == "ACCOUNTING":
             summary["reason"] = summary["reason"] or "Waiting for final results"
         elif summary["state"] in {"PENDING", "RUNNING"} and state != summary["state"]:
             summary["reason"] = summary["reason"] or state
+        if not compact and job.get("outcomes") and (
+            summary["state"] == "FAILED" or (summary["state"] == "CANCELLED" and job.get("array"))
+        ):
+            summary["outcomes"] = job["outcomes"]
         summary["logs"] = str(self._directory(job).relative_to(self.root))
         if job["id"]:
             # Slurm expands %a to NO_VAL outside arrays. Unknown layouts

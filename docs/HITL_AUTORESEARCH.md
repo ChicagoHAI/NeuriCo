@@ -121,6 +121,8 @@ accounting confirms execution, the helper returns the verified job outcome.
 
 When some array tasks fail and others are cancelled, the job reports a
 failure. Use status or wait to inspect the individual outcomes.
+For cancelled arrays, `cancel`, `status` and `wait` include per-task
+`outcomes` so a replacement worker can identify completed tasks.
 Status and wait check only the requested experiment. If verification fails
 for one job, both list views include an `error` on that entry alongside its
 last known state. Other jobs still update. A failed shared queue query

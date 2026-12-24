@@ -1513,8 +1513,10 @@ def test_late_cancel_reports_verified_outcome(
             record = json.loads((scheduler.history["100"] / "job.json").read_text())
             assert record["state"] == state and record["reason"] == reason
             assert record["outcomes"][-1] == ["100_3" if array else "100", state, code]
-            if state == "FAILED":
-                assert result["outcomes"][-1] == tuple(record["outcomes"][-1])
+            if state == "FAILED" or (array and state == "CANCELLED"):
+                assert result["outcomes"] == [tuple(row) for row in record["outcomes"]]
+            else:
+                assert "outcomes" not in result
             assert sum(c[0] == "scancel" for c in scheduler.calls) == int(when != "before")
             calls = len(scheduler.calls)
             runtime.end_slurm_worker()
@@ -2656,8 +2658,31 @@ def test_replacement_reconstructs_experiments(tmp_path, scheduler, mode, focused
             mixed_result = command("wait", "104", ok=False)
             assert mixed_result["reason"] == "Process exited with code 7"
             assert mixed_result["outcomes"] == command("status", "104")["outcomes"]
+
+            scheduler.array_ids["105"] = [1, 3, 9]
+            scheduler.array_results["105"] = [
+                (9, "CANCELLED", "0:15"), (1, "COMPLETED", "0:0"), (3, "COMPLETED", "0:0"),
+            ]
+            assert command("submit", "job.sh")["id"] == "105"
+            cancelled = command("cancel", "105")
+            assert cancelled["state"] == "CANCELLED" and cancelled["done"]
+            assert cancelled["reason"] == "Cancelled by runtime"
+            assert cancelled["outcomes"] == [
+                ["105_9", "CANCELLED", "0:15"], ["105_1", "COMPLETED", "0:0"],
+                ["105_3", "COMPLETED", "0:0"],
+            ]
+            calls = len(scheduler.calls)
+            runtime.end_slurm_worker()
+            runtime.begin_slurm_worker("next replacement", replacement=True)
+            assert not command("list")["active"]
+            latest = command("list", "--all")["inactive"][0]
+            assert latest["id"] == "105" and "outcomes" not in latest
+            assert command("status", "105") == cancelled
+            assert command("wait", "105", ok=False) == cancelled
+            assert command("cancel", "105") == cancelled
+            assert len(scheduler.calls) == calls
             assert runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)["final"]
-            assert len(scheduler.history) == 5
+            assert len(scheduler.history) == 6
         finally:
             scheduler.offline = False
             runtime.clear_idea_tool_context()

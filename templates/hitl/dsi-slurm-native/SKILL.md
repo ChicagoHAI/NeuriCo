@@ -32,6 +32,8 @@ Never run the sealed scorer yourself.
    `elapsed_seconds` measures execution time. Wait prints progress to stderr,
    returns final JSON on stdout and exits nonzero on failure. Progress may be
    buffered. Use status for detailed failure `outcomes` and exit codes.
+   For a cancelled array, check `outcomes` for tasks that completed before
+   cancellation and verify their outputs before deciding what to rerun.
    If a listed job has an `error`, its state is the last known
    state. Monitor other jobs independently and retry verification of that
    job before finishing. Do not resubmit just because monitoring failed.

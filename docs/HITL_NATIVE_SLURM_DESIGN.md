@@ -114,7 +114,8 @@ The existing queue query supplies scheduling reasons and elapsed time. Keep
 reasons and available accounting times (`elapsed_seconds`, `finished_at`)
 with the outcome. For arrays, report the longest reported task duration and
 latest reported end, without changing the completion decision. List views
-omit per-task outcomes. Use `status` for the full failure details.
+omit per-task outcomes. Detailed responses for failed jobs and cancelled
+arrays include the recorded task IDs, states and exit codes.
 
 If an experiment finishes before or during cancellation, preserve its verified
 Slurm outcome, timing and diagnostics. A successful `scancel` request alone
