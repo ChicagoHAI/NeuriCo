@@ -547,9 +547,15 @@ class NativeSlurm:
         if cancel_requested and state == "CANCELLED":
             # Keep the restart notice for verified runtime cancellations.
             state, reason = "STOPPED", "Cancelled by runtime"
+        extra = {}
+        if job["kind"] == "scorer":
+            extra["restarts"] = restarts
+        elif job.get("interrupted_submission") and job.get("array") is not None:
+            # A verified execution resolves a lost release reply, including
+            # when preemption required a second accounting observation.
+            extra["interrupted_submission"] = False
         self._save(job, done=True, state=state, reason=reason, outcomes=outcomes,
-                   elapsed_seconds=elapsed, finished_at=finished,
-                   **({"restarts": restarts} if job["kind"] == "scorer" else {}))
+                   elapsed_seconds=elapsed, finished_at=finished, **extra)
 
     def _reconcile_preemption(self, job, rows, accounting, previous, *, deadline=None):
         """Return True if we verified either a live job or a final outcome."""
@@ -675,7 +681,13 @@ class NativeSlurm:
             self._reconcile_preemption(job, rows, accounting, previous, deadline=deadline)
             # A successful reconciliation can also mean the job is live again.
             return job["done"]
-        if job["kind"] == "experiment" and not job.get("interrupted_submission"):
+        # A release may have succeeded despite a lost reply. Only a verified
+        # layout and evidence beyond cancellation establish an execution.
+        if job["kind"] == "experiment" and (
+            not job.get("interrupted_submission")
+            or (job.get("array") is not None
+                and any(state != "CANCELLED" for _, state, _ in accounting[0]))
+        ):
             # Even a successful scancel can race normal completion.
             self._save_accounting(job, *accounting, cancel_requested=token in sent)
             return True
@@ -725,7 +737,8 @@ class NativeSlurm:
                             # Each remaining intent was absent in every snapshot.
                             # Release requires a durable ID.
                             if checks >= SUBMISSION_ABSENCE_CHECKS:
-                                self._save(job, done=True, state="ABANDONED", reason=INTERRUPTED_REASON)
+                                self._save(job, done=True, state="ABANDONED",
+                                           reason=job.get("reason") or INTERRUPTED_REASON)
                             else:
                                 pending.append(job)
                             continue
@@ -800,7 +813,8 @@ class NativeSlurm:
                     # Reconcile a lost reply or failed submission before
                     # allowing the worker to start a new attempt.
                     self.cancel(kind=kind, key=key)
-                    raise SubmissionFailed(job, "This submission did not succeed.")
+                    if not job["id"] or job.get("interrupted_submission"):
+                        raise SubmissionFailed(job, "This submission did not succeed.")
                 return job
             cwd = Path(cwd or self.root).resolve()
             job = dict(version=2, launch=self.launch, workspace=str(self.root), cwd=str(cwd),
@@ -815,6 +829,12 @@ class NativeSlurm:
                 f"--error={directory}/slurm_%A_%a.err", *resources, str(script),
                 cwd=cwd, check=False,
             )
+            if result.returncode < 0:
+                # Slurm may have accepted the held job before the client died.
+                # Keep the intent live for the same reconciliation as a timeout.
+                reason = f"sbatch terminated by signal {-result.returncode}"
+                self._save(job, reason=reason)
+                raise SlurmError(f"{reason}. Submission outcome unknown.")
             if result.returncode:
                 reason = _diagnostic(result.stderr) or "Scheduler rejected the job"
                 self._save(job, state="REJECTED", done=True, reason=reason)
@@ -847,6 +867,8 @@ class NativeSlurm:
                     self._save(job)
                 finally:
                     self.cancel(kind=kind, key=key)
+                if not job.get("interrupted_submission"):
+                    return job
                 raise SubmissionFailed(job, "Experiment submission failed.") from exc
             self._save(job, state="PENDING")
             return job

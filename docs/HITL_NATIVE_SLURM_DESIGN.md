@@ -78,7 +78,9 @@ allocation while the controller remains alive. After controller restart,
 reconcile and cancel previous allocations before continuing.
 
 An interrupted `SUBMITTING` record can have no ID if the controller exited
-before calling `sbatch` or lost its response. NeuriCo cannot have released
+before calling `sbatch` or lost its response. A signal-terminated `sbatch`
+client also leaves the intent open with the signal recorded in `reason`.
+NeuriCo cannot have released
 that job because release follows the durable ID write. Cleanup checks the
 queue three times, three seconds apart. If the submission is absent throughout,
 it records `ABANDONED` and allows recovery. A unique match is cancelled and
@@ -92,9 +94,13 @@ Keep scheduler and recovery states in the registry. Workers see `SUBMITTING`,
 `CANCELLED` or `SUBMISSION_FAILED`. The worker summary includes failure reasons
 and available accounting outcomes. Only `done` determines inactivity. A live
 Slurm `STOPPED` job still blocks phase completion. A failed release marks the
-experiment as an interrupted submission before cleanup. Only after verified
-inactivity may the CLI report `SUBMISSION_FAILED` and recommend a new attempt.
-An ordinary execution failure leaves the original submission valid.
+experiment as an interrupted submission before cleanup. If the release reply
+was lost, complete accounting can still prove that the job executed. Preserve
+the verified outcome and clear the interruption flag in one registry write.
+The original call and same-key retries then return the same execution result.
+For arrays, require all expected tasks and apply the usual aggregation rules.
+Cancellation alone cannot prove that release succeeded. In that case report
+`SUBMISSION_FAILED` only after verifying inactivity.
 
 ### Worker feedback and handoff
 

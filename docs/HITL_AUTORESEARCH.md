@@ -115,6 +115,9 @@ Workers use `hitl-slurm submit SCRIPT`, then
 If a submit reply is lost or truncated, retry the same script with the
 printed `--key` so the runtime can find the original submission. A replacement
 worker can reuse that key during the same run.
+If the scheduler client was interrupted, the runtime checks for a held job
+before reporting a failed submission. If the release reply was lost but
+accounting confirms execution, the helper returns the verified job outcome.
 
 When some array tasks fail and others are cancelled, the job reports a
 failure. Use status or wait to inspect the individual outcomes.
