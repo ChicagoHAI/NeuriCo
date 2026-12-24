@@ -48,7 +48,7 @@ if still needed. For an uncertain response retry only with the printed --key.
 Check reason and elapsed_seconds in status. Inspect stdout and stderr at the
 returned paths or array patterns. After replacement, resume pending requests
 first, then check list --all when authorized before submitting more work.
-Set resources with #SBATCH in SCRIPT. Omit --wait and -W from directives.
+Use #SBATCH directives, not deprecated #SLURM. Omit --wait and -W, including combined flags.
 Use hitl-slurm wait JOB_ID instead. Use explicit shared paths
 for the research environment. Keep scientific results in the requested paths.
 Do not submit directly with sbatch or srun, use SSH, run heavy work locally,
@@ -494,12 +494,14 @@ class NativeSlurm:
         result = self.command("sacct", *expand, "-X", "-n", "-P", "-j", job["id"],
                               "-o", columns, timeout=timeout)
         outcomes = []
-        requeued = set()
+        verify_cancelled = set()
         durations, ends = [], []
         restarts = None
         for line in result.stdout.splitlines():
             fields = line.split("|")
             if len(fields) < 4 or fields[1] != "neurico-" + job["key"]:
+                if expected and fields[0] in expected:
+                    raise SlurmError(f"Cannot verify accounting for array task {fields[0]}")
                 continue
             task, _, raw, code = fields[:4]
             if task.split("_")[0] != job["id"]:
@@ -516,7 +518,7 @@ class NativeSlurm:
             if state == "REQUEUED":
                 # sacct can retain the previous execution after a cancellation
                 # during requeue. Never reuse its exit code, times or restart count.
-                requeued.add(task)
+                verify_cancelled.add(task)
                 outcomes.append((task, "CANCELLED", ""))
                 continue
             if state not in TERMINAL and state != "PREEMPTED":
@@ -528,11 +530,16 @@ class NativeSlurm:
                 ends.append(end)
             if len(fields) > 6 and re.fullmatch(r"[0-9]{1,10}", fields[6]):
                 restarts = int(fields[6])
+        waiting = "Waiting for final results"
         if expected and seen.keys() != expected:
-            return None, f"Waiting for Slurm accounting ({len(seen)}/{len(expected)} tasks reported)"
-        if requeued:
-            waiting = "Waiting for final results"
-            if not expected and (job.get("array") or len(outcomes) != 1 or requeued != {job["id"]}):
+            # DSI can omit pending tasks from array accounting on cancellation.
+            # Only the two exact controller observations below can fill these gaps.
+            waiting = f"Waiting for Slurm accounting ({len(seen)}/{len(expected)} tasks reported)"
+            missing = expected - seen.keys()
+            verify_cancelled.update(missing)
+            outcomes.extend((task, "CANCELLED", "") for task in sorted(missing))
+        if verify_cancelled:
+            if not expected and (job.get("array") or len(outcomes) != 1 or verify_cancelled != {job["id"]}):
                 return None, waiting
             states = {task: state for task, state, _ in outcomes}
 
@@ -540,7 +547,7 @@ class NativeSlurm:
                 # _inspect verifies identity and excludes live allocations.
                 # Require exact task IDs, never a parent or compressed array row.
                 matching = [r for r in snapshot if r.jid == job["id"]]
-                return (requeued.issubset(r.task for r in matching)
+                return (verify_cancelled.issubset(r.task for r in matching)
                         and all(states.get(r.task) == r.state for r in matching))
 
             if not confirmed(rows):
@@ -996,10 +1003,14 @@ class NativeSlurm:
                 line = line.lstrip()
                 if line and not line.startswith("#"):
                     break
+                if line.startswith("#SLURM"):
+                    raise SlurmError("Replace deprecated #SLURM directives with #SBATCH before submission.")
                 if not line.startswith("#SBATCH"):
                     continue
                 args = shlex.split(line[len("#SBATCH"):], comments=True)
-                if any(arg in {"--wait", "-W"} and (i == 0 or args[i - 1] != "--comment")
+                # Only no-argument short flags can precede W. In -JWorld, W is data.
+                if any((arg == "--wait" or re.match(r"^-[HkOQsv]*W", arg))
+                       and (i == 0 or args[i - 1] != "--comment")
                        for i, arg in enumerate(args)):
                     raise SlurmError("Remove #SBATCH --wait or -W and use hitl-slurm wait JOB_ID after submission.")
                 if re.search(r"\s(?:--clusters?\b|-M|hetjob\b)", line):

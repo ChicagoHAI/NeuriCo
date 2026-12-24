@@ -69,8 +69,9 @@ Only one research worker is authorized to submit experiments at a time. Concurre
 
 ## Submission records and ownership
 
-Reject blocking `#SBATCH --wait` and `#SBATCH -W` directives before registering
-an experiment. Workers wait through `hitl-slurm wait ID` after release.
+Before registering an experiment, reject deprecated `#SLURM` directives
+and blocking `#SBATCH` options such as `--wait`, `-W` and `-QW`. Workers
+wait through `hitl-slurm wait ID` after release.
 Allocate a submission UUID before [held submission](https://slurm.schedmd.com/sbatch.html).
 The runtime writes an intent under `.neurico/runs/<launch-id>/slurm/<submission-id>/job.json`,
 persists the numeric ID returned by Slurm, then releases the held job. The
@@ -151,11 +152,12 @@ attempts. If discovery or storage fails, cancel the held job through failed
 submission cleanup. Private scorer submissions skip this query.
 
 After the array leaves the queue, use [sacct --array](https://slurm.schedmd.com/sacct.html)
-for both monitoring and cleanup. Require one snapshot covering precisely
-the saved indices with terminal outcomes. Ignore identical duplicate rows
+for both monitoring and cleanup. Require terminal evidence for every saved
+index. Use a single accounting snapshot with the controller cancellation
+check below for missing or requeued tasks. Ignore identical duplicate rows
 and report conflicting duplicates or unexpected indices as verification
-errors. Incomplete accounting keeps the array outstanding and blocks phase
-completion. Apply the existing accounting, preemption and cleanup deadlines.
+errors. Any unresolved task blocks phase completion. Apply the existing
+accounting, preemption and cleanup deadlines.
 Old records without membership retain their previous accounting behavior.
 Never infer their original task IDs from a script that may have changed.
 
@@ -213,13 +215,15 @@ of visible jobs before checking accounting for jobs missing from the queue.
 If a job reappears after a gap or transitions through preemption to a new
 execution, verify its identity and cancel it again. During requeue, DSI can
 retain `REQUEUED` in `sacct` for an earlier execution even after cancellation.
-For that state only, accept an explicit `CANCELLED` observation for the same
-verified job or task in both queue snapshots surrounding the accounting read.
-Require complete array accounting and matching states for visible siblings.
-Discard the previous execution's exit code, timing and restart count. Never
-accept a score from that execution. A missing or conflicting queue row for
-the requeued task leaves the job unresolved, including after controller
-history expires.
+DSI can also omit cancelled pending tasks from array accounting entirely.
+In either case, accept cancellation only when both queue snapshots surrounding
+the accounting read explicitly show `CANCELLED` for the same verified job or
+exact task index. Parent and compressed rows cannot confirm individual tasks.
+Require matching states for visible siblings. Keep verified outcomes and
+leave the exit code empty for controller-confirmed cancellations without
+final accounting. Discard the previous execution's timing and restart count.
+Never accept a score from that execution. Missing or conflicting controller
+evidence leaves the affected task unresolved, including after history expires.
 
 Otherwise missing or nonterminal accounting keeps the job outstanding within the shared 60-second cleanup
 window. A verification error or timeout leaves the record open for retry

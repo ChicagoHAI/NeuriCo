@@ -2180,7 +2180,7 @@ def test_worker_submission_outcomes(tmp_path, scheduler, monkeypatch, capsys, mo
 
         try:
             # Reject blocking directives before registering or calling sbatch.
-            for flag in ("--wait", "-W", "--time=1 --wait # wait here", '"-W"'):
+            for flag in ("--wait", "-W", "-QW", "-WQ", "-vQW", "-WJStudy", "--time=1 --wait # wait here", '"-W"'):
                 (tmp_path / "job.sh").write_text(f"#!/bin/bash\n#SBATCH {flag}\ntrue\n")
                 monkeypatch.setenv("NEURICO_SLURM_OWNER", runtime._slurm_owner)
                 capsys.readouterr()
@@ -2189,7 +2189,8 @@ def test_worker_submission_outcomes(tmp_path, scheduler, monkeypatch, capsys, mo
                 assert not service.jobs and not any(c[0] == "sbatch" for c in scheduler.calls)
             (tmp_path / "job.sh").write_text(
                 '#!/bin/bash\n# --wait\n#SBATCH --wait-all-nodes=1 # -W\n'
-                '#SBATCH --comment="example --wait"\n#SBATCH --comment "--wait"\nwait\n#SBATCH -W\n'
+                '#SBATCH -JWorldModel -QJWorldModel -AWest -pWest -oWork.out\n'
+                '#SBATCH --comment="example -QW"\n#SBATCH --comment "--wait"\nwait\n#SBATCH -W\n#SLURM -W\n'
             )
             service.run = fail
             reject = True
@@ -2590,6 +2591,16 @@ def test_replacement_reconstructs_experiments(tmp_path, scheduler, mode, focused
             return json.loads(proc.stdout)
 
         try:
+            for directive in ("#SLURM --wait", "#SLURM -p dev", "#SBATCH -QW", "#SBATCH -WQ"):
+                (tmp_path / "bad.sh").write_text(f"#!/bin/bash\n{directive}\ntrue\n")
+                proc = subprocess.run(["hitl-slurm", "submit", "bad.sh"], env=runtime.idea_tool_env(),
+                                      cwd=tmp_path, timeout=10, text=True, capture_output=True)
+                assert proc.returncode == 2
+                if directive.startswith("#SLURM"):
+                    assert "deprecated #SLURM" in proc.stderr and "#SBATCH" in proc.stderr
+                else:
+                    assert "hitl-slurm wait JOB_ID" in proc.stderr
+                assert not service.jobs and not any(c[0] == "sbatch" for c in scheduler.calls)
             scheduler.reasons["100"] = "Resources"
             scheduler.timing["101"] = "732|2026-12-22T10:27:12+00:00"
             scheduler.timing["102"] = "42|2026-12-22T10:15:00+00:00"
@@ -3839,15 +3850,20 @@ def test_unverified_cleanup_blocks_recovery_but_cleans_peers(
 @pytest.mark.parametrize("focused", [False, True])
 @pytest.mark.parametrize("workflow", ["ordinary", None], ids=["ordinary", "autoresearch"])
 @pytest.mark.parametrize("action", ["status", "cancel", "restart"])
-@pytest.mark.parametrize("sibling", [None, "FAILED", "COMPLETED"])
+@pytest.mark.parametrize(("sibling", "evidence"), [
+    (None, "requeued"), ("FAILED", "requeued"), ("COMPLETED", "requeued"),
+    ("FAILED", "missing"), ("COMPLETED", "missing"), ("CANCELLED", "missing"),
+    ("COMPLETED", "both"),
+])
 def test_cancelled_during_requeue(
-    tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, workflow, action, sibling,
+    tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, workflow, action, sibling, evidence,
 ):
     PipelineState(tmp_path, workflow=workflow, focused_autoresearch=focused)
     if sibling:
-        scheduler.array_ids["100"] = [2, 8]
-        scheduler.array_results["100"] = [(2, sibling, "7:0" if sibling == "FAILED" else "0:0"),
-                                           (8, "REQUEUED", "9:0")]
+        scheduler.array_ids["100"] = [2, 8] if evidence == "requeued" else [2, 8, 10, 11]
+        scheduler.array_results["100"] = [(2, sibling, "7:0" if sibling == "FAILED" else "0:0")]
+        if evidence != "missing":
+            scheduler.array_results["100"].append((8, "REQUEUED", "9:0"))
     scheduler.score_state, scheduler.score_exit = "REQUEUED", "9:0"
     scheduler.timing["100"] = "31|2026-12-24T07:06:17Z"
     service = slurm.NativeSlurm(tmp_path, "run")
@@ -3872,6 +3888,8 @@ def test_cancelled_during_requeue(
             scheduler.live[task] = name, "CANCELLED", cwd
             if sibling:
                 scheduler.live["100_2"] = name, sibling, cwd
+                for i in scheduler.array_ids["100"][2:]:
+                    scheduler.live[f"100_{i}"] = name, "CANCELLED", cwd
 
         def dispatch(argv, **kwargs):
             result = scheduler(argv, **kwargs)
@@ -3900,9 +3918,11 @@ def test_cancelled_during_requeue(
             assert not service.refresh("experiment", phase_finish=True)
         record = json.loads((scheduler.history["100"] / "job.json").read_text())
         assert record["done"] and slurm.worker_state(record) == expected
-        assert record["outcomes"][-1] == [task, "CANCELLED", ""]
+        assert [task, "CANCELLED", ""] in record["outcomes"]
         if sibling:
             assert record["outcomes"][0][1] == sibling
+            assert sorted(record["outcomes"][1:]) == sorted(
+                [f"100_{i}", "CANCELLED", ""] for i in scheduler.array_ids["100"][1:])
         else:
             assert record["elapsed_seconds"] is None and record["finished_at"] is None
         assert sum(c[0] == "scancel" for c in scheduler.calls) == int(action != "status")
@@ -3960,6 +3980,55 @@ def test_stale_requeue_needs_two_matching_cancellations(tmp_path, scheduler, cle
     scheduler.live.clear()
     scheduler.score_state = "COMPLETED"
     assert not service.refresh(kind) and job["state"] == "COMPLETED"
+
+
+@pytest.mark.parametrize("change", [
+    "active", "absent", "disappeared", "wrong_name", "wrong_cwd", "parent",
+    "compressed", "completed", "foreign_accounting", "outage", "all_cancelled",
+])
+def test_missing_task_requires_explicit_cancellation(tmp_path, scheduler, cleanup_clock, change):
+    scheduler.array_ids["100"] = [0, 1]
+    scheduler.array_results["100"] = []
+    service = slurm.NativeSlurm(tmp_path, "run")
+    service.connect()
+    job = service.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+    name, _, cwd = scheduler.live.pop("100")
+    scheduler.live["100_0"] = scheduler.live["100_1"] = name, "CANCELLED", cwd
+    if change == "absent":
+        scheduler.live.pop("100_1")
+    if change in {"parent", "compressed"}:
+        scheduler.live["100" if change == "parent" else "100_[1]"] = scheduler.live.pop("100_1")
+
+    def dispatch(argv, **kwargs):
+        result = scheduler(argv, **kwargs)
+        if argv[0] == "sacct":
+            if change == "disappeared":
+                scheduler.live.pop("100_1")
+            elif change == "active":
+                scheduler.live["100_1"] = name, "RUNNING", cwd
+            elif change == "completed":
+                scheduler.live["100_1"] = name, "COMPLETED", cwd
+            elif change == "wrong_name":
+                scheduler.live["100_1"] = "other", "CANCELLED", cwd
+            elif change == "wrong_cwd":
+                scheduler.live["100_1"] = name, "CANCELLED", "/other"
+            elif change == "foreign_accounting":
+                result.stdout = "100_1|other|COMPLETED|0:0\n"
+            elif change == "outage":
+                scheduler.offline = True
+        return result
+
+    service.run = dispatch
+    if change in {"wrong_name", "wrong_cwd", "foreign_accounting", "outage"}:
+        with pytest.raises(slurm.SlurmError):
+            service.refresh("experiment", phase_finish=True)
+    elif change == "all_cancelled":
+        assert not service.refresh("experiment", phase_finish=True)
+        assert job["state"] == "CANCELLED" and len(job["outcomes"]) == 2
+        return
+    else:
+        assert service.refresh("experiment", phase_finish=True) == [job]
+    assert not job["done"] and "outcomes" not in job
 
 
 @pytest.mark.parametrize("missing", ["accounting", "queue", "parent", "conflict"])
