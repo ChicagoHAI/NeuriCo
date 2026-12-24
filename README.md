@@ -11,7 +11,7 @@
 
 </div>
 
-<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Use managed AutoResearch via hitl-web or hitl-cli with Auto enabled for autonomous runs or disabled for Full HITL. Standard runs the pipeline once. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, agy (Antigravity). Installation: Docker or local uv. License: Apache 2.0. -->
+<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Use hitl-web or hitl-cli for managed AutoResearch or Ordinary research. Auto delegates decisions to the manager. Full HITL includes human review. Standard runs the pipeline once. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, agy (Antigravity). Installation: Docker or local uv. License: Apache 2.0. -->
 
 **NeuriCo** (**Neur**al **Co**-Scientist, inspired by Enrico Fermi) takes
 structured research ideas and coordinates agents to find resources, design and
@@ -28,7 +28,8 @@ run experiments, analyze results, and document the work.
 | **Minimal Input** | Provide a title, domain, and hypothesis; agents handle the research workflow |
 | **Agent-Driven Research** | Finds literature, datasets, and baselines before running experiments |
 | **Multi-Provider Support** | Works with Claude Code, Codex, and Antigravity CLI (agy) |
-| **[Managed AutoResearch](#autoresearch)** | Build a scored baseline, test improvements, and keep checkpoints. Let the manager make decisions in Auto or review them yourself in Full HITL. |
+| **[Managed AutoResearch](#autoresearch)** | Build a scored baseline, test improvements, and keep checkpoints |
+| **[Research manager](#research-manager)** | Run AutoResearch or Ordinary research autonomously with Auto or review decisions with Full HITL |
 | **Domain-Agnostic** | Supports ML, data science, AI, systems, theory, and more |
 | **Smart Documentation** | Produces reports, code, results, and optional papers |
 | **GitHub Integration** | Optionally creates repositories and pushes results |
@@ -125,22 +126,24 @@ submission](#idea-submission).
 
 ### 3. Choose a research mode
 
-For iterative research, start with **[managed AutoResearch](#autoresearch)**.
-Both interfaces support autonomous runs and human review. Replace `<idea_id>`
-with the ID printed during submission.
+Replace `<idea_id>` with the ID printed during submission. For new iterative
+projects, we recommend **[managed AutoResearch](#autoresearch)**.
 
-| Workflow | Docker | Local `uv` (native) |
+| Mode | Docker | Local `uv` (native) | Behavior |
+| --- | --- | --- | --- |
+| **[Standard](#standard)** | `./neurico run <idea_id>` | `uv run python src/core/runner.py <idea_id>` | Run the standalone pipeline once, from resource discovery to paper |
+| **[Managed research — web](#web-interface)** | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` | Click **Start research** to configure the run |
+| **[Managed research — terminal](#terminal-interface)** | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` | Enter `/run` to configure the run |
+
+Both manager interfaces offer the same choices. **Research** selects the
+workflow. **Auto** controls who makes decisions.
+
+| Research | Auto = Yes (default) | Auto = No (Full HITL) |
 | --- | --- | --- |
-| **AutoResearch · [Web](#web-interface)** | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` |
-| **AutoResearch · [Terminal](#terminal-interface)** | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` |
-| [Standard](#standard) · one pass | `./neurico run <idea_id>` | `uv run python src/core/runner.py <idea_id>` |
+| **AutoResearch** (default) | The manager directs scored improvement rounds. | You review plans and proposals as the work progresses. |
+| **Ordinary** | The manager directs one research pass. | You review key decisions during that pass. |
 
-In the browser, open **Start research**. In the terminal, enter `/run`.
-Choose **Research → AutoResearch** and leave **Auto** set to **Yes** for an
-unattended run. Choose **No** for Full HITL if you want to review decisions.
-
-Use **Local** compute on your own machine. On the DSI cluster, follow the
-[Native Slurm setup](#native-slurm) before launching.
+See [Research modes](#research-modes) for focused mode, time budgets, and compute backends.
 
 ## Configuration
 
@@ -341,39 +344,61 @@ when you want one complete pass without iterative improvement.
 
 </details>
 
-<a id="hitl-autoresearch"></a>
-
 ### AutoResearch
 
-**Use managed AutoResearch for new projects.** The manager coordinates workers
-to build a scored baseline, propose changes, run experiments, and score candidates.
-NeuriCo saves checkpoints and tracks the research directions you can continue.
+Managed AutoResearch builds a scored baseline, proposes changes, runs
+experiments, and scores candidates. NeuriCo saves checkpoints and tracks
+the research directions you can continue.
 
-| Auto setting | Who makes decisions? |
-| --- | --- |
-| **Yes** (default) | **Auto** lets the manager make research decisions so the run can proceed unattended. |
-| **No** | **Full HITL** brings you into key decisions to review plans, evaluate proposals, and give feedback. |
+#### Start fresh
 
-Both settings use the same manager, scoring, checkpoints, and recovery.
-Either supports **Focused mode** to keep experiments within the selected
-research direction. Choose it when creating the workspace. To resume a managed
-run, reopen the same idea in either interface and start research again.
-NeuriCo detects the existing workspace automatically.
+Open the [web](#web-interface) or [terminal](#terminal-interface) interface.
+Choose **Research → AutoResearch**. Leave **Auto** set to **Yes** to let the
+manager handle decisions, or choose **No** for Full HITL. Review the
+[common options](#managed-options) before starting.
 
-#### Run settings
+For unattended scripts using local `uv`, use `--hitl-autoresearch cli --auto`
+for a fresh managed run and `--hitl-continue-autoresearch cli --auto` to
+continue one. Replace `IDEA_ID` with your submitted ID to run three improvement rounds.
 
-- **Iterations** controls how many improvement rounds to run. The browser
-  and terminal default to two. Optionally set **Budget** in seconds.
-- **Proposals** defaults to **Single**. Choose **Independent ranked** to
-  compare proposals from multiple agents or **Collaborative** to have a
-  team develop a proposal together.
-- **Compute** defaults to **Local**. Choose [Native Slurm](#native-slurm)
-  to run experiments and scoring on the cluster.
+```bash
+uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli --auto \
+  --autoresearch-iterations 3 --no-github
+```
 
-If you already completed a managed **Ordinary** run, choose **Construct
-AutoResearch baseline** when offered in the browser or `construct` at the
-terminal's **Action** prompt. This scores the existing work so you can
-continue it with AutoResearch.
+#### Continue an existing AutoResearch workspace
+
+Reopen the same idea and click **Start research** or enter `/run`.
+NeuriCo detects the saved research frontier and continues from the selected
+checkpoint. The workspace retains its workflow and focused mode.
+
+#### Construct a baseline from Ordinary research
+
+After a completed managed **Ordinary** run, choose **Construct AutoResearch
+baseline** when offered in the browser or `construct` at the terminal's
+**Action** prompt. This scores the existing work. Reopen the idea to start
+improvement rounds from that baseline.
+
+<a id="managed-options"></a>
+
+#### Common options
+
+| Setting | Applies to | How to choose |
+| --- | --- | --- |
+| **Focused mode** | Both workflows | Enable at workspace creation to pursue one selected direction in AutoResearch or concentrate on the best solution to the supplied task in Ordinary research. |
+| **Compute** | Both workflows | Choose **Local** (default) or [Native Slurm](#native-slurm) on a shared cluster. |
+| **Iterations** | AutoResearch | Set 1–100 improvement rounds. Both interfaces default to 2. |
+| **Budget** | AutoResearch | Enter a total time limit in seconds, such as `3600` for one hour. Leave blank for no time limit. Slurm queue time counts toward this budget. |
+| **Proposals** | AutoResearch | Choose **Single** (default), **Independent ranked** to compare proposals, or **Collaborative** to develop a proposal together. |
+| **Planning** | AutoResearch | Choose a single planner or a collaborative team. |
+
+<a id="hitl-autoresearch"></a>
+
+### Research manager
+
+The browser and terminal share the same manager, conversation, and workspace.
+Choose **Ordinary** for a single managed pass or **AutoResearch** for iterative
+improvement. Either workflow supports Auto and Full HITL.
 
 #### Web interface
 
@@ -382,8 +407,8 @@ continue it with AutoResearch.
 | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` |
 
 The web interface opens at `http://localhost:7890`. Opening it does not start
-research. Click **Start research**, choose **AutoResearch** under **Research**,
-review the settings, and start the run.
+research. Click **Start research**, choose the **Research** workflow,
+set **Auto** to **Yes** or **No**, review the settings, and start the run.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
@@ -396,9 +421,9 @@ review the settings, and start the run.
 | --- | --- |
 | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` |
 
-Enter `/run` and select `AutoResearch` at the `Research` prompt. Press Enter
-at `Auto [Y] (Y/n)` for Auto or enter `n` for Full HITL. The `Proposals` prompt
-offers the same three choices as the browser.
+Enter `/run`. At **Research**, press Enter for AutoResearch or type `ordinary`.
+At `Auto [Y] (Y/n)`, press Enter for Auto or enter `n` for Full HITL.
+Follow the remaining prompts to choose compute and run settings.
 
 | Control | Purpose |
 | --- | --- |
@@ -410,15 +435,6 @@ offers the same three choices as the browser.
 | `/reply <feedback>` | Resolve a request with free-form feedback |
 | `/help` | Show interface commands |
 | `/quit` | Close the terminal interface |
-
-For unattended scripts using local `uv`, use `--hitl-autoresearch cli --auto`
-for a fresh managed run and `--hitl-continue-autoresearch cli --auto` to
-continue one. Replace `IDEA_ID` with your submitted ID to run three improvement rounds.
-
-```bash
-uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli --auto \
-  --autoresearch-iterations 3 --no-github
-```
 
 See the [managed AutoResearch guide](docs/HITL_AUTORESEARCH.md) for review,
 scoring, and recovery.
@@ -511,12 +527,16 @@ flowchart LR
     A["Idea (YAML, text, or IdeaHub)"] --> B["Submit and validate"]
     B --> C{"Choose a mode"}
     C --> D["Standard"]
-    C --> E{"Managed AutoResearch"}
-    E --> F["Auto"]
-    E --> K["Full HITL"]
+    C --> E{"Research manager"}
+    E --> F["AutoResearch"]
+    E --> K["Ordinary"]
+    F --> L{"Auto setting"}
+    K --> L
+    L --> M["Yes · Auto"]
+    L --> N["No · Full HITL"]
     D --> G["Research workspace"]
-    K --> G
-    F --> G
+    M --> G
+    N --> G
     G --> H["Code, results, logs, and reports"]
     G --> I["Optional scoring and paper"]
     G --> J["Optional GitHub publication"]

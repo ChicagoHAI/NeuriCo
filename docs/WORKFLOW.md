@@ -4,7 +4,7 @@ NeuriCo has one user journey and two supported execution routes:
 
 1. set up NeuriCo;
 2. write and submit an idea;
-3. choose managed AutoResearch for iterative research or Standard for a single pass.
+3. choose managed AutoResearch, managed Ordinary research, or the standalone Standard pipeline.
 
 Docker and local `uv` are equal routes. Docker commands begin with
 `./neurico`; local commands run the corresponding Python entrypoint with
@@ -135,9 +135,12 @@ baseline before starting iterative work.
 ### AutoResearch
 
 Use **managed AutoResearch** for new runs. Open **Start research** in the
-browser or enter `/run` in the terminal. Choose **AutoResearch** under
-**Research**. Set **Auto** to **Yes** for autonomous decisions or **No**
-for Full HITL. Both interfaces share the same manager and workspace.
+browser or enter `/run` in the terminal. Under **Research**, choose
+**AutoResearch** for iterative improvement or **Ordinary** for a single
+managed pass. Both workflows support **Auto → Yes** for autonomous decisions
+and **Auto → No** for Full HITL. Both offer focused mode and local or native
+Slurm compute. AutoResearch also offers an iteration count and an optional
+time budget in seconds.
 
 #### Web interface
 
