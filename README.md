@@ -11,7 +11,7 @@
 
 </div>
 
-<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Modes: Standard, AutoResearch, and HITL AutoResearch. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, agy (Antigravity). Installation: Docker or local uv. License: Apache 2.0. -->
+<!-- agent-summary: NeuriCo is an autonomous and human-in-the-loop research framework. Input: YAML, Markdown/text, or IdeaHub. Use hitl-web or hitl-cli for managed AutoResearch or Ordinary research. Auto delegates decisions to the manager. Full HITL includes human review. Standard runs the pipeline once. Outputs: code, results, logs, scores, and an optional paper. Providers: Claude Code, Codex, agy (Antigravity). Installation: Docker or local uv. License: Apache 2.0. -->
 
 **NeuriCo** (**Neur**al **Co**-Scientist, inspired by Enrico Fermi) takes
 structured research ideas and coordinates agents to find resources, design and
@@ -28,8 +28,8 @@ run experiments, analyze results, and document the work.
 | **Minimal Input** | Provide a title, domain, and hypothesis; agents handle the research workflow |
 | **Agent-Driven Research** | Finds literature, datasets, and baselines before running experiments |
 | **Multi-Provider Support** | Works with Claude Code, Codex, and Antigravity CLI (agy) |
-| **AutoResearch** | Iteratively proposes, executes, scores, and checkpoints improvements |
-| **HITL AutoResearch** | Adds a manager and human decision points to AutoResearch |
+| **[Managed AutoResearch](#autoresearch)** | Build a scored baseline, test improvements, and keep checkpoints |
+| **[Research manager](#research-manager)** | Run AutoResearch or Ordinary research autonomously with Auto or review decisions with Full HITL |
 | **Domain-Agnostic** | Supports ML, data science, AI, systems, theory, and more |
 | **Smart Documentation** | Produces reports, code, results, and optional papers |
 | **GitHub Integration** | Optionally creates repositories and pushes results |
@@ -126,20 +126,24 @@ submission](#idea-submission).
 
 ### 3. Choose a research mode
 
-Replace `<idea_id>` with the ID printed during submission.
+Replace `<idea_id>` with the ID printed during submission. For new iterative
+projects, we recommend **[managed AutoResearch](#autoresearch)**.
 
 | Mode | Docker | Local `uv` (native) | Behavior |
 | --- | --- | --- | --- |
-| **[Standard](#standard)** | `./neurico run <idea_id>` | `uv run python src/core/runner.py <idea_id>` | Run the full pipeline once, from resource discovery to paper |
-| **[AutoResearch](#autoresearch)** | `./neurico run <idea_id> --autoresearch` | `uv run python src/core/runner.py <idea_id> --autoresearch` | Build a scored baseline, then test and retain improvements |
-| **[HITL AutoResearch](#hitl-autoresearch) — web** | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` | Participate in iterative research through the browser |
-| **[HITL AutoResearch](#hitl-autoresearch) — terminal** | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` | Participate in iterative research through the terminal |
+| **[Standard](#standard)** | `./neurico run <idea_id>` | `uv run python src/core/runner.py <idea_id>` | Run the standalone pipeline once, from resource discovery to paper |
+| **[Managed research — web](#web-interface)** | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` | Click **Start research** to configure the run |
+| **[Managed research — terminal](#terminal-interface)** | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` | Enter `/run` to configure the run |
 
-Detailed workflows and options are available under [Research
-modes](#research-modes).
+Both manager interfaces offer the same choices. **Research** selects the
+workflow. **Auto** controls who makes decisions.
 
-That's it—NeuriCo turns your hypothesis into experiments, evidence, and a
-reproducible research project.
+| Research | Auto = Yes (default) | Auto = No (Full HITL) |
+| --- | --- | --- |
+| **AutoResearch** (default) | The manager directs scored improvement rounds. | You review plans and proposals as the work progresses. |
+| **Ordinary** | The manager directs one research pass. | You review key decisions during that pass. |
+
+See [Research modes](#research-modes) for focused mode, time budgets, and compute backends.
 
 ## Configuration
 
@@ -306,7 +310,7 @@ when you want one complete pass without iterative improvement.
 | --- | --- | --- |
 | `--provider claude\|codex\|agy` | `claude` | Select the research worker provider |
 | `--model NAME` | provider CLI default | Select the model every agent stage runs, e.g. `claude-opus-5-5` or `gpt-5.6-sol` |
-| `--compute-backend local\|dsi-slurm\|modal` | `local` | Select where experiments execute |
+| `--compute-backend local\|dsi-slurm\|dsi-slurm-native\|modal` | `local` | Select where experiments execute |
 | `--timeout SECONDS` | `3600` | Set the experiment-runner timeout |
 | `--no-full-permissions` | full permissions | Restore normal provider permission prompts |
 | `--no-write-paper` | paper enabled | Skip paper generation |
@@ -322,6 +326,7 @@ when you want one complete pass without iterative improvement.
 | --- | --- |
 | `modal` | Run `modal token new` on the host. Docker automatically mounts `~/.modal.toml`. |
 | `dsi-slurm` | Requires University of Chicago DSI cluster access and an SSH host configured as `login.ds`. |
+| `dsi-slurm-native` | Run NeuriCo (local `uv`) directly on the DSI cluster. Jobs are submitted with `sbatch` from the workspace on the shared filesystem — no SSH or rsync. For iterative runs, follow the [managed Native Slurm instructions](#native-slurm). |
 
 </details>
 
@@ -341,71 +346,59 @@ when you want one complete pass without iterative improvement.
 
 ### AutoResearch
 
-AutoResearch starts from a scored baseline and improves it iteratively. Each
-iteration proposes one change, runs the experiment, and scores the result. The
-change is kept only when it improves the current best score.
+Managed AutoResearch builds a scored baseline, proposes changes, runs
+experiments, and scores candidates. NeuriCo saves checkpoints and tracks
+the research directions you can continue.
 
 #### Start fresh
 
-Create a scored baseline and run one improvement iteration by default.
+Open the [web](#web-interface) or [terminal](#terminal-interface) interface.
+Choose **Research → AutoResearch**. Leave **Auto** set to **Yes** to let the
+manager handle decisions, or choose **No** for Full HITL. Review the
+[common options](#managed-options) before starting.
 
-| Docker | Local `uv` (native) |
-| --- | --- |
-| `./neurico run <idea_id> --autoresearch` | `uv run python src/core/runner.py <idea_id> --autoresearch` |
+For unattended scripts using local `uv`, use `--hitl-autoresearch cli --auto`
+for a fresh managed run and `--hitl-continue-autoresearch cli --auto` to
+continue one. Replace `IDEA_ID` with your submitted ID to run three improvement rounds.
+
+```bash
+uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli --auto \
+  --autoresearch-iterations 3 --no-github
+```
 
 #### Continue an existing AutoResearch workspace
 
-Resume an earlier AutoResearch run without repeating resource discovery or
-baseline creation.
+Reopen the same idea and click **Start research** or enter `/run`.
+NeuriCo detects the saved research frontier and continues from the selected
+checkpoint. The workspace retains its workflow and focused mode.
 
-| Docker | Local `uv` (native) |
-| --- | --- |
-| `./neurico run <idea_id> --continue-autoresearch` | `uv run python src/core/runner.py <idea_id> --continue-autoresearch` |
+#### Construct a baseline from Ordinary research
 
-#### Bootstrap a Standard workspace
+After a completed managed **Ordinary** run, choose **Construct AutoResearch
+baseline** when offered in the browser or `construct` at the terminal's
+**Action** prompt. This scores the existing work. Reopen the idea to start
+improvement rounds from that baseline.
 
-Use this when a Standard run already has useful results but no AutoResearch
-baseline. NeuriCo scores the existing workspace and prepares it for
-continuation; it does not run an improvement iteration.
-
-| Docker | Local `uv` (native) |
-| --- | --- |
-| `./neurico run <idea_id> --bootstrap-autoresearch-baseline` | `uv run python src/core/runner.py <idea_id> --bootstrap-autoresearch-baseline` |
-
-Continue from the new baseline with `--continue-autoresearch`.
+<a id="managed-options"></a>
 
 #### Common options
 
-| Flag | Default | Purpose |
+| Setting | Applies to | How to choose |
 | --- | --- | --- |
-| `--autoresearch-iterations N` | `1` | Set the number of improvement iterations |
+| **Focused mode** | Both workflows | Enable at workspace creation to pursue one selected direction in AutoResearch or concentrate on the best solution to the supplied task in Ordinary research. |
+| **Compute** | Both workflows | Choose **Local** (default) or [Native Slurm](#native-slurm) on a shared cluster. |
+| **Iterations** | AutoResearch | Set 1–100 improvement rounds. Both interfaces default to 2. |
+| **Budget** | AutoResearch | Enter a total time limit in seconds, such as `3600` for one hour. Leave blank for no time limit. Slurm queue time counts toward this budget. |
+| **Proposals** | AutoResearch | Choose **Single** (default), **Independent ranked** to compare proposals, or **Collaborative** to develop a proposal together. |
+| **Planning** | AutoResearch | Choose a single planner or a collaborative team. |
 
-The Standard provider, compute, permission, paper, and GitHub options also apply
-to AutoResearch.
+<a id="hitl-autoresearch"></a>
 
-<details>
-<summary>Advanced AutoResearch and bootstrap controls</summary>
+### Research manager
 
-| Flag | Default | Purpose |
-| --- | --- | --- |
-| `--proposer-timeout SECONDS` | `900` | Set proposal-generation timeout |
-| `--rule-maker-timeout SECONDS` | `1800` | Set scoring-contract construction timeout |
-| `--scorer-timeout SECONDS` | `600` | Set scoring timeout |
-| `--manifest-trimmer-timeout SECONDS` | `300` | Set bootstrap manifest-trimmer timeout |
-| `--bootstrap-rule-maker` | off | Retrofit scoring without creating AutoResearch continuation state |
-
-</details>
-
-For continuation requirements and details about scoring, checkpoints, and
-recovery, see the [AutoResearch guide](docs/AUTORESEARCH.md).
-
-### HITL AutoResearch
-
-Human-in-the-loop (HITL) AutoResearch adds a manager that coordinates the
-research agents and asks for your input at key decisions. You can review plans
-and proposals, give feedback, and guide which research directions continue.
-The web and terminal interfaces connect to the same manager conversation and
-workspace.
+The browser and terminal share the same manager, conversation, and workspace.
+Choose **Ordinary** for a single managed pass or **AutoResearch** for iterative
+improvement. Either workflow supports Auto and Full HITL.
 
 #### Web interface
 
@@ -414,11 +407,8 @@ workspace.
 | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` |
 
 The web interface opens at `http://localhost:7890`. Opening it does not start
-research. Click **Start AutoResearch** in the upper-right corner, review the run
-settings, and start the run. Proposal generation defaults to one proposer. You
-can instead choose **Independent ranked**, then choose 2–5 proposers and 2–9
-reviewers. The resulting proposals are verified and independently ranked before
-the manager selects one or requests another round.
+research. Click **Start research**, choose the **Research** workflow,
+set **Auto** to **Yes** or **No**, review the settings, and start the run.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
@@ -431,11 +421,9 @@ the manager selects one or requests another round.
 | --- | --- |
 | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` |
 
-Opening the terminal interface does not start research. Enter `/run` and answer
-the prompts. NeuriCo detects whether to start a fresh HITL run or continue the
-existing workspace. The `Proposals` prompt offers the same single and ranked
-proposal modes as the web interface; panel counts are requested only for ranked
-mode.
+Enter `/run`. At **Research**, press Enter for AutoResearch or type `ordinary`.
+At `Auto [Y] (Y/n)`, press Enter for Auto or enter `n` for Full HITL.
+Follow the remaining prompts to choose compute and run settings.
 
 | Control | Purpose |
 | --- | --- |
@@ -448,8 +436,42 @@ mode.
 | `/help` | Show interface commands |
 | `/quit` | Close the terminal interface |
 
-For the manager and human review workflow, scoring decisions, and recovery, see
-the [HITL AutoResearch guide](docs/HITL_AUTORESEARCH.md).
+See the [managed AutoResearch guide](docs/HITL_AUTORESEARCH.md) for review,
+scoring, and recovery.
+
+#### Native Slurm
+
+On DSI, use local `uv` on a [session node](https://cluster-policy.ds.uchicago.edu/using-the-cluster/login-nodes/).
+Keep NeuriCo, the workspace, the Python environment, and caches on shared
+storage visible to compute nodes at the same paths. Run `uv sync` and sign
+in to your provider CLI on the session node.
+
+Start the controller in `tmux` with `uv run python src/cli/hitl_cli.py <idea_id>`.
+Enter `/run`, choose **AutoResearch**, select `dsi-slurm-native` at the
+**Compute** prompt, and set the [scoring resources](docs/HITL_AUTORESEARCH.md#scoring-resources).
+In the browser, choose **Compute → Native Slurm**.
+
+For AutoResearch and baseline construction, choose the scorer's partition,
+GPU count and type, CPUs, memory, and time limit. Set the GPU count to zero
+for CPU-only scoring. Scripts can supply these settings with
+`--compute-backend dsi-slurm-native --scorer-resources FILE`.
+Ordinary research skips scorer setup.
+
+The controller submits experiments and the private scorer as separate batch
+jobs. A replacement worker can monitor existing experiments within the same
+run. If the controller stops unexpectedly, reopen the same idea. NeuriCo
+cancels outstanding jobs before recovery and warns the worker to check
+partial outputs. See the [Native Slurm guide](docs/HITL_AUTORESEARCH.md#native-slurm).
+
+<details>
+<summary>Legacy AutoResearch compatibility for existing workspaces</summary>
+
+The standalone `--autoresearch` and `--continue-autoresearch` flags use the
+legacy workflow. Use the [legacy guide](docs/AUTORESEARCH.md) only for
+workspaces and scripts that already depend on it. For new autonomous runs,
+use `hitl-web` or `hitl-cli` with **Auto → Yes**.
+
+</details>
 
 ### Zero-shot baselines
 
@@ -486,6 +508,7 @@ workspaces/<research-workspace>/
 ├── src/              # Experiment code
 ├── results/          # Metrics and generated results
 ├── logs/             # Run logs and transcripts
+├── .neurico/runs/    # Managed run data, including Slurm job records and logs
 ├── artifacts/        # Models and checkpoints
 ├── scoring/          # When scoring is enabled
 ├── notebooks/        # With --use-scribe
@@ -504,11 +527,16 @@ flowchart LR
     A["Idea (YAML, text, or IdeaHub)"] --> B["Submit and validate"]
     B --> C{"Choose a mode"}
     C --> D["Standard"]
-    C --> E["AutoResearch"]
-    C --> F["HITL AutoResearch"]
+    C --> E{"Research manager"}
+    E --> F["AutoResearch"]
+    E --> K["Ordinary"]
+    F --> L{"Auto setting"}
+    K --> L
+    L --> M["Yes · Auto"]
+    L --> N["No · Full HITL"]
     D --> G["Research workspace"]
-    E --> G
-    F --> G
+    M --> G
+    N --> G
     G --> H["Code, results, logs, and reports"]
     G --> I["Optional scoring and paper"]
     G --> J["Optional GitHub publication"]
@@ -556,8 +584,7 @@ image.
 | [Idea guide](docs/IDEA_GUIDE.md) | All available idea fields and options |
 | [Local idea submission](docs/LOCAL_IDEA_SUBMISSION.md) | Convert Markdown or text and use local resources |
 | [IdeaHub](docs/IDEAHUB_INTEGRATION.md) | Import ideas from IdeaHub |
-| [AutoResearch](docs/AUTORESEARCH.md) | Fresh runs, continuation, recovery, and bootstrap |
-| [HITL AutoResearch](docs/HITL_AUTORESEARCH.md) | Web and terminal interfaces, human review, and recovery |
+| [Managed AutoResearch](docs/HITL_AUTORESEARCH.md) | Auto and Full HITL, focused mode, scoring, Native Slurm, and recovery |
 | [Architecture and roadmap](docs/ARCHITECTURE_AND_ROADMAP.md) | System architecture, template design, and planned directions |
 | [GitHub integration](docs/GITHUB_INTEGRATION.md) | Optional repository creation and publishing |
 | [Hugging Face integration](docs/HUGGINGFACE_INTEGRATION.md) | Optional upload of a run's data to a Hugging Face dataset |

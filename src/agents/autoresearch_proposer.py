@@ -86,6 +86,25 @@ def _generate_compute_backend_section(idea_spec: Dict[str, Any], provider: str =
     backend = get_runtime_compute_backend(idea_spec)
     skill_root = provider_skill_root(provider)
     dsi_skill_path = f"{skill_root}/dsi-slurm/SKILL.md"
+    if backend == "dsi-slurm-native":
+        native_skill_path = f"{skill_root}/dsi-slurm-native/SKILL.md"
+        return f"""
+═══════════════════════════════════════════════════════════════════════════════
+                         COMPUTE BACKEND: dsi-slurm-native
+═══════════════════════════════════════════════════════════════════════════════
+
+Runtime execution is pinned to DSI Slurm by `--compute-backend
+dsi-slurm-native`. NeuriCo runs on the cluster itself and the workspace is on
+the shared filesystem. Follow the installed {native_skill_path} for execution
+and log handling. Keep the proposal read-only. All training, evaluation,
+selection, benchmarks, smoke tests and result-changing checks must run in
+Slurm jobs. The controller is only for orchestration and reporting.
+
+Do not propose SSH-based submission, Modal, or any other backend. If missing
+DSI Slurm configuration or access would block the proposed change, make that
+blocker explicit in the proposal rather than suggesting a backend switch.
+
+"""
     if backend == "dsi-slurm":
         return f"""
 ═══════════════════════════════════════════════════════════════════════════════

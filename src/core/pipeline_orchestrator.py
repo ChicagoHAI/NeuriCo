@@ -55,6 +55,7 @@ from core.agent_cli import (
     build_agent_environment,
 )
 from core.scorer import run_scorer
+from core.native_slurm import check_scoring_interruption, service_for
 from core.hitl_scoring_workspace import (
     discard_isolated_scoring_workspace,
     prepare_isolated_scoring_artifacts,
@@ -101,6 +102,7 @@ from core.hitl_run_control import (
     HitlInitialScoringRepairControl,
     HitlRollbackControl,
     HitlRunStopRequested,
+    LocalCleanupPending,
 )
 from core.hitl_mode import HitlMode, normalize_hitl_mode
 from core.hitl_planning_mode import (
@@ -2288,15 +2290,24 @@ class ResearchPipelineOrchestrator:
         import shlex
 
         dsi_remote_info = None
+        # Only a stage that created an SSH remote workspace may remove one: a
+        # native stage must never act on a leftover dsi-slurm record.
+        created_ssh_workspace = False
         try:
             from core.dsi_slurm_remote import (
+                build_native_workspace_info,
                 create_remote_workspace,
                 is_dsi_slurm_backend,
+                is_dsi_slurm_native_backend,
                 remove_remote_workspace,
             )
 
-            if is_dsi_slurm_backend(idea):
+            if is_dsi_slurm_native_backend(idea) and not service_for(self.work_dir):
+                dsi_remote_info = build_native_workspace_info(self.work_dir)
+                print(f"DSI native workspace (shared FS): {dsi_remote_info['remote_root']}")
+            elif is_dsi_slurm_backend(idea):
                 dsi_remote_info = create_remote_workspace(self.work_dir)
+                created_ssh_workspace = True
                 print(f"DSI remote workspace: {dsi_remote_info['remote_root']}")
 
             # Ordinary runs build their standard task prompt here. HITL passes
@@ -2445,7 +2456,7 @@ class ResearchPipelineOrchestrator:
                 self.state.complete_stage("experiment_runner", False, result)
             raise
         finally:
-            if dsi_remote_info is not None:
+            if created_ssh_workspace:
                 try:
                     remove_remote_workspace(self.work_dir)
                 except Exception as cleanup_error:
@@ -2865,6 +2876,7 @@ class ResearchPipelineOrchestrator:
                     )
                     self.state.complete_stage(SCORER_STAGE, score_evidence_available, scorer_result)
                 except Exception as exc:
+                    check_scoring_interruption(self.work_dir)
                     scorer_result = {"success": False, "error": f"Runtime isolated scorer failed: {exc}"}
                     self.state.complete_stage(SCORER_STAGE, False, scorer_result)
                 scored_checkpoint_sha = str(
@@ -3522,6 +3534,8 @@ class ResearchPipelineOrchestrator:
                 planning_meeting_factory=planning_meeting_factory,
             )
 
+        except LocalCleanupPending:
+            raise
         except HitlRunStopRequested:
             try:
                 restore_failed_hitl_state()
@@ -3904,6 +3918,7 @@ class ResearchPipelineOrchestrator:
                         scoring_result,
                     )
                 except Exception as exc:
+                    check_scoring_interruption(self.work_dir)
                     scoring_result = {
                         "success": False,
                         "error": f"Runtime isolated scorer failed: {exc}",

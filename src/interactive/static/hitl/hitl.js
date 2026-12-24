@@ -657,6 +657,11 @@
       runIsActive && Number.isFinite(live.budget_deadline_at)
         ? q("span", { class: "run-budget", "data-budget-deadline": live.budget_deadline_at, title: "Time budget remaining", text: formatBudgetRemaining(live.budget_deadline_at) })
         : null,
+      live.compute_backend === "dsi-slurm-native" && (runIsActive || Object.keys(live.slurm_jobs || {}).length)
+        ? q("span", { class: "status-mode", text: runIsActive ? "Native Slurm" : "Check Slurm jobs",
+            title: [live.scorer_summary && "Scoring: " + live.scorer_summary,
+              ...Object.entries(live.slurm_jobs || {}).map(([id, status]) => id + " " + status)].filter(Boolean).join("\n") || "Native Slurm" })
+        : null,
       runIsActive ? q("span", { class: "status-mode", title: "Active research mode", text: `${live.operation === "construct_baseline" ? "Baseline construction" : live.workflow === "ordinary" ? "Ordinary" : "AutoResearch"} · ${live.hitl_mode === "auto" ? "Auto" : "HITL"}` }) : null,
       q("span", { class: `connection ${state.stale ? "warning" : ""}`, text: state.stale ? "Workspace data unavailable" : "Connected" }),
       state.route === "conversation" ? runControl : null,
@@ -851,6 +856,70 @@
     const contextMeter = q("div", { class: "context-meter", title: contextDetails, tabindex: "0", "aria-label": `Conversation context: ${contextDetails}` }, [meter, q("span", { text: `${percent}% context` }), q("span", { class: "context-tooltip", text: contextDetails })]);
     return q("div", { class: "composer-wrap" }, [queueView(), q("div", { class: "composer" }, [area, q("div", { class: "composer-foot" }, [provider, contextMeter, icon("↑", state.thinking ? "Queue message" : "Send message", submitConversation, "send")])])]);
   }
+  function scoringFields(live, row) {
+    const transient = transientFor();
+    const draft = transient.scoring ??= { ...live.scorer_resources };
+    const inputs = {};
+    const field = (name, label, attrs = {}) => {
+      const id = "run-scorer-" + name.replaceAll("_", "-");
+      const input = inputs[name] = q("input", {
+        id, "data-focus-key": id, type: "text", autocomplete: "off", ...attrs,
+      });
+      input.value = draft[name] ?? "";
+      input.oninput = () => {
+        draft[name] = input.value;
+        if (name === "gpu_count") syncType();
+      };
+      return row(label, input);
+    };
+    function syncType() {
+      const disabled = inputs.gpu_count.valueAsNumber === 0;
+      inputs.gpu_type.disabled = disabled;
+      if (disabled) draft.gpu_type = inputs.gpu_type.value = "";
+    }
+    const counts = { type: "number", step: 1, max: 2147483647, required: "" };
+    const grid = q("div", { class: "run-counts" }, [
+      field("partition", "Partition", { required: "" }),
+      field("cpus", "CPUs", { ...counts, min: 1 }),
+      field("gpu_count", "GPU count", { ...counts, min: 0 }),
+      field("gpu_type", "GPU type", { placeholder: "Any" }),
+      field("memory", "Host memory", { required: "", pattern: "[1-9][0-9]*[KkMmGgTt]", title: "For example, 32G" }),
+      field("time", "Time per job", { required: "", title: "HH:MM:SS or D-HH:MM:SS", placeholder: "HH:MM:SS" }),
+    ]);
+    syncType();
+    const advanced = q("details", {}, [
+      q("summary", { text: "Advanced options" }),
+      q("div", { class: "run-counts" }, [field("account", "Account"), field("qos", "QoS"),
+        field("constraint", "Constraint"), field("exclude", "Exclude")]),
+    ]);
+    advanced.open = transient.scoringOpen ?? Boolean(draft.account || draft.qos || draft.constraint || draft.exclude);
+    advanced.ontoggle = () => {
+      if (advanced.isConnected) transient.scoringOpen = advanced.open;
+    };
+    const repair = live.scorer_resources_error ? q("input", { type: "checkbox", required: "" }) : null;
+    if (repair) {
+      repair.checked = Boolean(transient.replaceScoring);
+      repair.onchange = () => { transient.replaceScoring = repair.checked; };
+    }
+    const panel = q("fieldset", { class: "run-mode-group run-scoring" }, [
+      q("legend", { text: "Scoring resources" }),
+      q("p", { text: "For each scoring job. Experiment scripts select their own resources." }),
+      repair ? q("p", { class: "notice", text: live.scorer_resources_error }) : null,
+      repair ? q("label", { class: "check-row" }, [repair, "Replace invalid settings"]) : null,
+      grid, advanced,
+    ]);
+    function read() {
+      if (repair && !repair.reportValidity()) return null;
+      const result = {};
+      for (const [name, input] of Object.entries(inputs)) {
+        if (!input.reportValidity()) return null;
+        result[name] = input.type === "number" ? input.valueAsNumber : input.value.trim() || null;
+      }
+      return result;
+    }
+    return { panel, read };
+  }
+
   function runPanel() {
     if (!state.runPanel || state.snapshot?.live?.active) return null;
     const live = state.snapshot?.live || {};
@@ -865,6 +934,14 @@
     const provider = q("select", { id: "run-provider", "data-focus-key": "run-provider" }); providers.forEach(([value, label]) => provider.append(q("option", { value, text: label }))); provider.value = state.provider; provider.onchange = () => { state.provider = provider.value; };
     const workflow = q("select", { id: "run-workflow", "data-focus-key": "run-workflow", ...(workflowLocked ? { disabled: "disabled", title: "The workspace research workflow cannot be changed" } : {}) }); [["autoresearch", "AutoResearch"], ["ordinary", "Ordinary"]].forEach(([value, label]) => workflow.append(q("option", { value, text: label }))); workflow.value = state.runDraft.workflow; workflow.onchange = () => { state.runDraft.workflow = workflow.value; render({ preserveScroll: true }); };
     const focused = q("input", { id: "run-focused-autoresearch", type: "checkbox", "data-focus-key": "run-focused-autoresearch", ...(workflowLocked ? { disabled: "disabled", title: "The workspace focused mode cannot be changed" } : {}) }); focused.checked = state.runDraft.focusedAutoresearch; focused.onchange = () => { state.runDraft.focusedAutoresearch = focused.checked; };
+    const compute = q("select", { id: "run-compute", "data-focus-key": "run-compute" });
+    compute.append(q("option", { value: "local", text: "Local" }), q("option", { value: "dsi-slurm-native", text: "Native Slurm" }));
+    compute.value = transientFor().computeBackend || live.compute_backend || "local";
+    compute.onchange = () => {
+      delete transientFor().runError;
+      transientFor().computeBackend = compute.value;
+      render({ preserveScroll: true });
+    };
     const hitlMode = q("select", { id: "run-hitl-mode", "data-focus-key": "run-hitl-mode" }); [["full", "No"], ["auto", "Yes"]].forEach(([value, label]) => hitlMode.append(q("option", { value, text: label }))); hitlMode.value = state.runDraft.hitlMode; hitlMode.onchange = () => { state.runDraft.hitlMode = hitlMode.value; };
     const proposalMode = q("select", { id: "run-proposal-mode", "data-focus-key": "run-proposal-mode" }); [["single", "Single"], ["independent_ranked", "Independent ranked"], ["collaborative", "Collaborative"]].forEach(([value, label]) => proposalMode.append(q("option", { value, text: label }))); proposalMode.value = state.runDraft.proposalMode; proposalMode.onchange = () => { state.runDraft.proposalMode = proposalMode.value; render({ preserveScroll: true }); };
     const proposerCount = q("input", { id: "run-proposer-count", type: "number", min: "2", max: "5", step: "1", required: "required", value: state.runDraft.proposerCount, "data-focus-key": "run-proposer-count" }); proposerCount.oninput = () => { state.runDraft.proposerCount = proposerCount.value; proposerCount.setCustomValidity(""); };
@@ -880,9 +957,17 @@
     const github = q("input", { id: "run-github", type: "checkbox", "data-focus-key": "run-github" }); github.checked = state.runDraft.github; github.onchange = () => { state.runDraft.github = github.checked; };
     const style = q("select", { id: "run-style", "data-focus-key": "run-style" }); [["auto", "Automatic"], ["neurips", "NeurIPS"], ["icml", "ICML"], ["acl", "ACL"]].forEach(([value, label]) => style.append(q("option", { value, text: label }))); style.value = state.runDraft.paperStyle; style.onchange = () => { state.runDraft.paperStyle = style.value; };
     const row = (label, control) => q("label", { class: "run-row" }, [q("span", { text: label }), control]);
+    const autoresearchSetup = !constructingBaseline && workflow.value === "autoresearch";
+    const scoring = compute.value === "dsi-slurm-native" && (constructingBaseline || autoresearchSetup)
+      ? scoringFields(live, row) : null;
     const start = () => {
+      const computeOptions = { compute_backend: compute.value };
+      if (scoring) {
+        computeOptions.scorer_resources = scoring.read();
+        if (!computeOptions.scorer_resources) return;
+      }
       if (constructingBaseline) {
-        launchRun({ provider: provider.value, operation: "construct_baseline", workflow: "ordinary", hitl_mode: hitlMode.value, github: github.checked });
+        launchRun({ provider: provider.value, operation: "construct_baseline", workflow: "ordinary", hitl_mode: hitlMode.value, ...computeOptions, github: github.checked });
         return;
       }
       const autoresearch = workflow.value === "autoresearch";
@@ -894,7 +979,7 @@
         return;
       }
       iterations.setCustomValidity("");
-      const payload = { provider: provider.value, operation: "research", workflow: workflow.value, hitl_mode: hitlMode.value, write_paper: paper.checked, paper_style: style.value, github: github.checked };
+      const payload = { provider: provider.value, operation: "research", workflow: workflow.value, hitl_mode: hitlMode.value, ...computeOptions, write_paper: paper.checked, paper_style: style.value, github: github.checked };
       payload.focused_autoresearch = focused.checked;
       if (autoresearch) {
         payload.proposal_mode = proposalMode.value;
@@ -964,7 +1049,6 @@
       }
       launchRun(payload);
     };
-    const autoresearchSetup = !constructingBaseline && workflow.value === "autoresearch";
     const rankedSetup = autoresearchSetup && proposalMode.value === "independent_ranked";
     const collaborativeSetup = autoresearchSetup && proposalMode.value === "collaborative";
     const collaborativePlanningSetup = autoresearchSetup && planningMode.value === "collaborative";
@@ -979,7 +1063,7 @@
       planningMode,
       collaborativePlanningSetup ? q("div", { class: "run-counts" }, [row("Team size", planningParticipantCount), row("Rounds", planningDiscussionRounds)]) : null,
     ]) : null;
-    return q("section", { class: "run-panel" }, [q("div", { class: "run-title" }, [q("h2", { text: title }), icon("×", "Close research setup", () => { state.runPanel = false; render(); })]), canConstructBaseline ? row("Action", operation) : null, row("Model", provider), constructingBaseline ? null : row("Research", workflow), row("Auto", hitlMode), constructingBaseline ? null : q("label", { class: "check-row" }, [focused, q("span", { text: "Focused mode" })]), proposals, planning, autoresearchSetup ? row("Iterations", iterations) : null, autoresearchSetup ? row("Budget", timeLimit) : null, constructingBaseline ? null : q("label", { class: "check-row" }, [paper, q("span", { text: "Write paper" })]), constructingBaseline ? null : row("Style", style), q("label", { class: "check-row" }, [github, q("span", { text: "Publish to GitHub" })]), q("div", { class: "run-actions" }, [icon("▶", title, start, "run-start")])]);
+    return q("section", { class: "run-panel" }, [q("div", { class: "run-title" }, [q("h2", { text: title }), icon("×", "Close research setup", () => { state.runPanel = false; render(); })]), canConstructBaseline ? row("Action", operation) : null, row("Model", provider), row("Compute", compute), scoring?.panel, constructingBaseline ? null : row("Research", workflow), row("Auto", hitlMode), constructingBaseline ? null : q("label", { class: "check-row" }, [focused, q("span", { text: "Focused mode" })]), proposals, planning, autoresearchSetup ? row("Iterations", iterations) : null, autoresearchSetup ? row("Budget", timeLimit) : null, constructingBaseline ? null : q("label", { class: "check-row" }, [paper, q("span", { text: "Write paper" })]), constructingBaseline ? null : row("Style", style), q("label", { class: "check-row" }, [github, q("span", { text: "Publish to GitHub" })]), transientFor().runError ? q("p", { role: "alert", class: "notice", text: transientFor().runError }) : null, q("div", { class: "run-actions" }, [icon("▶", title, start, "run-start")])]);
   }
   function conversation() {
     const shell = q("main", { class: "conversation-shell" }); const thread = q("div", { class: "thread" }); const request = state.snapshot?.inbox?.pending_request; const requestId = String(request?.conversation_record_id || "");
@@ -1204,7 +1288,27 @@
     } catch (error) { if (!operationIsCurrent(operation)) return; transient.notice = error.message; render(); }
   }
   async function cancelTurn() { transientFor().notice = "Cancellation is not available yet."; render(); }
-  async function launchRun(payload) { const operation = workspaceOperation("/run"); const transient = transientFor(operation.key); try { await post(operation.path, payload); if (!operationIsCurrent(operation)) return; state.runPanel = false; transient.notice = ""; await refresh(); } catch (error) { if (!operationIsCurrent(operation)) return; transient.notice = error.message; render(); } }
+  async function launchRun(payload) {
+    const operation = workspaceOperation("/run");
+    const transient = transientFor(operation.key);
+    try {
+      await post(operation.path, payload);
+      delete transient.computeBackend;
+      delete transient.scoring;
+      delete transient.scoringOpen;
+      delete transient.replaceScoring;
+      delete transient.runError;
+      if (!operationIsCurrent(operation)) return;
+      state.runPanel = false;
+      transient.notice = "";
+      await refresh();
+    } catch (error) {
+      if (!operationIsCurrent(operation)) return;
+      transient.runError = error.message;
+      render({ preserveScroll: true });
+      document.querySelector(".run-panel [role=alert]")?.scrollIntoView({ block: "nearest" });
+    }
+  }
   function requestRunStopConfirmation() {
     state.stopConfirmation = {
       ...workspaceOperation("/run/stop"),
@@ -1335,6 +1439,7 @@
   function render(options = {}) {
     captureGraphScroll();
     captureDrawerScroll();
+    const panelScroll = document.querySelector(".run-panel")?.scrollTop;
     const focusedControl = captureFocusedControl();
     const preserveScroll = Boolean(options.preserveScroll);
     const restoreConversation = Boolean(options.restoreConversation);
@@ -1363,6 +1468,8 @@
     } else if (preserveScroll) {
       window.scrollTo({ top: previousY });
     }
+    const panel = document.querySelector(".run-panel");
+    if (panel && panelScroll != null) panel.scrollTop = panelScroll;
     restoreFocusedControl(focusedControl);
     const stopFocus = document.querySelector(".stop-confirmation .stop-confirm-primary");
     if (stopFocus instanceof HTMLElement && !stopFocus.disabled) stopFocus.focus();

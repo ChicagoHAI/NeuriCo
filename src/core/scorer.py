@@ -13,7 +13,9 @@ it writes.
 from pathlib import Path
 from typing import Optional, Dict, Any
 import json
+import math
 import os
+import shlex
 import sys
 import time
 
@@ -55,6 +57,47 @@ def _resolve_python_executable(work_dir: Path) -> str:
             "Rebuild dependencies under neurico-research-env before scoring."
         )
     return sys.executable
+
+
+# dsi-slurm-native: NeuriCo itself runs on a shared controller host, where heavy
+# evaluation is not allowed. eval.py is run inside a Slurm job via `srun`
+# instead (the workspace is on the shared filesystem, so paths are identical).
+DSI_SCORER_SRUN_ARGS_ENV = "NEURICO_DSI_SCORER_SRUN_ARGS"
+DSI_SCORER_QUEUE_WAIT_ENV = "NEURICO_DSI_SCORER_QUEUE_WAIT"
+DEFAULT_DSI_SCORER_SRUN_ARGS = (
+    "--partition=general --gres=gpu:1 --cpus-per-task=8 --mem=32G"
+)
+DEFAULT_DSI_SCORER_QUEUE_WAIT = 7200
+
+
+def _dsi_native_scorer_command(
+    cmd: list, work_dir: Path, timeout: Optional[int]
+) -> tuple[list, Optional[int]]:
+    """Wrap the eval command in `srun` and extend the wall-clock timeout.
+
+    Slurm enforces the evaluation time limit (`--time`); the local timeout
+    additionally allows for queue wait, which can be long on a busy cluster.
+    """
+    extra = shlex.split(
+        os.environ.get(DSI_SCORER_SRUN_ARGS_ENV) or DEFAULT_DSI_SCORER_SRUN_ARGS
+    )
+    srun = [
+        "srun",
+        "--job-name=neurico-scorer",
+        f"--chdir={Path(work_dir).resolve()}",
+        "--kill-on-bad-exit=1",
+        "--quit-on-interrupt",
+        *extra,
+    ]
+    local_timeout = timeout
+    if timeout:
+        srun.append(f"--time={math.ceil(timeout / 60) + 2}")
+        try:
+            queue_wait = int(os.environ.get(DSI_SCORER_QUEUE_WAIT_ENV, DEFAULT_DSI_SCORER_QUEUE_WAIT))
+        except ValueError:
+            queue_wait = DEFAULT_DSI_SCORER_QUEUE_WAIT
+        local_timeout = timeout + max(queue_wait, 0)
+    return srun + list(cmd), local_timeout
 
 
 def run_scorer(
@@ -145,6 +188,15 @@ def run_scorer(
 
     python_executable = python_executable or _resolve_python_executable(work_dir)
     cmd = [python_executable, str(eval_script)]
+    launch_timeout = timeout
+
+    from core.dsi_slurm_remote import is_dsi_slurm_native_backend
+    from core.native_slurm import scoring_service
+
+    service = scoring_service()
+    if service is None and is_dsi_slurm_native_backend(idea):
+        cmd, launch_timeout = _dsi_native_scorer_command(cmd, work_dir, timeout)
+        print("   Compute backend dsi-slurm-native: running eval.py in a Slurm job via srun")
 
     print(f"📊 Running scorer: {' '.join(cmd)}")
     print(f"   Working dir: {work_dir}")
@@ -156,22 +208,28 @@ def run_scorer(
     error: Optional[str] = None
 
     stopped = False
+    launch = None
     try:
         from core.agent_runner import run_prebuilt_cli_agent
 
-        launch = run_prebuilt_cli_agent(
-            command_argv=cmd,
-            prompt="",
-            work_dir=work_dir,
-            log_file=log_path,
-            transcript_file=scoring_dir / "eval_transcript.txt",
-            env=os.environ.copy(),
-            timeout=timeout,
-        )
+        if service:
+            launch = service.score(work_dir, cmd, timeout)
+        else:
+            launch = run_prebuilt_cli_agent(
+                command_argv=cmd,
+                prompt="",
+                work_dir=work_dir,
+                log_file=log_path,
+                transcript_file=scoring_dir / "eval_transcript.txt",
+                env=os.environ.copy(),
+                timeout=launch_timeout,
+            )
         return_code = launch.get("return_code")
         stopped = bool(launch.get("stopped"))
         if stopped:
             error = "scorer stopped by the user"
+        elif service and launch.get("error"):
+            error = launch["error"]
         elif launch.get("timed_out"):
             error = f"scorer timed out after {timeout}s"
             print(f"⏱️  {error}")
@@ -184,27 +242,36 @@ def run_scorer(
     elapsed = time.time() - start_time
 
     results: Optional[Dict[str, Any]] = None
-    if not results_path.exists():
+    results_err = None
+    if service and (launch is None or stopped):
+        # Only a verified terminal attempt may publish output from a batch job.
+        pass
+    elif service and launch.get("results_unverified"):
+        results_err = "Could not verify results.json belongs to the final Slurm execution"
+    elif not results_path.exists():
         results_err = f"{RESULTS_FILE_NAME} was not produced"
-        error = f"{error}; {results_err}" if error else results_err
     else:
         try:
             parsed_results = json.loads(results_path.read_text(encoding='utf-8'))
         except UnicodeDecodeError as e:
-            read_err = f"results.json is not valid UTF-8: {e}"
-            error = f"{error}; {read_err}" if error else read_err
+            results_err = f"results.json is not valid UTF-8: {e}"
         except OSError as e:
-            read_err = f"results.json could not be read: {e}"
-            error = f"{error}; {read_err}" if error else read_err
+            results_err = f"results.json could not be read: {e}"
         except json.JSONDecodeError as e:
-            json_err = f"results.json is not valid JSON: {e}"
-            error = f"{error}; {json_err}" if error else json_err
+            results_err = f"results.json is not valid JSON: {e}"
         else:
             if isinstance(parsed_results, dict):
                 results = parsed_results
             else:
-                json_err = "results.json must contain a JSON object"
-                error = f"{error}; {json_err}" if error else json_err
+                results_err = "results.json must contain a JSON object"
+
+    failure_detail = None
+    if results_err:
+        if service:
+            # Reader exceptions can contain private worktree paths or file content.
+            reason = results_err.partition(":")[0]
+            failure_detail = f"{error}; {reason}" if error else reason
+        error = f"{error}; {results_err}" if error else results_err
 
     success = return_code == 0 and results is not None and error is None
 
@@ -225,6 +292,7 @@ def run_scorer(
         'elapsed_time': elapsed,
         'error': error,
         'stopped': stopped,
+        **({"failure_detail": failure_detail} if failure_detail else {}),
     }
 
 

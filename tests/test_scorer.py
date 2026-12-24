@@ -1,5 +1,6 @@
 """Regression tests for scorer result-file validation."""
 
+from contextlib import nullcontext
 import sys
 from pathlib import Path
 
@@ -7,11 +8,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from core import agent_runner  # noqa: E402
+from core import agent_runner, hitl_scoring_workspace  # noqa: E402
 from core.scorer import load_scoring_results, run_scorer  # noqa: E402
 
 
-def _run_scorer_with_output(tmp_path, monkeypatch, write_output):
+def _run_scorer_with_output(tmp_path, monkeypatch, write_output, **launch):
     scoring_dir = tmp_path / "scoring"
     scoring_dir.mkdir(exist_ok=True)
     (scoring_dir / "eval.py").write_text("# mocked by the test\n", encoding="utf-8")
@@ -19,7 +20,7 @@ def _run_scorer_with_output(tmp_path, monkeypatch, write_output):
 
     def fake_run_prebuilt_cli_agent(**_kwargs):
         write_output(results_path)
-        return {"return_code": 0, "stopped": False, "timed_out": False}
+        return {"return_code": 0, "stopped": False, "timed_out": False, **launch}
 
     monkeypatch.setattr(
         agent_runner,
@@ -27,6 +28,42 @@ def _run_scorer_with_output(tmp_path, monkeypatch, write_output):
         fake_run_prebuilt_cli_agent,
     )
     return run_scorer(tmp_path, timeout=10, idea={"idea": {}})
+
+
+@pytest.mark.parametrize(("launch", "payload", "error"), [
+    ({}, b'{"score": 1}', None),
+    ({"return_code": 7}, b'{"score": 1}', "eval.py exited with non-zero code 7"),
+    ({"return_code": 7}, None, "eval.py exited with non-zero code 7; results.json was not produced"),
+    ({"return_code": None, "timed_out": True}, b'{"score": 1}', "scorer timed out after 10s"),
+    ({"return_code": None, "stopped": True}, b'{"score": 1}', "scorer stopped by the user"),
+])
+def test_local_scorer_result_contract(tmp_path, monkeypatch, launch, payload, error):
+    def write_output(path):
+        if payload is not None:
+            path.write_bytes(payload)
+
+    result = _run_scorer_with_output(tmp_path, monkeypatch, write_output, **launch)
+    assert result.pop("elapsed_time") >= 0
+    assert result == {
+        "success": error is None,
+        "return_code": launch.get("return_code", 0),
+        "results": {"score": 1} if payload else None,
+        "results_path": str(tmp_path / "scoring/results.json"),
+        "log_path": str(tmp_path / "scoring/eval_log.txt"),
+        "error": error,
+        "stopped": launch.get("stopped", False),
+    }
+
+
+def test_local_isolated_missing_results_message(tmp_path, monkeypatch):
+    monkeypatch.setattr(hitl_scoring_workspace, "isolated_scoring_workspace",
+                        lambda **kwargs: nullcontext((tmp_path, "manifest")))
+    with pytest.raises(hitl_scoring_workspace.HitlScoringWorkspaceError) as exc:
+        hitl_scoring_workspace.run_isolated_scorer(
+            work_dir=tmp_path, source_sha="a" * 40, sealed_dir=None,
+            scorer=lambda cwd: _run_scorer_with_output(cwd, monkeypatch, lambda path: None),
+        )
+    assert str(exc.value) == "Runtime scorer returned no structured results."
 
 
 def test_run_scorer_returns_structured_failure_for_results_directory(

@@ -1,15 +1,13 @@
-# HITL AutoResearch Design and Workflow
+<a id="hitl-autoresearch-design-and-workflow"></a>
 
-This document describes the design and workflow of NeuriCo's human-in-the-loop
-(HITL) AutoResearch system: how the human, manager, workers, and runtime divide
-responsibility, how research decisions move through the system, and how the
-workflow preserves its state across feedback, worker exits, and process
-restarts.
+# Managed AutoResearch
 
-HITL AutoResearch is a separate execution path from ordinary AutoResearch. It
-reuses NeuriCo's research agents, scoring contract, and Git checkpoints, but
-adds a durable interactive manager, explicit human decision points, a retained
-research frontier, and runtime-mediated recovery.
+Use managed AutoResearch for new iterative research projects. The manager
+coordinates workers, evaluates proposals, and tracks scored checkpoints.
+Choose **Auto → Yes** (default) for autonomous research or **Auto → No** for
+human review at key decisions (Full HITL). Both use the same workflow and
+recovery. Enable **Focused mode** at workspace creation to keep experiments
+within the selected research direction.
 
 ## Start HITL AutoResearch
 
@@ -21,20 +19,173 @@ human requests, frontier, and workspace run state.
 | Web | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` |
 | Terminal | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` |
 
-Opening an interface does not start research automatically. In the web
-interface, open **Start AutoResearch**, choose the run settings, and click the
-start button. In the terminal interface, enter `/run` and answer the prompts.
-NeuriCo automatically detects whether the workspace needs a fresh HITL run or
-should continue its existing frontier.
+Open **Start research** in the browser or enter `/run` in the terminal.
+Select **AutoResearch** under **Research**, choose the **Auto** setting,
+and review the remaining options before starting. To continue, reopen the
+same idea and follow the same steps. NeuriCo detects the saved research
+frontier automatically.
 
 Proposal generation defaults to **Single**. For a broader proposal search,
 choose **Independent ranked** and set 2–5 proposers and 2–9 reviewers. Panel
-counts appear only for that mode. The interface reports progress from the
+counts appear only for that mode. Choose **Collaborative** for a team discussion. The interface reports progress from the
 persisted proposal round, so the same stage and completed-task count remain
 visible after an interruption.
 
 The Docker commands run both the manager and research workers in the container.
 The local commands run both through the local `uv` environment.
+
+## Native Slurm
+
+Run the local `uv` interface on a host that can submit Slurm jobs. At DSI, follow
+the [session node guidance](https://cluster-policy.ds.uchicago.edu/using-the-cluster/login-nodes/).
+Keep NeuriCo, the workspace, its parent directory and the research Python
+environment on shared storage visible at the same paths on compute nodes.
+Check your account, partition, file permissions, locking and Python environment
+with a small batch job before running a long experiment.
+
+If compute nodes cannot access your home directory, put the caches and
+Python installation on shared storage. Replace `/net/<path>` with your
+shared directory before running `uv sync`.
+
+```bash
+export UV_CACHE_DIR="/net/<path>/uv/cache"
+export UV_PYTHON_INSTALL_DIR="/net/<path>/uv/python"
+export HF_HOME="/net/<path>/hf_cache"
+```
+
+Select **Compute → Native Slurm** in the web interface or enter
+`dsi-slurm-native` at the terminal `/run` compute prompt. Local is the initial
+default. The workspace remembers native selection on restart. Resolve pending
+work before switching backends. Both Auto and Full use the same mechanism for
+Ordinary research, AutoResearch and baseline construction.
+
+NeuriCo requires `sbatch`, `scontrol`, `squeue`, `sacct` and `scancel` on the
+controller. Jobs must support held submission, release and accounting. There
+is no SSH transfer or local fallback. Worker scripts select resources with
+`#SBATCH`. Managed scoring runs in its own batch job from the private scorer
+worktree.
+
+### Scoring resources
+
+AutoResearch and baseline construction use a private scorer in Auto and Full
+HITL, including focused mode. Ordinary research skips scorer setup in both
+interfaces and leaves saved settings unchanged.
+
+In the browser, selecting **Native Slurm** opens **Scoring resources**.
+In terminal `/run`, select `dsi-slurm-native` and press Enter at each prompt
+to keep the displayed value. Use `-` to clear an optional terminal setting
+or `/cancel` to leave setup. These choices apply to the sealed scorer only.
+
+| Setting | First interactive launch | How to choose |
+| --- | --- | --- |
+| Partition | `general` | Enter a partition available to your account. |
+| GPU count | 1 | Enter 0 for CPU-only scoring. |
+| GPU type | Any | Leave blank for any GPU, or enter a site type such as `a100`. Two of that type request `--gres=gpu:a100:2`. |
+| CPUs | 8 | CPUs per task. |
+| Host memory | `32G` | Positive whole number with K, M, G or T. |
+| Time per job | `01:00:00` | Use HH:MM:SS or D-HH:MM:SS. Queue time counts toward the overall AutoResearch budget. |
+| Advanced options | Empty | Account, QoS, constraint and excluded nodes are optional. |
+
+The runtime saves the accepted settings in `.neurico/hitl/control/scorer_resources.json`
+after checking access to Slurm. Continuing a workspace shows its previous
+values, including after a switch to local compute. Changing settings affects
+new scoring submissions. Cached scores remain valid and workers cannot change
+the active selection through their tools.
+
+For scripted managed AutoResearch launches, pass `--scorer-resources FILE` with a JSON
+object. For example, save the following CPU-only configuration as `cpu.json`.
+
+```json
+{"partition":"general","gpu_count":0,"cpus":4,"memory":"8G","time":"00:20:00"}
+```
+
+```bash
+uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli --auto \
+  --compute-backend dsi-slurm-native --scorer-resources cpu.json
+```
+
+Optional JSON keys are `gpu_type`, `account`, `qos`, `constraint` and `exclude`.
+An explicit selection overrides saved settings. Direct scored launches without either
+use the earlier `NEURICO_DSI_SCORER_ARGS` fallback and its ten-minute limit
+when no other timeout is set. Users migrating from that variable should enter
+their settings in the interface once. The runtime passes a limited environment
+to jobs. Configure dependencies explicitly in the shared environment.
+
+### Experiment jobs
+
+During authorized execution, `hitl-slurm list` returns all active experiments
+in the `active` array. `hitl-slurm list --all` also returns every inactive
+experiment from this run in `inactive`, newest submissions first. After a
+worker replacement, use `--all` to check for jobs that finished during the
+handoff. Both views exclude private scoring jobs and earlier launches.
+Workers use `hitl-slurm submit SCRIPT`, then
+`hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
+Replace deprecated `#SLURM` directives with `#SBATCH`. Omit `--wait` and
+`-W`, including combinations such as `-QW`. These options
+would prevent the submission client from returning before the runtime can
+release the held job. The helper rejects them before submission.
+If a submit reply is lost or truncated, retry the same script with the
+printed `--key` so the runtime can find the original submission. A replacement
+worker can reuse that key during the same run. Use the original script path.
+Once registered, a retry retrieves the original submission even if the file
+has changed or been deleted. A fresh submission always validates the file.
+If the scheduler client was interrupted, the runtime checks for a held job
+before reporting a failed submission. If the release reply was lost but
+accounting confirms execution, the helper returns the verified job outcome.
+
+When some array tasks fail and others are cancelled, the job reports a
+failure. Use status or wait to inspect the individual outcomes.
+For cancelled arrays, `cancel`, `status` and `wait` include per-task
+`outcomes` so a replacement worker can identify completed tasks.
+When the controller confirms cancellation but accounting omits the task
+or still describes a previous execution, the cancelled task's exit code
+is empty. Verify any existing outputs before reuse.
+Status and wait check only the requested experiment. If verification fails
+for one job, both list views include an `error` on that entry alongside its
+last known state. Other jobs still update. A failed shared queue query
+returns a command error. Phase completion requires a fresh check of all
+experiments and remains blocked by any active or unverifiable job.
+The helper returns a private log directory. Each submission has a `job.json`
+and separate output and error files under `.neurico/runs/<launch>/slurm/<submission>/`.
+Keep scientific outputs in the normal workspace locations.
+
+When a provider exits on a POSIX host, NeuriCo checks that its local process
+group is empty. This check cannot detect a process that detached from the group.
+The same cleanup runs if tracking, prompt delivery or logging fails after launch.
+If a managed worker closes its input before receiving the full prompt, the
+runtime treats that as a provider failure after confirming cleanup. The usual
+replacement rules and three-consecutive-failure limit apply.
+
+A replacement in the same run can monitor or cancel existing allocations,
+even if the previous worker exited during a local `hitl-slurm wait`. The
+runtime blocks phase finish while any experiment is active or unverified.
+Abandoning an attempt, Stop and budget expiry cancel managed jobs.
+If cleanup fails for one job, NeuriCo still cancels and verifies the other
+jobs it can identify. It reports unresolved jobs together and blocks recovery
+until cleanup succeeds. If the queue is unavailable, NeuriCo cannot verify
+ownership or termination and leaves outstanding records pending.
+
+If NeuriCo cannot confirm local cleanup, it blocks replacement and records
+the host and process group in `.neurico/hitl/control/local-cleanup-<pgid>.json`.
+Check the reported group on that host and retry there after it exits. NeuriCo
+checks the group again before recovery and never signals a group from a saved
+record.
+
+After a controller interruption, launch the same workspace again. NeuriCo
+cancels verified outstanding jobs before existing HITL recovery. A warning
+about cancelled experiments survives repeated restarts until a managed worker
+receives it and exits successfully, including after an allowed switch to local
+compute. Check partial outputs before reuse.
+NeuriCo does not adopt prior allocations. When submission was interrupted before a job ID
+was saved, NeuriCo checks the queue up to three times, three seconds apart.
+If all three checks succeed and find no matching job, the registry marks
+the submission `ABANDONED`. A matching held job is cancelled.
+If cleanup cannot be confirmed, check the
+reported job ID or `neurico-<submission>` tag with the same cluster account,
+restore scheduler access and retry. NeuriCo never cancels untracked jobs by
+directory alone. Direct shell submissions bypass tracking.
+
+See the [implementation plan and cluster checks](HITL_NATIVE_SLURM_DESIGN.md).
 
 ## Design Goals
 
@@ -254,6 +405,7 @@ validates them again when called.
 | `hitl-report-idea` | Record material autonomous evidence or a decision | No |
 | `hitl-raise-idea` | Request manager or human resolution before continuing | Yes |
 | `hitl-finish-phase` | Submit a completed plan, execution, or review phase | Yes |
+| `hitl-slurm` | List, submit, inspect, wait for or cancel experiments during authorized native execution | Only wait polls until completion |
 | `hitl-submit-proposal` | Submit one AutoResearch proposal for admission | Yes |
 | `hitl-view-ideas` | Read finalized HITL ideas and their premises | No |
 | `view_current_frontier` | Read the selected frontier context during proposal generation | No |

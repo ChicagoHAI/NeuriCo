@@ -176,6 +176,7 @@ def _with_hitl_workspace_run_ownership(method):
     def owned_run(self, *args, **kwargs):
         arguments = method_signature.bind(self, *args, **kwargs)
         arguments.apply_defaults()
+        resources = arguments.arguments["scorer_resources"]
         hitl_interface = (
             arguments.arguments["hitl_research"]
             or arguments.arguments["hitl_autoresearch"]
@@ -183,7 +184,15 @@ def _with_hitl_workspace_run_ownership(method):
             or arguments.arguments["hitl_construct_baseline"]
         )
         if not hitl_interface:
+            if resources is not None:
+                raise ValueError("Scoring resources require managed HITL with native Slurm.")
             return method(self, *args, **kwargs)
+        if resources is not None:
+            if arguments.arguments["hitl_research"]:
+                raise ValueError("Ordinary research does not use scoring resources.")
+            from core.slurm_resources import ScorerResources
+
+            resources = ScorerResources.parse(resources).to_dict()
 
         idea_id = str(arguments.arguments["idea_id"])
         expected_work_dir = self._hitl_workspace_for_run_ownership(
@@ -212,12 +221,19 @@ def _with_hitl_workspace_run_ownership(method):
         )
         hitl_mode = normalize_hitl_mode(arguments.arguments["hitl_mode"])
         baseline_construction = bool(arguments.arguments["hitl_construct_baseline"])
+        operation = "construct_baseline" if baseline_construction else "research"
         workflow = (
             "ordinary"
             if arguments.arguments["hitl_research"] or baseline_construction
             else "autoresearch"
         )
-        from core.hitl_run_control import active_hitl_run_stop_control
+        from core.hitl_run_control import (
+            HitlRunStopControl,
+            LocalCleanupPending,
+            activate_hitl_run_stop_control,
+            active_hitl_run_stop_control,
+            require_local_cleanup,
+        )
 
         owns_control = active_hitl_run_stop_control() is None
         with ExitStack() as stack:
@@ -228,18 +244,33 @@ def _with_hitl_workspace_run_ownership(method):
                     "idea_id": idea_id,
                     "interface": str(hitl_interface),
                     "mode": mode,
-                    "operation": (
-                        "construct_baseline" if baseline_construction else "research"
-                    ),
+                    "operation": operation,
                     "workflow": workflow,
                     "hitl_mode": hitl_mode.value,
                     "provider": str(arguments.arguments["provider"]),
+                    "compute_backend": arguments.arguments["compute_backend"],
+                    "scorer_resources": resources,
                 },
                 install_control=not bool(arguments.arguments["hitl_research"]),
             )
+            from core.native_slurm import NATIVE, managed_backend, managed_compute
             from core.pipeline_orchestrator import PipelineState
+            from core.slurm_resources import uses_runtime_scorer
 
             PipelineState.require_compatible_workflow(work_dir, workflow)
+            backend = managed_backend(work_dir, arguments.arguments["compute_backend"])
+            arguments.arguments["compute_backend"] = backend
+            launch_id = control.request_id if control else uuid4().hex
+            # Direct Ordinary runs may inherit native Slurm from the workspace.
+            # A scheduler failure must be able to wake a blocked worker.
+            if backend == NATIVE and control is None:
+                control = HitlRunStopControl(work_dir, launch_id)
+                stack.enter_context(activate_hitl_run_stop_control(control))
+            service = stack.enter_context(managed_compute(
+                work_dir, launch_id, backend,
+                scorer_resources=resources,
+                scoring_enabled=uses_runtime_scorer(workflow, operation),
+            ))
             if baseline_construction:
                 from core.hitl_autoresearch import (
                     managed_baseline_construction_eligibility,
@@ -258,14 +289,23 @@ def _with_hitl_workspace_run_ownership(method):
             caught_stop = None
             try:
                 result = method(*arguments.args, **arguments.kwargs)
+            except LocalCleanupPending as error:
+                # The detached launcher treats a cooperative stop as safe for
+                # rollback. Never signal that if verification or recording failed.
+                caught_stop = error
+                raise RuntimeError(str(error)) from error
             except HitlRunStopRequested as stop:
                 caught_stop = stop
             finally:
                 # Stop owned manager writers before recovery and lease release,
                 # even when startup or final status publication raises.
                 host_scope.close()
+                if service:
+                    service.close()
+                require_local_cleanup(work_dir)
                 stopped = (
                     owns_control
+                    and not isinstance(caught_stop, LocalCleanupPending)
                     and control is not None
                     and control.requested()
                     and workflow == "autoresearch"
@@ -449,7 +489,7 @@ class ResearchRunner:
         bootstrap_autoresearch_baseline: bool = False,
         hitl_bootstrap_autoresearch_baseline: bool = False,
         proposer_timeout: int = 900,
-        compute_backend: str = "local",
+        compute_backend: Optional[str] = None,
         hitl_research: Optional[str] = None,
         hitl_autoresearch: Optional[str] = None,
         hitl_continue_autoresearch: Optional[str] = None,
@@ -465,6 +505,7 @@ class ResearchRunner:
         time_limit_seconds: Optional[int] = None,
         workspace_mode: Optional[str] = None,
         _hitl_host_scope: Optional[ExitStack] = None,
+        scorer_resources: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Execute research for a given idea.
@@ -1934,11 +1975,12 @@ https://github.com/ChicagoHAI/neurico
             work_dir: Working directory for research
         """
         skills_src = self.project_root / "templates" / "skills"
-        compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm"}
+        compute_skill_names = {"modal-training", "modal-vllm", "dsi-slurm", "dsi-slurm-native"}
         backend_skill_names = {
             "local": set(),
             "modal": {"modal-training", "modal-vllm"},
             "dsi-slurm": {"dsi-slurm"},
+            "dsi-slurm-native": {"dsi-slurm-native"},
         }
         selected_compute_skills = backend_skill_names[compute_backend]
         workspace_mode = read_workspace_mode(work_dir)
@@ -1965,6 +2007,11 @@ https://github.com/ChicagoHAI/neurico
                         remove_managed_skill(dst_skill_dir)
                         continue
 
+                    if skill_dir.name == "dsi-slurm-native":
+                        from core.native_slurm import service_for
+
+                        if service_for(work_dir):
+                            skill_dir = skills_src.parent / "hitl" / "dsi-slurm-native"
                     if install_managed_skill(skill_dir, dst_skill_dir, render):
                         copied += 1
                     else:
@@ -2080,6 +2127,9 @@ https://github.com/ChicagoHAI/neurico
             autoresearch: Preserve the scored checkpoint during publication
                 and keep dataset links out of the workspace README.
         """
+        from core.native_slurm import cleanup
+
+        cleanup(work_dir)
         publication: Optional[Dict[str, Any]] = None
 
         # Ordinary runs include the dataset link in their final GitHub commit.
@@ -2312,9 +2362,13 @@ def main():
         "Applies to every agent stage; default: the provider CLI's own default.",
     )
     parser.add_argument(
+        "--scorer-resources", type=Path, metavar="FILE",
+        help="JSON resource settings for managed native Slurm AutoResearch scoring jobs",
+    )
+    parser.add_argument(
         "--compute-backend",
-        default="local",
-        choices=["local", "dsi-slurm", "modal"],
+        default=None,
+        choices=["local", "dsi-slurm", "dsi-slurm-native", "modal"],
         help="Compute backend for experiment/comment execution (default: local)",
     )
     parser.add_argument(
@@ -2578,6 +2632,19 @@ def main():
     ]
     if len(autoresearch_modes) > 1:
         parser.error("Choose at most one AutoResearch entry mode: " + ", ".join(autoresearch_modes))
+    scorer_resources = None
+    if args.scorer_resources is not None:
+        import json
+        from core.slurm_resources import ScorerResources
+
+        if (args.comment_mode or args.compute_backend not in (None, "dsi-slurm-native")
+                or args.hitl_research or not (args.hitl_autoresearch or args.hitl_continue_autoresearch)):
+            parser.error("--scorer-resources requires managed AutoResearch with native Slurm.")
+        try:
+            data = json.loads(args.scorer_resources.read_text(encoding="utf-8"))
+            scorer_resources = ScorerResources.parse(data).to_dict()
+        except (ValueError, OSError) as exc:
+            parser.error(f"Invalid --scorer-resources file: {exc}")
     if args.focused_autoresearch and not (
         args.hitl_research or args.hitl_autoresearch
     ):
@@ -2663,6 +2730,7 @@ def main():
             hitl_bootstrap_autoresearch_baseline=args.hitl_bootstrap_autoresearch_baseline,
             proposer_timeout=args.proposer_timeout,
             compute_backend=args.compute_backend,
+            scorer_resources=scorer_resources,
             hitl_research=args.hitl_research,
             hitl_autoresearch=args.hitl_autoresearch,
             hitl_continue_autoresearch=args.hitl_continue_autoresearch,

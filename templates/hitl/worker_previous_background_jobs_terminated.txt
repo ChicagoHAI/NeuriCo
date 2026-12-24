@@ -1,5 +1,6 @@
-The previous worker left behind background jobs when it ended its session,
-which is considered illegal and dangerous. Therefore, all background jobs it
-left behind have been terminated, and it is illegal for you to rely on those
-jobs as well. You must continue working independently based on the current
-workspace and finish all tasks required of you.
+The previous worker left behind background jobs when it ended its session.
+Runtime confirmed that its local processes have stopped. Inspect partial
+outputs before relying on them. Resume any held request first.
+Managed Slurm jobs can still be running. When authorized to execute, use
+hitl-slurm list for active jobs and hitl-slurm list --all to check for
+experiments that finished during handoff before starting more work.

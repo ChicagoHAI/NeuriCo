@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import urllib.error
@@ -39,6 +40,9 @@ def command_error(command_name: str, problem: str, example: str) -> int:
 
 
 def runtime_error(command_name: str, problem: str) -> int:
+    if problem.startswith("HITL_RUN_STOPPED"):
+        print(problem)
+        return 2
     if problem.startswith("HITL_ERROR"):
         first_line, _, rest = problem.partition("\n")
         print(first_line)
@@ -97,6 +101,9 @@ def post_to_runtime(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         },
         method="POST",
     )
+    invocation = os.environ.get("NEURICO_SLURM_OWNER")
+    if invocation and endpoint in {"/phase/finish", "/worker/resume"}:
+        request.add_header("X-NeuriCo-Invocation", invocation)
     # Read-only helpers must fail promptly if a stale runtime endpoint is left
     # behind. Commands that deliberately wait for manager/human resolution keep
     # their blocking protocol and therefore have no client-side deadline.
@@ -105,14 +112,17 @@ def post_to_runtime(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as error:
+            raise HitlToolClientError(str(error)) from error
         try:
             parsed = json.loads(body)
             message = parsed.get("error", body) if isinstance(parsed, dict) else body
         except json.JSONDecodeError:
             message = body
         raise HitlToolClientError(str(message)) from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException, UnicodeDecodeError) as exc:
         raise HitlToolClientError(str(exc)) from exc
     try:
         parsed = json.loads(body)

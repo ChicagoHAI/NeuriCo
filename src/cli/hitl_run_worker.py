@@ -74,7 +74,8 @@ def _claim_request(path: Path) -> Path:
 
 def _load_request(path: Path) -> Dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or value.get("version") not in {1, 2, 3, 4, 5, 6, 7}:
+    version = value.get("version") if isinstance(value, dict) else None
+    if type(version) is not int or not 1 <= version <= 9:
         raise ValueError("Unsupported HITL launch request.")
     required = (
         "request_id",
@@ -93,23 +94,23 @@ def _load_request(path: Path) -> Dict[str, Any]:
         raise ValueError("HITL launch request has an unsupported mode.")
     if value["interface"] not in {"web", "cli"}:
         raise ValueError("HITL launch request has an unsupported source interface.")
-    if value["version"] == 2 and not str(value.get("hitl_mode", "")).strip():
+    if version == 2 and not str(value.get("hitl_mode", "")).strip():
         raise ValueError("HITL launch request is missing its HITL mode.")
-    if value["version"] in {3, 4, 5, 6, 7} and not str(value.get("workflow", "")).strip():
+    if version >= 3 and not str(value.get("workflow", "")).strip():
         raise ValueError("HITL launch request is missing its research workflow.")
-    if value["version"] in {4, 5, 6, 7} and not str(value.get("operation", "")).strip():
+    if version >= 4 and not str(value.get("operation", "")).strip():
         raise ValueError("HITL launch request is missing its operation.")
-    if value["version"] in {5, 6, 7} and not str(value.get("proposal_mode", "")).strip():
+    if version >= 5 and not str(value.get("proposal_mode", "")).strip():
         raise ValueError("HITL launch request is missing its proposal mode.")
     requested_proposal_mode = str(value.get("proposal_mode", "")).strip().lower()
-    if value["version"] == 6 and requested_proposal_mode != COLLABORATIVE_PROPOSAL_MODE:
+    if version == 6 and requested_proposal_mode != COLLABORATIVE_PROPOSAL_MODE:
         raise ValueError("HITL launch request version 6 requires collaborative mode.")
     if requested_proposal_mode == COLLABORATIVE_PROPOSAL_MODE:
         if value.get("participant_count") is None or value.get("discussion_rounds") is None:
             raise ValueError("Collaborative launch request is missing its discussion counts.")
-        if value["version"] not in {6, 7}:
+        if version < 6:
             raise ValueError(
-                "Collaborative proposal mode requires launch request version 6 or 7."
+                "Collaborative proposal mode requires launch request version 6 or later."
             )
     requested_planning_mode = str(value.get("planning_mode", "")).strip().lower()
     planning_fields_present = any(
@@ -120,9 +121,9 @@ def _load_request(path: Path) -> Dict[str, Any]:
             "planning_discussion_rounds",
         )
     )
-    if value["version"] == 7:
+    if version == 7 or (version >= 8 and planning_fields_present):
         if requested_planning_mode != COLLABORATIVE_PLANNING_MODE:
-            raise ValueError("HITL launch request version 7 requires collaborative planning.")
+            raise ValueError("HITL launch request requires collaborative planning when planning fields are supplied.")
         if (
             value.get("planning_participant_count") is None
             or value.get("planning_discussion_rounds") is None
@@ -131,7 +132,7 @@ def _load_request(path: Path) -> Dict[str, Any]:
                 "Collaborative planning launch request is missing its discussion counts."
             )
     elif planning_fields_present:
-        raise ValueError("Planning fields require launch request version 7.")
+        raise ValueError("Planning fields require launch request version 7 or later.")
     value["workflow"] = str(value.get("workflow", "autoresearch")).strip().lower()
     if value["workflow"] not in {"ordinary", "autoresearch"}:
         raise ValueError("HITL launch request has an unsupported research workflow.")
@@ -154,6 +155,25 @@ def _load_request(path: Path) -> Dict[str, Any]:
         and value["time_limit_seconds"] is not None
     ):
         raise ValueError("A run time limit is supported only for managed AutoResearch.")
+    from core.compute_backend import normalize_compute_backend
+
+    if version == 9:
+        from core.native_slurm import NATIVE
+        from core.slurm_resources import ScorerResources, uses_runtime_scorer
+
+        if value.get("compute_backend") != NATIVE:
+            raise ValueError("Launch request version 9 requires native Slurm.")
+        if uses_runtime_scorer(value["workflow"], value["operation"]):
+            value["scorer_resources"] = ScorerResources.parse(value.get("scorer_resources")).to_dict()
+        else:
+            # Older launchers included unused settings for Ordinary research.
+            value.pop("scorer_resources", None)
+    elif "scorer_resources" in value:
+        raise ValueError("Scoring resources require launch request version 9.")
+    if version == 8 and not value.get("compute_backend"):
+        raise ValueError("Missing compute backend for launch request version 8.")
+    if "compute_backend" in value:
+        value["compute_backend"] = normalize_compute_backend(value["compute_backend"])
     value["hitl_mode"] = normalize_hitl_mode(value.get("hitl_mode")).value
     proposal_mode_config = require_managed_autoresearch_proposal_mode(
         normalize_proposal_mode_config(
@@ -234,7 +254,11 @@ def _finalize_stopped_run(
     """Acknowledge a stop only after established recovery finishes."""
     stop_reason = "user_requested"
     try:
+        from core.native_slurm import NativeSlurm
+
+        # Preserve the original reason even if cleanup blocks finalization.
         stop_reason = control.stop_reason()
+        NativeSlurm(work_dir, control.request_id).recover()
         if request.get("workflow") == "ordinary":
             from core.pipeline_orchestrator import ResearchPipelineOrchestrator
 
@@ -268,6 +292,7 @@ def _finalize_stopped_run(
             "operation": request.get("operation", "research"),
             "workflow": request.get("workflow", "autoresearch"),
             "hitl_mode": request.get("hitl_mode", "full"),
+            "compute_backend": request.get("compute_backend"),
             "provider": request.get("provider", ""),
             **(
                 {"focused_autoresearch": request.get("focused_autoresearch", False)}
@@ -304,6 +329,7 @@ def _finalize_stopped_run(
                 "operation": request.get("operation", "research"),
                 "workflow": request.get("workflow", "autoresearch"),
                 "hitl_mode": request.get("hitl_mode", "full"),
+                "compute_backend": request.get("compute_backend"),
                 "provider": request.get("provider", ""),
                 **(
                     {"focused_autoresearch": request.get("focused_autoresearch", False)}
@@ -380,7 +406,9 @@ def main() -> int:
                     "operation": request.get("operation", "research"),
                     "workflow": request["workflow"],
                     "hitl_mode": hitl_mode,
+                    "compute_backend": request.get("compute_backend"),
                     "interface": request["interface"],
+                    "scorer_resources": request.get("scorer_resources"),
                     **(
                         {"focused_autoresearch": request["focused_autoresearch"]}
                         if request.get("operation", "research") == "research"
@@ -404,6 +432,7 @@ def main() -> int:
                 "operation": request.get("operation", "research"),
                 "workflow": request["workflow"],
                 "hitl_mode": hitl_mode,
+                "compute_backend": request.get("compute_backend"),
                 "provider": request["provider"],
                 **(
                     {"focused_autoresearch": request["focused_autoresearch"]}
@@ -426,6 +455,8 @@ def main() -> int:
                 # process inherits the credential-free environment below.
                 remove_github_credentials(os.environ)
                 run_args = {
+                    "scorer_resources": request.get("scorer_resources"),
+                    "compute_backend": request.get("compute_backend"),
                     "provider": str(request["provider"]),
                     "write_paper": bool(request.get("write_paper", False)),
                     "paper_style": request.get("paper_style") or None,
@@ -473,6 +504,7 @@ def main() -> int:
             "operation": request.get("operation", "research"),
             "workflow": request["workflow"],
             "hitl_mode": hitl_mode,
+            "compute_backend": request.get("compute_backend"),
             "provider": request["provider"],
             **(
                 {"focused_autoresearch": request["focused_autoresearch"]}
@@ -519,6 +551,7 @@ def main() -> int:
                     "operation": request.get("operation", "research"),
                     "workflow": request.get("workflow", "autoresearch"),
                     "hitl_mode": request.get("hitl_mode", "full"),
+                    "compute_backend": request.get("compute_backend"),
                     "provider": request.get("provider", ""),
                     **(
                         {"focused_autoresearch": request.get("focused_autoresearch", False)}

@@ -347,3 +347,206 @@ def test_proposal_feedback_replacement_receives_background_job_notice(tmp_path):
     assert replacement["replacement"] is True
     assert replacement["prompt_block"].startswith(TERMINATED_BACKGROUND_JOB_NOTICE)
     assert replacement["prompt_block"].endswith("Create the replacement proposal.")
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("proposing", [True, False])
+def test_confirmed_local_cleanup_allows_continuation_without_prior_review(
+    tmp_path, mode, proposing,
+):
+    runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+    runtime.register_worker_prompt("Inspect the existing work.")
+    result = {**_launch_result(failed=True, return_code=1), "background_processes_terminated": True}
+    if proposing:
+        response = runtime.proposal_submit_result_after_worker_exit(result, worker_name="proposer")
+    else:
+        response = runtime.handle_worker_exit_after_finish(result, phase="execute", worker_name="runner")
+    assert response["replacement"]
+    assert not response.get("approved")
+    assert "local processes have stopped" in response["prompt_block"]
+    assert response["prompt_block"].endswith("Inspect the existing work.")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group verification")
+@pytest.mark.parametrize("outcome", ["empty", "term", "kill", "survived", "permission"])
+def test_lingering_group_requires_confirmed_exit(monkeypatch, outcome):
+    import signal
+    from unittest.mock import Mock
+
+    signals = []
+
+    def killpg(pgid, sig):
+        assert pgid == 123
+        if outcome == "permission":
+            raise PermissionError("cannot check group")
+        if sig:
+            signals.append(sig)
+        elif (outcome == "empty" or (outcome == "term" and signals)
+              or (outcome == "kill" and signal.SIGKILL in signals)):
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(agent_runner.os, "killpg", killpg)
+    monkeypatch.setattr(agent_runner, "time", Mock(monotonic=Mock(side_effect=range(0, 20, 3))))
+    if outcome in {"survived", "permission"}:
+        with pytest.raises(TimeoutError if outcome == "survived" else PermissionError):
+            agent_runner._terminate_lingering_process_group(123)
+    else:
+        assert agent_runner._terminate_lingering_process_group(123) == (outcome != "empty")
+    expected = [] if outcome in {"empty", "permission"} else [signal.SIGTERM]
+    if outcome in {"kill", "survived"}:
+        expected.append(signal.SIGKILL)
+    assert signals == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group verification")
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("broken_pipe", [True, False])
+def test_unconfirmed_cleanup_blocks_replacement_restore_and_restart(
+    tmp_path, monkeypatch, mode, focused, broken_pipe,
+):
+    from core import hitl_run_control as control
+    from core.native_slurm import cleanup, managed_compute
+
+    pipeline.PipelineState(tmp_path, focused_autoresearch=focused)
+    runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+    launches = []
+
+    def launch(prompt, prefix, *, record_continuation):
+        launches.append(prefix)
+        runtime.register_worker_prompt(prompt)
+        return agent_runner.run_prebuilt_cli_agent(
+            command_argv=[sys.executable, "-c",
+                          "import os, time; os.close(0); time.sleep(3)" if broken_pipe else "pass"],
+            work_dir=tmp_path, prompt="x" * 2_000_000 if broken_pipe else prompt,
+            env=dict(agent_runner.os.environ), log_file=tmp_path / "worker.log",
+            transcript_file=tmp_path / "transcript.log", provider="codex",
+            defer_provider_failure_to_runtime=True,
+        )
+
+    def unavailable(pgid):
+        raise PermissionError("group unavailable")
+
+    monkeypatch.setattr(control, "local_group_exists", unavailable)
+    with pytest.raises(control.LocalCleanupPending, match="group unavailable"):
+        run_worker_with_replacements(runtime=runtime, launch_worker=launch, prompt="work",
+                                     log_prefix="worker", phase="execute", worker_name="runner")
+    assert launches == ["worker"]
+    for live in (True, False):
+        monkeypatch.setattr(control, "local_group_exists", lambda pgid: live)
+        if live:
+            with pytest.raises(RuntimeError, match="Cannot confirm"):
+                cleanup(tmp_path)
+            with pytest.raises(RuntimeError, match="Cannot confirm"):
+                with managed_compute(tmp_path, "restart", "local"):
+                    pytest.fail("must not start while previous group is alive")
+        else:
+            with managed_compute(tmp_path, "retry", "local"):
+                cleanup(tmp_path)
+
+
+def test_cleaning_up_children_does_not_hide_repeated_provider_failure(tmp_path, monkeypatch):
+    runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object())
+    launches = []
+    monkeypatch.setattr(agent_runner, "_terminate_lingering_process_group", lambda pgid: True)
+
+    def launch(prompt, prefix, *, record_continuation):
+        launches.append(prefix)
+        assert len(launches) <= 3
+        if record_continuation:
+            runtime.register_worker_prompt(prompt)
+        return agent_runner.run_prebuilt_cli_agent(
+            command_argv=[sys.executable, "-c", "raise SystemExit(11)"],
+            work_dir=tmp_path, prompt=prompt, env=dict(agent_runner.os.environ),
+            log_file=tmp_path / "worker.log", transcript_file=tmp_path / "transcript.log",
+            provider="codex", defer_provider_failure_to_runtime=True,
+        )
+
+    with pytest.raises(HitlRunStopRequested, match="three consecutive"):
+        run_worker_with_replacements(runtime=runtime, launch_worker=launch, prompt="work",
+                                     log_prefix="worker", phase="execute", worker_name="runner")
+    assert len(launches) == 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group verification")
+@pytest.mark.parametrize("failure", ["stdin", "tracker", "console", "interrupt"])
+def test_worker_launch_exception_always_reaps_group(tmp_path, monkeypatch, failure):
+    from unittest.mock import Mock
+    import subprocess
+
+    spawned = []
+    popen = subprocess.Popen
+    finish = Mock(wraps=agent_runner.finish_cli_process)
+
+    def capture(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    monkeypatch.setattr(agent_runner.subprocess, "Popen", capture)
+    monkeypatch.setattr(agent_runner, "finish_cli_process", finish)
+    tracker = None
+    code = "import time; print('hello', flush=True); time.sleep(10)"
+    if failure == "stdin":
+        code = "import os; os.close(0); " + code
+        error = BrokenPipeError
+    elif failure == "tracker":
+        tracker = Mock()
+        error = RuntimeError
+        tracker.mark_running.side_effect = error("tracker failed")
+    else:
+        error = KeyboardInterrupt if failure == "interrupt" else OSError
+        monkeypatch.setattr(agent_runner, "write_agent_console", Mock(side_effect=error("console failed")))
+
+    try:
+        with pytest.raises(error):
+            agent_runner.run_prebuilt_cli_agent(
+                command_argv=[sys.executable, "-c", code], work_dir=tmp_path,
+                prompt="x" * 2_000_000 if failure == "stdin" else "work",
+                env=dict(agent_runner.os.environ), tracker=tracker, timeout=3,
+                log_file=tmp_path / "worker.log", transcript_file=tmp_path / "transcript.log",
+                provider="codex", defer_provider_failure_to_runtime=failure != "stdin",
+            )
+        process, = spawned
+        finish.assert_called_once_with(process, terminate=True)
+        assert process.returncode is not None
+        assert process.stdin.closed and process.stdout.closed
+        with pytest.raises(ProcessLookupError):
+            agent_runner.os.killpg(process.pid, 0)
+    finally:
+        for process in spawned:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process group verification")
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("provider", ["claude", "codex", "agy"])
+def test_broken_prompt_delivery_uses_bounded_replacements(tmp_path, mode, focused, provider):
+    pipeline.PipelineState(tmp_path, focused_autoresearch=focused)
+    runtime = HitlRuntime(tmp_path, "experiment_runner", manager=object(), hitl_mode=mode)
+    launches = []
+
+    def launch(prompt, prefix, *, record_continuation):
+        assert len(launches) < 3
+        if record_continuation:
+            runtime.register_worker_prompt(prompt)
+        else:
+            assert "continue work" in prompt
+        launches.append(prefix)
+        result = agent_runner.run_prebuilt_cli_agent(
+            command_argv=[sys.executable, "-c", "import os; os.close(0)"],
+            work_dir=tmp_path, prompt="x" * 2_000_000, env=dict(agent_runner.os.environ),
+            log_file=tmp_path / "worker.log", transcript_file=tmp_path / "transcript.log",
+            provider=provider, defer_provider_failure_to_runtime=True, timeout=5,
+        )
+        assert not result["success"] and result["provider_process_failed"]
+        assert "full worker prompt" in result["error"]
+        return result
+
+    with pytest.raises(HitlRunStopRequested, match="three consecutive"):
+        run_worker_with_replacements(runtime=runtime, launch_worker=launch, prompt="continue work",
+                                     log_prefix="worker", phase="execute", worker_name="runner")
+    assert launches == ["worker", "worker_recovery_1", "worker_recovery_2"]

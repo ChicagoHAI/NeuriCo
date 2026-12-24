@@ -22,6 +22,7 @@ from core.hitl_paths import (
     hitl_idea_log_path,
     hitl_launch_status_path,
     hitl_run_control_dir,
+    hitl_scorer_resources_path,
     hitl_run_budget_path,
     hitl_runtime_state_path,
     hitl_state_dir,
@@ -134,6 +135,8 @@ class HitlWorkspaceView:
             self._path_revision(self.work_dir / ".neurico" / "pipeline_state.json"),
             self._path_revision(hitl_launch_status_path(self.work_dir)),
             self._path_revision(hitl_run_control_dir(self.work_dir)),
+            self._path_revision(hitl_run_control_dir(self.work_dir) / "compute.json"),
+            self._path_revision(hitl_scorer_resources_path(self.work_dir)),
             self._path_revision(self.root / "manager" / "inbox.json"),
             idea_revision,
             self._path_revision(self.root / "autoresearch_state.json"),
@@ -733,8 +736,21 @@ class HitlWorkspaceView:
         owner_checked: bool = False,
     ) -> Dict[str, Any]:
         """Interpret runtime facts once for every HITL user interface."""
+        from core.native_slurm import compute_state
+        from core.slurm_resources import ScorerResources, uses_runtime_scorer
+
+        compute = compute_state(self.work_dir)
         if not owner_checked:
             owner = active_hitl_workspace_run(self.work_dir)
+        resource_error = ""
+        submitted = (owner or {}).get("scorer_resources")
+        try:
+            resources = (ScorerResources.parse(submitted) if submitted is not None
+                         else ScorerResources.load(self.work_dir))
+        except ValueError as exc:
+            # A damaged preference must not hide Stop or prevent a local run.
+            resources = None
+            resource_error = str(exc)
         pipeline = self._pipeline_state()
         pipeline_workflow = (
             "ordinary"
@@ -912,6 +928,13 @@ class HitlWorkspaceView:
                 "workflow_locked": workflow_locked,
                 "focused_autoresearch": (
                     focused_autoresearch if operation == "research" else False
+                ),
+                "compute_backend": (owner or {}).get("compute_backend") or compute.get("backend", "local"),
+                "slurm_jobs": compute.get("jobs", {}),
+                "scorer_resources": (resources or ScorerResources()).to_dict(),
+                "scorer_resources_error": resource_error,
+                "scorer_summary": (
+                    resources.summary() if resources and uses_runtime_scorer(workflow, operation) else ""
                 ),
                 "hitl_mode": hitl_mode if hitl_mode in {"full", "auto"} else "full",
                 "provider": provider,

@@ -988,6 +988,9 @@ def restore_hitl_checkpoint_with_artifacts(
 ) -> str:
     """Restore one composite HITL checkpoint and verify its Git component."""
     from core.autoresearch import CheckpointManager
+    from core.native_slurm import cleanup
+
+    cleanup(work_dir)
 
     workspace = Path(work_dir).resolve()
     checkpoints = CheckpointManager(workspace)
