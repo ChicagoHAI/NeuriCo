@@ -110,6 +110,11 @@ with the outcome. For arrays, report the longest reported task duration and
 latest reported end, without changing the completion decision. List views
 omit per-task outcomes. Use `status` for the full failure details.
 
+If an experiment finishes before or during cancellation, preserve its verified
+Slurm outcome, timing and diagnostics. A successful `scancel` request alone
+does not establish cancellation. Only a confirmed cancellation after a runtime
+request counts toward the restart notice for a released experiment.
+
 The job directory remains private to the runtime. The helper exposes experiment
 log locations relative to the workspace. For non-array scripts, `stdout` and
 `stderr` use Slurm's non-array index 4294967294. Array or unknown layouts

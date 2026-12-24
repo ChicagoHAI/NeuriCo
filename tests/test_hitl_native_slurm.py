@@ -1421,6 +1421,71 @@ def test_queue_outage_keeps_conflicts_and_unconfirmed_cancellations(tmp_path, sc
     assert [a[-1] for a in scheduler.calls if a[0] == "scancel"] == ["101"]
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("workflow", ["ordinary", None], ids=["ordinary", "autoresearch"])
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize(("when", "state", "code", "reason"), [
+    ("before", "COMPLETED", "0:0", None),
+    ("before", "FAILED", "7:0", "Process exited with code 7"),
+    ("before", "CANCELLED", "0:15", "CANCELLED"),
+    ("during", "COMPLETED", "0:0", None),
+    ("during", "FAILED", "0:9", "Process terminated by signal 9"),
+    ("acknowledged", "COMPLETED", "0:0", None),
+])
+def test_late_cancel_reports_verified_outcome(
+    tmp_path, scheduler, monkeypatch, mode, focused, workflow, array, when, state, code, reason,
+):
+    PipelineState(tmp_path, workflow=workflow, focused_autoresearch=focused)
+    if array:
+        scheduler.array_ids["100"] = [1, 3]
+        scheduler.array_results["100"] = [(1, "COMPLETED", "0:0"), (3, state, code)]
+    scheduler.score_state, scheduler.score_exit = state, code
+    scheduler.timing["100"] = "42|2026-12-22T10:27:12Z"
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+        monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+        monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+
+        def command(operation, **kwargs):
+            return runtime.slurm_command(dict(operation=operation, owner=runtime._slurm_owner, **kwargs))
+
+        def race(argv, **kwargs):
+            if argv[0] == "scancel":
+                scheduler.calls.append(argv)
+                scheduler.live.clear()
+                return subprocess.CompletedProcess(argv, int(when == "during"), "", "Already completed")
+            return scheduler(argv, **kwargs)
+
+        try:
+            command("submit", script="job.sh", key=uuid4().hex)
+            if when == "before":
+                scheduler.live.clear()
+            service.run = race
+            result = command("cancel", id="100")
+            assert result["done"] and result["state"] == state and result["reason"] == reason
+            assert result["elapsed_seconds"] == 42 and result["finished_at"] == "2026-12-22T10:27:12Z"
+            record = json.loads((scheduler.history["100"] / "job.json").read_text())
+            assert record["state"] == state and record["reason"] == reason
+            assert record["outcomes"][-1] == ["100_3" if array else "100", state, code]
+            if state == "FAILED":
+                assert result["outcomes"][-1] == tuple(record["outcomes"][-1])
+            assert sum(c[0] == "scancel" for c in scheduler.calls) == int(when != "before")
+            calls = len(scheduler.calls)
+            runtime.end_slurm_worker()
+            runtime.begin_slurm_worker("replacement", replacement=True)
+            assert command("status", id="100") == command("cancel", id="100") == result
+            assert command("list") == {"active": []}
+            assert command("list", all=True)["inactive"] == [
+                {k: v for k, v in result.items() if k != "outcomes"}
+            ]
+            assert len(scheduler.calls) == calls
+        finally:
+            runtime.clear_idea_tool_context()
+
+
 @pytest.mark.parametrize("lost_response", [False, True])
 def test_cancel_waits_for_actual_termination(tmp_path, scheduler, lost_response):
     with slurm.managed_compute(tmp_path, "live", slurm.NATIVE) as service:
@@ -2260,8 +2325,12 @@ def test_replacement_reconstructs_experiments(tmp_path, scheduler, mode, focused
                 runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)
             accepted.assert_not_called()
             assert command("cancel", "100")["reason"] == "Cancelled by runtime"
+            late = command("submit", "job.sh")
+            scheduler.live.pop(late["id"])
+            assert command("cancel", late["id"])["state"] == "COMPLETED"
+            assert command("wait", late["id"])["state"] == "COMPLETED"
             assert runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)["final"]
-            assert len(scheduler.history) == 3
+            assert len(scheduler.history) == 4
         finally:
             scheduler.offline = False
             runtime.clear_idea_tool_context()

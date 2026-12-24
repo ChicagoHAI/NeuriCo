@@ -527,7 +527,7 @@ class NativeSlurm:
             return (outcomes, max(durations, default=None), max(ends, default=None), restarts), None
         return None, "Waiting for final results"
 
-    def _save_accounting(self, job, outcomes, elapsed, finished, restarts):
+    def _save_accounting(self, job, outcomes, elapsed, finished, restarts, *, cancel_requested=False):
         state, reason = "COMPLETED", None
         for _, raw, code in outcomes:
             if raw == "COMPLETED" and code == "0:0":
@@ -541,6 +541,9 @@ class NativeSlurm:
                 elif status != "0":
                     reason = f"Process exited with code {status}"
             break
+        if cancel_requested and state == "CANCELLED":
+            # Keep the restart notice for verified runtime cancellations.
+            state, reason = "STOPPED", "Cancelled by runtime"
         self._save(job, done=True, state=state, reason=reason, outcomes=outcomes,
                    elapsed_seconds=elapsed, finished_at=finished,
                    **({"restarts": restarts} if job["kind"] == "scorer" else {}))
@@ -669,6 +672,10 @@ class NativeSlurm:
             self._reconcile_preemption(job, rows, accounting, previous, deadline=deadline)
             # A successful reconciliation can also mean the job is live again.
             return job["done"]
+        if job["kind"] == "experiment" and not job.get("interrupted_submission"):
+            # Even a successful scancel can race normal completion.
+            self._save_accounting(job, *accounting, cancel_requested=token in sent)
+            return True
         reason = "Cancelled by runtime" if token in sent else "Final outcome unavailable"
         if job.get("interrupted_submission"):
             reason = job.get("reason") or INTERRUPTED_REASON
