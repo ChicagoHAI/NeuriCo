@@ -10,7 +10,9 @@ from core.hitl_tool_client import (
     HitlArgumentParser,
     HitlCommandUsageError,
     HitlToolClientError,
+    add_decision_scope_arguments,
     command_error,
+    decision_scope_payload,
     fail,
     post_to_runtime,
 )
@@ -43,6 +45,7 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="Existing finalized HITL idea id used as a premise. Repeat as needed.",
     )
+    add_decision_scope_arguments(parser)
     return parser
 
 
@@ -51,6 +54,7 @@ def _payload(args: argparse.Namespace) -> Dict[str, Any]:
         "proposal_type": args.proposal_type,
         "premises": args.premise,
         "proposal": sys.stdin.read(),
+        **decision_scope_payload(args),
     }
 
 
