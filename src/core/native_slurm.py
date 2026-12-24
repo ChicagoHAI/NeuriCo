@@ -48,7 +48,8 @@ if still needed. For an uncertain response retry only with the printed --key.
 Check reason and elapsed_seconds in status. Inspect stdout and stderr at the
 returned paths or array patterns. After replacement, resume pending requests
 first, then check list --all when authorized before submitting more work.
-Set resources with #SBATCH in SCRIPT. Use explicit shared paths
+Set resources with #SBATCH in SCRIPT. Omit --wait and -W from directives.
+Use hitl-slurm wait JOB_ID instead. Use explicit shared paths
 for the research environment. Keep scientific results in the requested paths.
 Do not submit directly with sbatch or srun, use SSH, run heavy work locally,
 or invoke the sealed scorer. Wait for every job before hitl-finish-phase.
@@ -480,8 +481,9 @@ class NativeSlurm:
                     raise SlurmError("Could not verify held Slurm job layout") from exc
                 time.sleep(1)
 
-    def _read_accounting(self, job, *, timeout=20):
-        """Return (terminal accounting, waiting reason) from a single snapshot."""
+    def _read_accounting(self, job, rows, *, deadline=None, slots=1):
+        """Return terminal evidence, a waiting reason, or (None, None) if live again."""
+        timeout = 20 if deadline is None else self._cleanup_timeout(deadline, slots)
         ids = job.get("array_task_ids")
         expected = {f"{job['id']}_{i}" for i in ids} if ids else None
         seen = {}
@@ -492,6 +494,7 @@ class NativeSlurm:
         result = self.command("sacct", *expand, "-X", "-n", "-P", "-j", job["id"],
                               "-o", columns, timeout=timeout)
         outcomes = []
+        requeued = set()
         durations, ends = [], []
         restarts = None
         for line in result.stdout.splitlines():
@@ -510,6 +513,12 @@ class NativeSlurm:
                     continue
                 seen[task] = fields
             state = raw.split()[0] if raw.strip() else ""
+            if state == "REQUEUED":
+                # sacct can retain the previous execution after a cancellation
+                # during requeue. Never reuse its exit code, times or restart count.
+                requeued.add(task)
+                outcomes.append((task, "CANCELLED", ""))
+                continue
             if state not in TERMINAL and state != "PREEMPTED":
                 return None, "Waiting for final results"
             outcomes.append((task, state, code))
@@ -521,6 +530,28 @@ class NativeSlurm:
                 restarts = int(fields[6])
         if expected and seen.keys() != expected:
             return None, f"Waiting for Slurm accounting ({len(seen)}/{len(expected)} tasks reported)"
+        if requeued:
+            waiting = "Waiting for final results"
+            if not expected and (job.get("array") or len(outcomes) != 1 or requeued != {job["id"]}):
+                return None, waiting
+            states = {task: state for task, state, _ in outcomes}
+
+            def confirmed(snapshot):
+                # _inspect verifies identity and excludes live allocations.
+                # Require exact task IDs, never a parent or compressed array row.
+                matching = [r for r in snapshot if r.jid == job["id"]]
+                return (requeued.issubset(r.task for r in matching)
+                        and all(states.get(r.task) == r.state for r in matching))
+
+            if not confirmed(rows):
+                return None, waiting
+            if deadline is None:
+                raise_if_hitl_run_stop_requested()
+            latest = self._queue(timeout=20 if deadline is None else self._cleanup_timeout(deadline, slots))
+            if self._inspect(job, latest):
+                return None, None
+            if not confirmed(latest):
+                return None, waiting
         if outcomes:
             return (outcomes, max(durations, default=None), max(ends, default=None), restarts), None
         return None, "Waiting for final results"
@@ -590,7 +621,10 @@ class NativeSlurm:
         if self._inspect(job, rows):
             self.accounting_since.pop(key, None)
             return
-        accounting, reason = self._read_accounting(job)
+        accounting, reason = self._read_accounting(job, rows)
+        if accounting is None and reason is None:
+            self.accounting_since.pop(key, None)
+            return
         if accounting:
             if not any(state == "PREEMPTED" for _, state, _ in accounting[0]):
                 self._save_accounting(job, *accounting)
@@ -674,7 +708,7 @@ class NativeSlurm:
         """An absent allocation may be between executions of the same job."""
         token = job["key"]
         previous = self.preemption_checks.pop(token, None)
-        accounting, _ = self._read_accounting(job, timeout=self._cleanup_timeout(deadline, slots))
+        accounting, _ = self._read_accounting(job, rows, deadline=deadline, slots=slots)
         if not accounting:
             return False
         if any(state == "PREEMPTED" for _, state, _ in accounting[0]):
@@ -962,9 +996,13 @@ class NativeSlurm:
                 line = line.lstrip()
                 if line and not line.startswith("#"):
                     break
-                if line.startswith("#SBATCH") and re.search(
-                    r"\s(?:--clusters?\b|-M|hetjob\b)", line
-                ):
+                if not line.startswith("#SBATCH"):
+                    continue
+                args = shlex.split(line[len("#SBATCH"):], comments=True)
+                if any(arg in {"--wait", "-W"} and (i == 0 or args[i - 1] != "--comment")
+                       for i, arg in enumerate(args)):
+                    raise SlurmError("Remove #SBATCH --wait or -W and use hitl-slurm wait JOB_ID after submission.")
+                if re.search(r"\s(?:--clusters?\b|-M|hetjob\b)", line):
                     raise SlurmError("Managed jobs must target one local Slurm cluster.")
             try:
                 job = self.submit("experiment", script, key=payload["key"], stage=stage,

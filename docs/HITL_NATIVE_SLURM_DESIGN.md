@@ -69,6 +69,8 @@ Only one research worker is authorized to submit experiments at a time. Concurre
 
 ## Submission records and ownership
 
+Reject blocking `#SBATCH --wait` and `#SBATCH -W` directives before registering
+an experiment. Workers wait through `hitl-slurm wait ID` after release.
 Allocate a submission UUID before [held submission](https://slurm.schedmd.com/sbatch.html).
 The runtime writes an intent under `.neurico/runs/<launch-id>/slurm/<submission-id>/job.json`,
 persists the numeric ID returned by Slurm, then releases the held job. The
@@ -209,8 +211,17 @@ Worker cancellation, phase abandonment, Stop, scorer teardown and restart
 cleanup use the same preemption checks. Each cleanup pass requests cancellation
 of visible jobs before checking accounting for jobs missing from the queue.
 If a job reappears after a gap or transitions through preemption to a new
-execution, verify its identity and cancel it again. Missing or nonterminal
-accounting keeps the job outstanding within the shared 60-second cleanup
+execution, verify its identity and cancel it again. During requeue, DSI can
+retain `REQUEUED` in `sacct` for an earlier execution even after cancellation.
+For that state only, accept an explicit `CANCELLED` observation for the same
+verified job or task in both queue snapshots surrounding the accounting read.
+Require complete array accounting and matching states for visible siblings.
+Discard the previous execution's exit code, timing and restart count. Never
+accept a score from that execution. A missing or conflicting queue row for
+the requeued task leaves the job unresolved, including after controller
+history expires.
+
+Otherwise missing or nonterminal accounting keeps the job outstanding within the shared 60-second cleanup
 window. A verification error or timeout leaves the record open for retry
 and blocks recovery. The separate rule for interrupted submissions without
 a registered ID still applies.

@@ -20,6 +20,8 @@ Never run the sealed scorer yourself.
    Inspect available resources and the approved plan. Write a bash script in
    the workspace. Put resource directives such as #SBATCH --time=00:05:00
    after the shebang. Use explicit paths to the shared research environment.
+   Omit `#SBATCH --wait` and `#SBATCH -W`. NeuriCo holds the job until it
+   records the submission. Wait with `hitl-slurm wait ID` after submission.
    Leave job names, working directory and logging to NeuriCo. Never submit
    another job from the script.
 2. Run hitl-slurm submit train.sh and retain the returned job ID. If the

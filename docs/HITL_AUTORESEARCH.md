@@ -112,6 +112,9 @@ worker replacement, use `--all` to check for jobs that finished during the
 handoff. Both views exclude private scoring jobs and earlier launches.
 Workers use `hitl-slurm submit SCRIPT`, then
 `hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
+Leave `#SBATCH --wait` and `#SBATCH -W` out of scripts. These options
+would prevent the submission client from returning before the runtime can
+release the held job. The helper rejects them before submission.
 If a submit reply is lost or truncated, retry the same script with the
 printed `--key` so the runtime can find the original submission. A replacement
 worker can reuse that key during the same run.
@@ -123,6 +126,9 @@ When some array tasks fail and others are cancelled, the job reports a
 failure. Use status or wait to inspect the individual outcomes.
 For cancelled arrays, `cancel`, `status` and `wait` include per-task
 `outcomes` so a replacement worker can identify completed tasks.
+When the controller confirms cancellation during requeue but accounting
+still describes the previous execution, the cancelled task's exit code
+is empty. Verify any existing outputs before reuse.
 Status and wait check only the requested experiment. If verification fails
 for one job, both list views include an `error` on that entry alongside its
 last known state. Other jobs still update. A failed shared queue query
