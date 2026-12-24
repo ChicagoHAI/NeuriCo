@@ -4,7 +4,7 @@ NeuriCo has one user journey and two supported execution routes:
 
 1. set up NeuriCo;
 2. write and submit an idea;
-3. run the idea in Standard, AutoResearch, or HITL AutoResearch mode.
+3. choose managed AutoResearch for iterative research or Standard for a single pass.
 
 Docker and local `uv` are equal routes. Docker commands begin with
 `./neurico`; local commands run the corresponding Python entrypoint with
@@ -130,38 +130,14 @@ Standard mode runs the multi-agent research pipeline once.
 Use it when one complete pass is sufficient or when you want to inspect a
 baseline before starting iterative work.
 
+<a id="hitl-autoresearch"></a>
+
 ### AutoResearch
 
-AutoResearch builds and scores a baseline, then proposes, executes, scores, and
-accepts or rejects iterative improvements.
-
-| Docker | Local `uv` |
-| --- | --- |
-| `./neurico run <idea_id> --provider claude --no-github --full-permissions --autoresearch --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --autoresearch --autoresearch-iterations 3` |
-
-To continue an already scored workspace:
-
-| Docker | Local `uv` |
-| --- | --- |
-| `./neurico run <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --autoresearch-iterations 3` |
-
-To convert an existing unscored Standard workspace into a continuation-ready
-AutoResearch baseline, run `--bootstrap-autoresearch-baseline`, then use the
-continuation command above:
-
-| Docker | Local `uv` |
-| --- | --- |
-| `./neurico run <idea_id> --provider claude --no-github --bootstrap-autoresearch-baseline` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --bootstrap-autoresearch-baseline` |
-
-See [`AUTORESEARCH.md`](AUTORESEARCH.md) for scoring, checkpoints, recovery, and
-bootstrap behavior.
-
-### HITL AutoResearch
-
-HITL AutoResearch has two interfaces backed by the same durable manager and
-workspace state. Starting either interface does not immediately start the
-research run. The web interface uses a setup panel; the terminal interface uses
-the `/run` command.
+Use **managed AutoResearch** for new runs. Open **Start research** in the
+browser or enter `/run` in the terminal. Choose **AutoResearch** under
+**Research**. Set **Auto** to **Yes** for autonomous decisions or **No**
+for Full HITL. Both interfaces share the same manager and workspace.
 
 #### Web interface
 
@@ -170,7 +146,7 @@ the `/run` command.
 | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` |
 
 The default page is `http://localhost:7890`. The printed bootstrap URL includes
-the session token. Open **Start AutoResearch** to configure and launch a fresh
+the session token. Open **Start research** to configure and launch a fresh
 or continuing run. To choose another port:
 
 | Docker | Local `uv` |
@@ -234,8 +210,8 @@ research artifacts to their connected repository.
 | Use Codex or agy | Replace `--provider claude` with `codex` or `agy` and log in to that CLI |
 | Write a paper | Add `--write-paper` and optionally `--paper-style neurips\|icml\|acl` |
 | Run without unrestricted provider permissions | Omit `--full-permissions` |
-| Continue ordinary AutoResearch | Use `--continue-autoresearch` |
-| Continue HITL AutoResearch | Reopen `hitl-web` or `hitl-cli`, then use `/run`; continuation is detected automatically |
+| Continue managed AutoResearch | Reopen the same idea and use **Start research** in the browser or `/run` in the terminal |
+| Maintain a legacy standalone workspace | See the [legacy AutoResearch guide](AUTORESEARCH.md) |
 
 Run help for the route you selected:
 

@@ -1,15 +1,13 @@
-# HITL AutoResearch Design and Workflow
+<a id="hitl-autoresearch-design-and-workflow"></a>
 
-This document describes the design and workflow of NeuriCo's human-in-the-loop
-(HITL) AutoResearch system: how the human, manager, workers, and runtime divide
-responsibility, how research decisions move through the system, and how the
-workflow preserves its state across feedback, worker exits, and process
-restarts.
+# Managed AutoResearch
 
-HITL AutoResearch is a separate execution path from ordinary AutoResearch. It
-reuses NeuriCo's research agents, scoring contract, and Git checkpoints, but
-adds a durable interactive manager, explicit human decision points, a retained
-research frontier, and runtime-mediated recovery.
+Use managed AutoResearch for new iterative research projects. The manager
+coordinates workers, evaluates proposals, and tracks scored checkpoints.
+Choose **Auto → Yes** (default) for autonomous research or **Auto → No** for
+human review at key decisions (Full HITL). Both use the same workflow and
+recovery. Enable **Focused mode** at workspace creation to keep experiments
+within the selected research direction.
 
 ## Start HITL AutoResearch
 
@@ -21,15 +19,15 @@ human requests, frontier, and workspace run state.
 | Web | `./neurico hitl-web <idea_id>` | `uv run python src/cli/hitl_web.py <idea_id>` |
 | Terminal | `./neurico hitl-cli <idea_id>` | `uv run python src/cli/hitl_cli.py <idea_id>` |
 
-Opening an interface does not start research automatically. In the web
-interface, open **Start AutoResearch**, choose the run settings, and click the
-start button. In the terminal interface, enter `/run` and answer the prompts.
-NeuriCo automatically detects whether the workspace needs a fresh HITL run or
-should continue its existing frontier.
+Open **Start research** in the browser or enter `/run` in the terminal.
+Select **AutoResearch** under **Research**, choose the **Auto** setting,
+and review the remaining options before starting. To continue, reopen the
+same idea and follow the same steps. NeuriCo detects the saved research
+frontier automatically.
 
 Proposal generation defaults to **Single**. For a broader proposal search,
 choose **Independent ranked** and set 2–5 proposers and 2–9 reviewers. Panel
-counts appear only for that mode. The interface reports progress from the
+counts appear only for that mode. Choose **Collaborative** for a team discussion. The interface reports progress from the
 persisted proposal round, so the same stage and completed-task count remain
 visible after an interruption.
 
@@ -44,6 +42,16 @@ Keep NeuriCo, the workspace, its parent directory and the research Python
 environment on shared storage visible at the same paths on compute nodes.
 Check your account, partition, file permissions, locking and Python environment
 with a small batch job before running a long experiment.
+
+If compute nodes cannot access your home directory, put the caches and
+Python installation on shared storage. Replace `/net/<path>` with your
+shared directory before running `uv sync`.
+
+```bash
+export UV_CACHE_DIR="/net/<path>/uv/cache"
+export UV_PYTHON_INSTALL_DIR="/net/<path>/uv/python"
+export HF_HOME="/net/<path>/hf_cache"
+```
 
 Select **Compute → Native Slurm** in the web interface or enter
 `dsi-slurm-native` at the terminal `/run` compute prompt. Local is the initial
@@ -92,7 +100,7 @@ object. For example, save the following CPU-only configuration as `cpu.json`.
 ```
 
 ```bash
-uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli \
+uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli --auto \
   --compute-backend dsi-slurm-native --scorer-resources cpu.json
 ```
 

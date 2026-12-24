@@ -1,12 +1,13 @@
-# AutoResearch
+<a id="autoresearch"></a>
 
-AutoResearch is one of NeuriCo's three research modes. It turns an initial
-scored experiment into an iterative improvement loop. Each iteration proposes
-one change, runs it, scores it against a sealed evaluation protocol, and keeps
-the change only when it improves the current best result.
+# Legacy AutoResearch
 
-Fresh, continue, and bootstrap are entry paths within AutoResearch, not separate
-user-facing research modes.
+> [!IMPORTANT]
+> For new runs, use [managed AutoResearch](HITL_AUTORESEARCH.md).
+> Open `hitl-web` or `hitl-cli`, choose **AutoResearch**, and set **Auto**
+> to **Yes** for autonomous research or **No** for Full HITL.
+> This page covers existing standalone workspaces and scripts that use
+> `--autoresearch` or `--continue-autoresearch`.
 
 ## Start AutoResearch
 
