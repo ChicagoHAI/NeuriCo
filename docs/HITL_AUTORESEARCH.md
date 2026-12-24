@@ -118,7 +118,9 @@ would prevent the submission client from returning before the runtime can
 release the held job. The helper rejects them before submission.
 If a submit reply is lost or truncated, retry the same script with the
 printed `--key` so the runtime can find the original submission. A replacement
-worker can reuse that key during the same run.
+worker can reuse that key during the same run. Use the original script path.
+Once registered, a retry retrieves the original submission even if the file
+has changed or been deleted. A fresh submission always validates the file.
 If the scheduler client was interrupted, the runtime checks for a held job
 before reporting a failed submission. If the release reply was lost but
 accounting confirms execution, the helper returns the verified job outcome.
@@ -162,8 +164,10 @@ checks the group again before recovery and never signals a group from a saved
 record.
 
 After a controller interruption, launch the same workspace again. NeuriCo
-cancels verified outstanding jobs before existing HITL recovery. It does
-not adopt prior allocations. When submission was interrupted before a job ID
+cancels verified outstanding jobs before existing HITL recovery. A warning
+about cancelled experiments survives repeated restarts until a managed Slurm
+worker receives it and exits successfully. Check partial outputs before reuse.
+NeuriCo does not adopt prior allocations. When submission was interrupted before a job ID
 was saved, NeuriCo checks the queue up to three times, three seconds apart.
 If all three checks succeed and find no matching job, the registry marks
 the submission `ABANDONED`. A matching held job is cancelled.

@@ -244,7 +244,7 @@ class NativeSlurm:
         # Use the actual uid accepted by squeue, independent of shell overrides.
         self.user = str(os.getuid()) if hasattr(os, "getuid") else ""
         self.failure = None
-        self.interrupted = []
+        self._recovery_notices = []
         self.lock = threading.RLock()
         self.closed = False
         self.jobs = {}
@@ -292,13 +292,16 @@ class NativeSlurm:
     def _directory(self, job):
         return self.root / ".neurico" / "runs" / job["launch"] / "slurm" / job["key"]
 
-    def _save(self, job, **changes):
+    def _write_record(self, job, **changes):
         record = {**job, **changes, "updated_at": utc_now()}
         directory = self._directory(record)
         if directory.resolve() != directory:
             raise SlurmError("Unexpected symlink in Slurm record path")
         atomic_write_json(directory / "job.json", record)
         job.update(record)
+
+    def _save(self, job, **changes):
+        self._write_record(job, **changes)
         self.jobs[job["key"]] = job
         if job["done"]:
             self.observations.pop(job["key"], None)
@@ -314,6 +317,17 @@ class NativeSlurm:
         atomic_write_json(hitl_run_control_dir(self.root) / "compute.json",
                           {"backend": NATIVE, "jobs": live})
 
+    @property
+    def interrupted(self) -> list[str]:
+        return [job["id"] for job in self._recovery_notices]
+
+    def acknowledge_recovery_notices(self):
+        # Historical notices must not add old jobs to the current launch.
+        with self.lock:
+            for job in self._recovery_notices:
+                self._write_record(job, recovery_notice_pending=False)
+            self._recovery_notices.clear()
+
     def recover(self):
         """Run under the workspace lease, before any HITL restore or retry."""
         with _workspace_cleanup(self.root):
@@ -325,6 +339,7 @@ class NativeSlurm:
             return
         errors = []
         outstanding = {}
+        self._recovery_notices.clear()
         for path in runs.glob("*/slurm/*/job.json"):
             try:
                 if path.is_symlink() or path.resolve() != path:
@@ -342,6 +357,7 @@ class NativeSlurm:
             if (not isinstance(job, dict) or job.get("version") != 2
                     or job.get("kind") not in ("experiment", "scorer")
                     or not all(isinstance(job.get(k), str) for k in fields)
+                    or type(job.get("recovery_notice_pending", False)) is not bool
                     or type(job.get("done")) is not bool or self._directory(job) != path.parent
                     or not re.fullmatch("[a-f0-9]{32}", job["key"])):
                 errors.append(f"Invalid Slurm record {path}")
@@ -355,6 +371,9 @@ class NativeSlurm:
                         errors.append(f"Invalid Slurm array membership {path}")
                         continue
                 outstanding.setdefault(job["key"], []).append(job)
+            elif (job["kind"] == "experiment" and job.get("recovery_notice_pending") is True
+                  and job["workspace"] == str(self.root) and re.fullmatch("[0-9]+", job["id"])):
+                self._recovery_notices.append(job)
 
         # Never let scan order decide which of two conflicting records owns a job.
         for key, records in outstanding.items():
@@ -366,7 +385,11 @@ class NativeSlurm:
         if self.jobs:
             try:
                 self.connect()
-                self.interrupted = self.cancel()
+                self.cancel(recovery=True)
+                self._recovery_notices.extend(
+                    job for job in self.jobs.values()
+                    if job["kind"] == "experiment" and job.get("recovery_notice_pending")
+                )
             except (SlurmError, OSError) as exc:
                 errors.append(str(exc))
         if errors:
@@ -586,6 +609,9 @@ class NativeSlurm:
             # Keep the restart notice for verified runtime cancellations.
             state, reason = "STOPPED", "Cancelled by runtime"
         extra = {}
+        if job.get("recovery_notice_pending"):
+            # A late scancel may have lost the race to normal completion.
+            extra["recovery_notice_pending"] = any(raw == "CANCELLED" for _, raw, _ in outcomes)
         if job["kind"] == "scorer":
             extra["restarts"] = restarts
         elif job.get("interrupted_submission") and job.get("array") is not None:
@@ -735,19 +761,21 @@ class NativeSlurm:
         reason = "Cancelled by runtime" if token in sent else "Final outcome unavailable"
         if job.get("interrupted_submission"):
             reason = job.get("reason") or INTERRUPTED_REASON
+        extra = {}
+        if job.get("recovery_notice_pending"):
+            extra["recovery_notice_pending"] = any(raw == "CANCELLED" for _, raw, _ in accounting[0])
         self._save(job, done=True, state="STOPPED" if token in sent else "INACTIVE",
-                   reason=reason)
+                   reason=reason, **extra)
         return True
 
-    def cancel(self, *, kind=None, key=None, abort_on_failure=True) -> list[str]:
-        """Verify termination and return experiments with confirmed cancellations."""
+    def cancel(self, *, kind=None, key=None, abort_on_failure=True, recovery=False) -> None:
+        """Cancel matching allocations and verify termination before returning."""
         with self.lock:
             jobs = [j for j in self.jobs.values() if not j["done"]
                     and (kind is None or j["kind"] == kind)
                     and (key is None or j["key"] == key)]
             if not jobs:
-                return []
-            cancelled = []
+                return
             deadline = time.monotonic() + CLEANUP_SECONDS
             # One request per visible execution, including ambiguous replies.
             sent: dict[str, str | None] = {}
@@ -799,6 +827,9 @@ class NativeSlurm:
                             failures.append(f"{job['id']}: {sent[token]}")
                             continue
                         if token not in sent:
+                            if recovery and job["kind"] == "experiment" and not job.get("recovery_notice_pending"):
+                                # Persist before scancel, even if its reply or the next poll is lost.
+                                self._save(job, recovery_notice_pending=True)
                             # Reserve time for later requests and a confirmation poll.
                             timeout = min(15, self._cleanup_timeout(deadline, len(jobs) - index + 1))
                             try:
@@ -821,11 +852,6 @@ class NativeSlurm:
                     try:
                         if not self._confirm_inactive(job, rows, sent, deadline, len(inactive) - index + 1):
                             pending.append(job)
-                        elif job["kind"] == "experiment" and job["key"] in sent and (
-                            job["state"] == "STOPPED"
-                            or any(state == "CANCELLED" for _, state, _ in job.get("outcomes", ()))
-                        ):
-                            cancelled.append(job["id"])
                     except (SlurmError, OSError) as exc:
                         failures.append(f"{job['id']}: {exc}")
                 jobs = pending
@@ -838,7 +864,6 @@ class NativeSlurm:
                 if abort_on_failure and service_for(self.root) is self:
                     self.abort(error)
                 raise error
-            return cancelled
 
     def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None):
         with self.lock:
@@ -980,6 +1005,27 @@ class NativeSlurm:
             summary["error"] = error
         return summary
 
+    def _validate_experiment_script(self, script: Path):
+        if not script.is_relative_to(self.root) or not script.is_file():
+            raise SlurmError("Expected a batch script in this workspace")
+        for line in script.read_text().splitlines():
+            # Slurm stops reading directives at the first executable line.
+            line = line.lstrip()
+            if line and not line.startswith("#"):
+                break
+            if line.startswith("#SLURM"):
+                raise SlurmError("Replace deprecated #SLURM directives with #SBATCH before submission.")
+            if not line.startswith("#SBATCH"):
+                continue
+            args = shlex.split(line[len("#SBATCH"):], comments=True)
+            # Only no-argument short flags can precede W. In -JWorld, W is data.
+            if any((arg == "--wait" or re.match(r"^-[HkOQsv]*W", arg))
+                   and (i == 0 or args[i - 1] != "--comment")
+                   for i, arg in enumerate(args)):
+                raise SlurmError("Remove #SBATCH --wait or -W and use hitl-slurm wait JOB_ID after submission.")
+            if re.search(r"\s(?:--clusters?\b|-M|hetjob\b)", line):
+                raise SlurmError("Managed jobs must target one local Slurm cluster.")
+
     def worker_command(self, stage, payload, *, metadata):
         """Called under the service lock after validating the live invocation."""
         operation = payload.get("operation")
@@ -996,25 +1042,10 @@ class NativeSlurm:
             return result
         if operation == "submit":
             script = (self.root / payload["script"]).resolve()
-            if not script.is_relative_to(self.root) or not script.is_file():
-                raise SlurmError("Expected a batch script in this workspace")
-            for line in script.read_text().splitlines():
-                # Slurm stops reading directives at the first executable line.
-                line = line.lstrip()
-                if line and not line.startswith("#"):
-                    break
-                if line.startswith("#SLURM"):
-                    raise SlurmError("Replace deprecated #SLURM directives with #SBATCH before submission.")
-                if not line.startswith("#SBATCH"):
-                    continue
-                args = shlex.split(line[len("#SBATCH"):], comments=True)
-                # Only no-argument short flags can precede W. In -JWorld, W is data.
-                if any((arg == "--wait" or re.match(r"^-[HkOQsv]*W", arg))
-                       and (i == 0 or args[i - 1] != "--comment")
-                       for i, arg in enumerate(args)):
-                    raise SlurmError("Remove #SBATCH --wait or -W and use hitl-slurm wait JOB_ID after submission.")
-                if re.search(r"\s(?:--clusters?\b|-M|hetjob\b)", line):
-                    raise SlurmError("Managed jobs must target one local Slurm cluster.")
+            # An existing key identifies an immutable submission. submit() checks
+            # its launch, kind and resolved path and reconciles uncertain replies.
+            if payload["key"] not in self.jobs:
+                self._validate_experiment_script(script)
             try:
                 job = self.submit("experiment", script, key=payload["key"], stage=stage,
                                   metadata=metadata)

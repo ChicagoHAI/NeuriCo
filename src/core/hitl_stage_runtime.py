@@ -656,15 +656,18 @@ def run_worker_with_replacements(
     try:
         while True:
             prefix = f"{log_prefix}_recovery_{recovery_index}" if recovery_index else log_prefix
+            delivered = False
             try:
                 if service:
                     prompt = runtime.begin_slurm_worker(prompt, replacement=bool(recovery_index))
                 result = launch_worker(
                     prompt, prefix, record_continuation=record_continuation and not recovery_index,
                 )
+                # A constructed prompt alone does not prove the worker received it.
+                delivered = bool(result.get("success"))
             finally:
                 if service:
-                    runtime.end_slurm_worker()
+                    runtime.end_slurm_worker(success=delivered)
             finish = handle_result(result)
             if not finish.get("replacement"):
                 if finish.get("approved") and service and service.outstanding_experiments():

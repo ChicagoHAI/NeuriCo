@@ -161,7 +161,18 @@ accounting, preemption and cleanup deadlines.
 Old records without membership retain their previous accounting behavior.
 Never infer their original task IDs from a script that may have changed.
 
+For a same-key retry, verify the launch, job kind and resolved script path
+against the registration. Reconcile any interrupted submission using that
+record. Only new submissions require reading and validating the script.
+
 ### Worker feedback and artifacts
+
+Before restart cleanup sends `scancel` for an experiment, persist
+`recovery_notice_pending` in its `job.json`. On verification keep the flag
+only if at least one task was cancelled. Scan completed records for pending
+warnings without including prior jobs in the current launch's list.
+A successful worker return acknowledges the warning. A failed launch or
+another controller interruption leaves it available for the next worker.
 
 Wait polls every 15 seconds. It writes progress to stderr on the first active
 observation, changes of state or reason, and after five minutes of silence.

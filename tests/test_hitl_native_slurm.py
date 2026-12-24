@@ -2206,7 +2206,11 @@ def test_worker_submission_outcomes(tmp_path, scheduler, monkeypatch, capsys, mo
             runtime.end_slurm_worker()
             runtime.begin_slurm_worker("again", replacement=True)
             service.run = scheduler
-            invoke("submit", "job.sh", "--key", failed["key"], code=1)
+            script = tmp_path / "job.sh"
+            script.unlink()
+            assert invoke("submit", "job.sh", "--key", rejected["key"], code=1) == rejected
+            assert invoke("submit", "job.sh", "--key", failed["key"], code=1) == failed
+            script.write_text("#!/bin/bash\ntrue\n")
             assert invoke("wait", "100", code=1)["state"] == "SUBMISSION_FAILED"
             assert invoke("status", "100")["state"] == "SUBMISSION_FAILED"
             assert not invoke("list")["active"]
@@ -2217,8 +2221,10 @@ def test_worker_submission_outcomes(tmp_path, scheduler, monkeypatch, capsys, mo
             key = uuid4().hex
             invoke("submit", "job.sh", "--key", key, code=2)
             scheduler.lose_response = False
+            script.write_text("#!/bin/bash\n#SBATCH --wait\ntrue\n")
             assert invoke("submit", "job.sh", "--key", key, code=1)["id"] == "101"
             assert not scheduler.live
+            script.write_text("#!/bin/bash\ntrue\n")
             job = invoke("submit", "job.sh")
             assert job["id"] == "102" and job["state"] == "PENDING"
             assert invoke("submit", "job.sh", "--key", job["key"]) == job
@@ -4166,3 +4172,139 @@ def test_scorer_stop_in_preemption_gap(tmp_path, scheduler, cleanup_clock, reaso
         assert service.score(tmp_path, ["python", "eval.py"], None)["stopped"]
         assert not scheduler.live and scheduler.cancelled == {"100"}
         assert json.loads((scheduler.history["100"] / "job.json").read_text())["state"] == "STOPPED"
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("outcome", ["cancelled", "mixed", "completed"])
+def test_recovery_notice_survives_repeated_restarts(
+    tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, outcome,
+):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    if outcome == "mixed":
+        scheduler.array_ids["100"] = [1, 2]
+        scheduler.array_results["100"] = [(1, "FAILED", "5:0"), (2, "CANCELLED", "0:15")]
+    old.submit("experiment", "job.sh", key=uuid4().hex, stage="experiment_runner")
+    record = scheduler.history["100"] / "job.json"
+
+    def lose_poll(argv, **kwargs):
+        if argv[0] == "scancel":
+            assert json.loads(record.read_text())["recovery_notice_pending"]
+        result = scheduler(argv, **kwargs)
+        if argv[0] == "scancel":
+            if outcome == "completed":
+                scheduler.cancelled.clear()  # Finished before cancellation took effect.
+            scheduler.offline = True
+        return result
+
+    first = slurm.NativeSlurm(tmp_path, "first")
+    first.run = lose_poll
+    with pytest.raises(slurm.SlurmError, match="offline"):
+        first.recover()
+    assert not scheduler.live
+    scheduler.offline = False
+    expected = [] if outcome == "completed" else ["100"]
+    second = slurm.NativeSlurm(tmp_path, "second")
+    second.recover()
+    assert second.interrupted == expected
+    assert json.loads(record.read_text())["done"]
+    # Another interruption after verification but before worker launch.
+    for attempt in ("exception", "failed", "success", "later"):
+        with slurm.managed_compute(tmp_path, attempt, slurm.NATIVE) as service:
+            runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+            monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+            monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+            runtime.prepare_idea_tool_context(hitl_stage="execution")
+            monkeypatch.setattr(runtime, "handle_worker_exit_after_finish",
+                                lambda *a, **kw: {"approved": attempt == "success"})
+
+            def launch(prompt, prefix, **kwargs):
+                assert ("Cancelled on restart: 100" in prompt) == bool(expected)
+                assert service.interrupted == expected
+                assert runtime.slurm_command(dict(operation="list", all=True, owner=runtime._slurm_owner)) == {
+                    "active": [], "inactive": [],
+                }
+                if attempt == "exception":
+                    raise RuntimeError("failed launch")
+                return {"success": attempt == "success"}
+
+            try:
+                args = dict(runtime=runtime, launch_worker=launch, prompt="resume", log_prefix="run",
+                            phase="execution", worker_name="experiment_runner")
+                if attempt == "exception":
+                    with pytest.raises(RuntimeError, match="failed launch"):
+                        run_worker_with_replacements(**args)
+                else:
+                    run_worker_with_replacements(**args)
+                if attempt == "success":
+                    expected = []
+                assert json.loads(record.read_text())["recovery_notice_pending"] == bool(expected)
+            finally:
+                runtime.clear_idea_tool_context()
+    assert sum(a[0] == "scancel" for a in scheduler.calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("change", ["deleted", "invalid"])
+def test_replacement_replays_registered_script_without_rereading(
+    tmp_path, scheduler, mode, focused, change,
+):
+    PipelineState(tmp_path, focused_autoresearch=focused)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE):
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        key = uuid4().hex
+
+        def submit(script, token):
+            return subprocess.run(["hitl-slurm", "submit", script, "--key", token],
+                                  env=runtime.idea_tool_env(), cwd=tmp_path, timeout=10,
+                                  text=True, capture_output=True)
+
+        try:
+            runtime.begin_slurm_worker("first")
+            first = submit("job.sh", key)
+            assert first.returncode == 0 and json.loads(first.stdout)["id"] == "100"
+            runtime.end_slurm_worker()
+            runtime.begin_slurm_worker("second", replacement=True)
+            script = tmp_path / "job.sh"
+            if change == "deleted":
+                script.unlink()
+            else:
+                script.write_text("#!/bin/bash\n#SBATCH --wait\ntrue\n")
+            replay = submit("job.sh", key)
+            assert replay.returncode == 0 and json.loads(replay.stdout) == json.loads(first.stdout)
+            mismatch = submit("other.sh", key)
+            assert mismatch.returncode and "already in use" in mismatch.stderr
+            fresh = submit("job.sh", uuid4().hex)
+            assert fresh.returncode and ("workspace" if change == "deleted" else "--wait") in fresh.stderr
+            assert list(scheduler.live) == ["100"]
+            assert sum(a[0] == "sbatch" for a in scheduler.calls) == 1
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+def test_recovery_notice_keeps_verified_jobs_when_one_cleanup_fails(tmp_path, scheduler, cleanup_clock):
+    old = slurm.NativeSlurm(tmp_path, "old")
+    old.connect()
+    for _ in range(3):
+        old.submit("experiment", "job.sh", key=uuid4().hex, stage="execution")
+    scheduler.keep_scorer = True
+    old.submit("scorer", "job.sh", key=uuid4().hex, stage="scorer")
+    old.cancel(key=scheduler.history["102"].name)  # An ordinary worker cancellation.
+    original = scheduler.live["100"]
+    scheduler.live["100"] = ("foreign", "RUNNING", "/other")
+    with pytest.raises(slurm.SlurmError, match="Conflicting"):
+        slurm.NativeSlurm(tmp_path, "first").recover()
+    assert scheduler.cancelled == {"101", "102", "103"}
+    scheduler.live["100"] = original
+    retry = slurm.NativeSlurm(tmp_path, "retry")
+    retry.recover()
+    assert sorted(retry.interrupted) == ["100", "101"]
+    assert not scheduler.live
+    assert len([args for args in scheduler.calls if args[0] == "scancel"]) == 4
+    retry.acknowledge_recovery_notices()
+    for directory in scheduler.history.values():
+        assert not json.loads((directory / "job.json").read_text()).get("recovery_notice_pending")

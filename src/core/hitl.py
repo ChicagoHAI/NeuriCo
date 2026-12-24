@@ -7213,12 +7213,14 @@ class HitlRuntime:
                        + ". Verify outputs before reuse and regenerate incomplete work only when authorized.")
         return prompt
 
-    def end_slurm_worker(self) -> None:
+    def end_slurm_worker(self, *, success: bool = False) -> None:
         if self._slurm:
             # The controller retains allocations across replacements. Only
             # the previous invocation's permission to issue requests expires.
             with self._slurm.lock:
-                self._slurm_owner = ""
+                owner, self._slurm_owner = self._slurm_owner, ""
+                if owner and success and self._slurm.interrupted:
+                    self._slurm.acknowledge_recovery_notices()
 
     def _validate_slurm_invocation(self, invocation: Optional[str]) -> None:
         """Called under the service lock, including between worker launches."""
