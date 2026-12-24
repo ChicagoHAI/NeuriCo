@@ -27,3 +27,7 @@ neurico = { path = "../..", editable = true }
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["*_checks.py"]
