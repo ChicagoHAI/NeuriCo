@@ -66,33 +66,39 @@ def terminal(controller, monkeypatch, answers):
 @pytest.mark.parametrize("workflow", ["ordinary", "autoresearch"])
 def test_terminal_real_request(tmp_path, setup, monkeypatch, mode, focused, workflow):
     controller = next(iter(setup.values())).controller
-    answers = ["codex", workflow, "y" if mode == "auto" else "n", NATIVE,
-               "ai+s --exclusive", "ai+s", "-1", "2", "a100", "0", "12", "bad", "48g", "01:60:00",
-               "1-02:30:00", "y", "project", "normal", "avx2&ssd", "node[01-02]",
-               "y" if focused else "n"]
+    answers = ["codex", workflow, "y" if mode == "auto" else "n", NATIVE]
+    if workflow == "autoresearch":
+        answers.extend(["ai+s --exclusive", "ai+s", "-1", "2", "a100", "0", "12", "bad", "48g",
+                        "01:60:00", "1-02:30:00", "y", "project", "normal", "avx2&ssd", "node[01-02]"])
+    answers.append("y" if focused else "n")
     if workflow == "autoresearch":
         answers.extend(["single", "single", "3", "7200"])
     status, output = terminal(controller, monkeypatch, answers + ["n", "n"])
     assert status == "accepted", output
-    assert "Invalid Slurm partition" in output
-    assert "Host memory must" in output and "Time per scoring job must" in output
     request = read_request(tmp_path)
-    assert request["scorer_resources"] == CUSTOM.to_dict()
     assert request["focused_autoresearch"] is focused
     assert request["hitl_mode"] == mode and request["workflow"] == workflow
     if workflow == "autoresearch":
+        assert "Invalid Slurm partition" in output
+        assert "Host memory must" in output and "Time per scoring job must" in output
+        assert request["scorer_resources"] == CUSTOM.to_dict()
         assert request["time_limit_seconds"] == 7200
+    else:
+        assert "Scoring resources" not in output and "scorer_resources" not in request
+        assert request["compute_backend"] == NATIVE
 
 
 def test_terminal_saved_cpu_clear_and_cancel(tmp_path, setup, monkeypatch):
     controller = next(iter(setup.values())).controller
     CUSTOM.save(controller.work_dir)
-    start = ["", "ordinary", "", NATIVE, "", "0", "", "", "", "y"]
+    start = ["", "autoresearch", "", NATIVE, "", "0", "", "", "", "y"]
     status, output = terminal(controller, monkeypatch, start + ["/cancel"])
     assert status == "cancelled" and "Account=project" in output and "GPU type" not in output
     assert not hitl_launch_requests_dir(tmp_path).exists()
     assert ScorerResources.load(controller.work_dir) == CUSTOM
-    status, output = terminal(controller, monkeypatch, start + ["-", "", "-", "", "n", "n", "n"])
+    status, output = terminal(controller, monkeypatch, start + [
+        "-", "", "-", "", "n", "single", "single", "3", "", "n", "n",
+    ])
     assert status == "accepted", output
     assert read_request(tmp_path)["scorer_resources"] == {
         **CUSTOM.to_dict(), "gpu_count": 0, "gpu_type": None, "account": None, "constraint": None,
@@ -165,20 +171,27 @@ def test_browser_real_request(portal, tmp_path, mode, focused, workflow):
     page.locator(".run-scoring summary").click()
     for key, value in CUSTOM.to_dict().items():
         page.fill("#run-scorer-" + key.replace("_", "-"), str(value))
-    page.select_option("#run-workflow", workflow)
+    page.select_option("#run-workflow", "ordinary")
+    assert not page.locator(".run-scoring").count()
     page.select_option("#run-hitl-mode", mode)
     page.locator("#run-focused-autoresearch").set_checked(focused)
-    page.fill("#run-scorer-partition", "ai+s --exclusive")
-    submit_form(page, 400)
-    assert "Invalid Slurm partition" in page.inner_text(".run-panel [role=alert]")
-    assert not hitl_launch_requests_dir(tmp_path).exists()
-    page.fill("#run-scorer-partition", "ai+s")
+    if workflow == "autoresearch":
+        page.select_option("#run-workflow", workflow)
+        assert page.input_value("#run-scorer-gpu-type") == "a100"
+        page.fill("#run-scorer-partition", "ai+s --exclusive")
+        submit_form(page, 400)
+        assert "Invalid Slurm partition" in page.inner_text(".run-panel [role=alert]")
+        assert not hitl_launch_requests_dir(tmp_path).exists()
+        page.fill("#run-scorer-partition", "ai+s")
     submit_form(page)
     request = read_request(tmp_path)
-    assert request["version"] == 9 and request["interface"] == "web"
+    assert request["compute_backend"] == NATIVE and request["interface"] == "web"
     assert request["hitl_mode"] == mode and request["workflow"] == workflow
     assert request["focused_autoresearch"] is focused
-    assert request["scorer_resources"] == CUSTOM.to_dict()
+    if workflow == "ordinary":
+        assert request["version"] == 8 and "scorer_resources" not in request
+    else:
+        assert request["version"] == 9 and request["scorer_resources"] == CUSTOM.to_dict()
 
 
 def test_browser_workspace_drafts_and_validation(portal, tmp_path):
@@ -245,13 +258,15 @@ def test_resource_arguments():
 def test_validate_both_sides_of_handoff(tmp_path, setup):
     controller = next(iter(setup.values())).controller
     payload = {"compute_backend": NATIVE, "provider": "codex", "scorer_resources": CUSTOM.to_dict()}
-    for invalid in ({"scorer_resources": None}, {"compute_backend": "local"}):
+    for invalid in ({"scorer_resources": None}, {"compute_backend": "local"}, {"workflow": "ordinary"}):
         with pytest.raises(ValueError):
             controller.launch({**payload, **invalid})
     assert not hitl_launch_requests_dir(tmp_path).exists()
     controller.launch(payload)
     path, = hitl_launch_requests_dir(tmp_path).glob("request.*.json")
     data = _load_request(path)
+    path.write_text(json.dumps({**data, "workflow": "ordinary"}))
+    assert "scorer_resources" not in _load_request(path)
     for invalid in ({"version": 8}, {"version": 10}, {"scorer_resources": None},
                     {"compute_backend": "local"}, {"scorer_resources": {"cpus": 5}}):
         path.write_text(json.dumps({**data, **invalid}))
@@ -275,7 +290,11 @@ def test_direct_resource_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as invalid:
         runner.main()
     assert invalid.value.code == 2
-    args.extend(["--compute-backend", NATIVE, "--hitl-autoresearch", "cli", "--focused-autoresearch"])
+    args.extend(["--compute-backend", NATIVE, "--hitl-research", "cli", "--focused-autoresearch"])
+    with pytest.raises(SystemExit) as invalid:
+        runner.main()
+    assert invalid.value.code == 2
+    args[args.index("--hitl-research")] = "--hitl-autoresearch"
     runner.main()
     assert mocked.return_value.run_research.call_args.kwargs["scorer_resources"] == CUSTOM.to_dict()
     path.write_text("not JSON")
@@ -334,6 +353,17 @@ def test_browser_requires_explicit_repair(invalid_saved_setup, portal, tmp_path)
 
 
 def test_terminal_repair_can_be_declined(invalid_saved_setup, monkeypatch, tmp_path):
-    status, text = terminal(invalid_saved_setup, monkeypatch, ["", "ordinary", "", NATIVE, ""])
+    status, text = terminal(invalid_saved_setup, monkeypatch, ["", "autoresearch", "", NATIVE, ""])
     assert status == "cancelled" and "Replace invalid scoring settings" in text
     assert not hitl_launch_requests_dir(tmp_path).exists()
+    status, text = terminal(invalid_saved_setup, monkeypatch, ["", "ordinary", "", NATIVE, "n", "n", "n"])
+    assert status == "accepted" and "Replace invalid scoring settings" not in text
+    assert "scorer_resources" not in read_request(tmp_path)
+
+
+def test_browser_ordinary_ignores_invalid_preferences(invalid_saved_setup, portal, tmp_path):
+    portal.select_option("#run-workflow", "ordinary")
+    portal.select_option("#run-compute", NATIVE)
+    assert not portal.locator(".run-scoring").count()
+    submit_form(portal)
+    assert "scorer_resources" not in read_request(tmp_path)

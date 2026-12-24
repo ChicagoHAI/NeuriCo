@@ -153,15 +153,15 @@ class HitlRunController:
             if style not in {"auto", "neurips", "icml", "acl"}:
                 raise ValueError("Choose a supported paper style.")
         from core.native_slurm import NATIVE, managed_backend
-        from core.slurm_resources import ScorerResources
+        from core.slurm_resources import ScorerResources, uses_runtime_scorer
 
         hitl_mode = normalize_hitl_mode(payload.get("hitl_mode")).value
         backend = managed_backend(self.work_dir, payload.get("compute_backend"))
         resources = None
-        if backend == NATIVE:
+        if backend == NATIVE and uses_runtime_scorer(workflow, operation):
             resources = ScorerResources.parse(payload.get("scorer_resources"))
         elif "scorer_resources" in payload:
-            raise ValueError("Scoring resources require native Slurm.")
+            raise ValueError("Scoring resources require native Slurm AutoResearch or baseline construction.")
         proposal_mode_config = require_managed_autoresearch_proposal_mode(
             normalize_proposal_mode_config(
                 payload.get("proposal_mode"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import urllib.error
@@ -111,14 +112,17 @@ def post_to_runtime(endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as error:
+            raise HitlToolClientError(str(error)) from error
         try:
             parsed = json.loads(body)
             message = parsed.get("error", body) if isinstance(parsed, dict) else body
         except json.JSONDecodeError:
             message = body
         raise HitlToolClientError(str(message)) from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException, UnicodeDecodeError) as exc:
         raise HitlToolClientError(str(exc)) from exc
     try:
         parsed = json.loads(body)

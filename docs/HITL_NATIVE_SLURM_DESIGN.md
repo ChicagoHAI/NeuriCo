@@ -24,7 +24,7 @@ The local process cleanup rule applies to managed HITL workers with or without S
 
 ## Implementation plan
 
-1. **Carry compute selection through the shared launch path.** The web form and terminal `/run` both use `HitlRunController.launch`. Send a version 9 request containing [scorer resources](HITL_AUTORESEARCH.md#scoring-resources) for native execution so an older worker rejects it. Keep reading versions 1–8. Normalize the choice in the worker and the direct runner. Persist it in `.neurico/hitl/control/compute.json` outside rollback. Inherit the saved backend when omitted. Require pending work to finish on the same backend.
+1. **Carry compute selection through the shared launch path.** The web form and terminal `/run` both use `HitlRunController.launch`. Send a version 9 request containing [scorer resources](HITL_AUTORESEARCH.md#scoring-resources) for native AutoResearch and baseline construction so an older worker rejects it. Native Ordinary research uses version 8 without scoring resources. Keep reading versions 1–8. Normalize the choice in the worker and the direct runner. Persist it in `.neurico/hitl/control/compute.json` outside rollback. Inherit the saved backend when omitted. Require pending work to finish on the same backend.
 2. **Own jobs for the lifetime of the workspace lease.** Enter `managed_compute` in `_with_hitl_workspace_run_ownership` before previous budget finalization, initial resume or interrupted attempt recovery. Recover jobs from all launch IDs, including on a switch back to local. Check client availability, cluster identity and queue access. Reuse the service from worker HTTP requests and background scoring threads.
 3. **Use one registry and the existing worker tool server.** Add `hitl-slurm list` alongside submit, status, wait and cancel. Check the current worker, stage, command profile, approval and stop state. Retain the existing permissions for Resource Finder, Rule Maker and Experiment Runner execution and revisions, including additional resource finding and iterative candidate execution. Planning, proposal work and read-only tasks cannot submit jobs.
 4. **Separate worker exit from stage completion.** Verify local cleanup, revoke the old invocation and let HITL decide whether work continues. Check every outstanding experiment before admitting a fresh finish. Scoring can begin asynchronously while the worker waits.
@@ -73,7 +73,7 @@ Allocate a submission UUID before [held submission](https://slurm.schedmd.com/sb
 The runtime writes an intent under `.neurico/runs/<launch-id>/slurm/<submission-id>/job.json`,
 persists the numeric ID returned by Slurm, then releases the held job. The
 submission UUID is also part of the scheduler job name. A worker can retry a
-lost HTTP response using the same key. A replacement can monitor the same
+lost or truncated HTTP reply using the original `--key` printed by the helper. A replacement can monitor the same
 allocation while the controller remains alive. After controller restart,
 reconcile and cancel previous allocations before continuing.
 
@@ -114,6 +114,10 @@ If an experiment finishes before or during cancellation, preserve its verified
 Slurm outcome, timing and diagnostics. A successful `scancel` request alone
 does not establish cancellation. Only a confirmed cancellation after a runtime
 request counts toward the restart notice for a released experiment.
+For mixed arrays, failures take precedence over cancellations, then successes.
+Break ties by task ID and preserve the original accounting rows. A confirmed
+task cancellation still counts toward the restart notice even when a failure
+determines the overall result.
 
 The job directory remains private to the runtime. The helper exposes experiment
 log locations relative to the workspace. For non-array scripts, `stdout` and

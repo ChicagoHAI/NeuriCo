@@ -159,11 +159,15 @@ def _load_request(path: Path) -> Dict[str, Any]:
 
     if version == 9:
         from core.native_slurm import NATIVE
-        from core.slurm_resources import ScorerResources
+        from core.slurm_resources import ScorerResources, uses_runtime_scorer
 
         if value.get("compute_backend") != NATIVE:
             raise ValueError("Launch request version 9 requires native Slurm.")
-        value["scorer_resources"] = ScorerResources.parse(value.get("scorer_resources")).to_dict()
+        if uses_runtime_scorer(value["workflow"], value["operation"]):
+            value["scorer_resources"] = ScorerResources.parse(value.get("scorer_resources")).to_dict()
+        else:
+            # Older launchers included unused settings for Ordinary research.
+            value.pop("scorer_resources", None)
     elif "scorer_resources" in value:
         raise ValueError("Scoring resources require launch request version 9.")
     if version == 8 and not value.get("compute_backend"):

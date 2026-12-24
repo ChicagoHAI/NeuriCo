@@ -365,11 +365,9 @@ class NativeSlurm:
         if self.jobs:
             try:
                 self.connect()
-                self.cancel()
+                self.interrupted = self.cancel()
             except (SlurmError, OSError) as exc:
                 errors.append(str(exc))
-            self.interrupted = [j["id"] for j in self.jobs.values()
-                                if j["kind"] == "experiment" and j["state"] == "STOPPED"]
         if errors:
             raise SlurmError("Slurm recovery blocked: " + "; ".join(errors))
         if self.jobs or compute_state(self.root).get("backend") == NATIVE:
@@ -529,9 +527,15 @@ class NativeSlurm:
 
     def _save_accounting(self, job, outcomes, elapsed, finished, restarts, *, cancel_requested=False):
         state, reason = "COMPLETED", None
-        for _, raw, code in outcomes:
-            if raw == "COMPLETED" and code == "0:0":
-                continue
+        # A cancelled sibling must not hide a failure. Break ties by task ID
+        # without changing the original accounting evidence.
+        problem = min(
+            (row for row in outcomes if row[1] != "COMPLETED" or row[2] != "0:0"),
+            key=lambda row: (row[1] == "CANCELLED", row[0]),
+            default=None,
+        )
+        if problem:
+            _, raw, code = problem
             state = "FAILED" if raw == "COMPLETED" else raw
             reason = state
             if state == "FAILED" and re.fullmatch(r"\d+:\d+", code):
@@ -540,7 +544,6 @@ class NativeSlurm:
                     reason = f"Process terminated by signal {signal}"
                 elif status != "0":
                     reason = f"Process exited with code {status}"
-            break
         if cancel_requested and state == "CANCELLED":
             # Keep the restart notice for verified runtime cancellations.
             state, reason = "STOPPED", "Cancelled by runtime"
@@ -683,14 +686,15 @@ class NativeSlurm:
                    reason=reason)
         return True
 
-    def cancel(self, *, kind=None, key=None, abort_on_failure=True):
-        """Keep ownership through queue gaps until termination is verified."""
+    def cancel(self, *, kind=None, key=None, abort_on_failure=True) -> list[str]:
+        """Verify termination and return experiments with confirmed cancellations."""
         with self.lock:
             jobs = [j for j in self.jobs.values() if not j["done"]
                     and (kind is None or j["kind"] == kind)
                     and (key is None or j["key"] == key)]
             if not jobs:
-                return
+                return []
+            cancelled = []
             deadline = time.monotonic() + CLEANUP_SECONDS
             # One request per visible execution, including ambiguous replies.
             sent: dict[str, str | None] = {}
@@ -763,6 +767,11 @@ class NativeSlurm:
                     try:
                         if not self._confirm_inactive(job, rows, sent, deadline, len(inactive) - index + 1):
                             pending.append(job)
+                        elif job["kind"] == "experiment" and job["key"] in sent and (
+                            job["state"] == "STOPPED"
+                            or any(state == "CANCELLED" for _, state, _ in job.get("outcomes", ()))
+                        ):
+                            cancelled.append(job["id"])
                     except (SlurmError, OSError) as exc:
                         failures.append(f"{job['id']}: {exc}")
                 jobs = pending
@@ -775,6 +784,7 @@ class NativeSlurm:
                 if abort_on_failure and service_for(self.root) is self:
                     self.abort(error)
                 raise error
+            return cancelled
 
     def submit(self, kind, script, *, key, stage, cwd=None, resources=(), metadata=None):
         with self.lock:
@@ -1046,7 +1056,7 @@ def _legacy_scorer_options() -> tuple[str, ...]:
 
 
 @contextmanager
-def managed_compute(work_dir, launch_id, backend, *, scorer_resources=None):
+def managed_compute(work_dir, launch_id, backend, *, scorer_resources=None, scoring_enabled=True):
     """Keep ownership through all worker and scoring threads under the run lease."""
     root = Path(work_dir).resolve()
     service = NativeSlurm(root, launch_id)
@@ -1066,9 +1076,12 @@ def managed_compute(work_dir, launch_id, backend, *, scorer_resources=None):
             atomic_write_json(hitl_run_control_dir(root) / "compute.json", {"backend": backend})
         yield None
         return
-    selection = (ScorerResources.parse(scorer_resources) if scorer_resources is not None
-                 else ScorerResources.load(root))
-    service.scorer_options = selection.arguments() if selection else _legacy_scorer_options()
+    if scoring_enabled:
+        selection = (ScorerResources.parse(scorer_resources) if scorer_resources is not None
+                     else ScorerResources.load(root))
+        service.scorer_options = selection.arguments() if selection else _legacy_scorer_options()
+    elif scorer_resources is not None:
+        raise ValueError("Ordinary research does not use scoring resources.")
     for binary in ("sbatch", "scontrol", "squeue", "scancel", "sacct"):
         if not shutil.which(binary):
             raise SlurmError(f"Native Slurm requires {binary} on the controller host")

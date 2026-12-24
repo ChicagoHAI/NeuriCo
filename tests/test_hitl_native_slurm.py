@@ -52,7 +52,8 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focu
     for mode in ("fresh", "continue"):
         options = dict(provider="codex", workflow=workflow, hitl_mode=policy, iterations=3)
         resources = ScorerResources(gpu_type="a100", gpu_count=2 if mode == "fresh" else 1)
-        options["scorer_resources"] = resources.to_dict()
+        if workflow == "autoresearch":
+            options["scorer_resources"] = resources.to_dict()
         if workflow == "autoresearch" and focused:
             options.update(proposal_mode="collaborative", participant_count=4, discussion_rounds=2,
                            planning_mode="collaborative", planning_participant_count=3,
@@ -74,7 +75,10 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focu
         assert response["mode"] == mode
         request, = hitl_launch_requests_dir(tmp_path).glob("request.*.json")
         data = worker._load_request(request)
-        assert data["version"] == 9 and data["scorer_resources"] == resources.to_dict()
+        if workflow == "ordinary":
+            assert data["version"] == 8 and "scorer_resources" not in data
+        else:
+            assert data["version"] == 9 and data["scorer_resources"] == resources.to_dict()
         if workflow == "autoresearch" and focused:
             assert data["planning_mode"] == data["proposal_mode"] == "collaborative"
         runner = Mock()
@@ -90,7 +94,7 @@ def test_managed_launch(tmp_path, monkeypatch, interface, policy, workflow, focu
             field = "hitl_autoresearch" if mode == "fresh" else "hitl_continue_autoresearch"
         assert args["hitl_mode"] == policy and args[field] == interface
         assert args["compute_backend"] == slurm.NATIVE
-        assert args["scorer_resources"] == resources.to_dict()
+        assert args["scorer_resources"] == options.get("scorer_resources")
         assert args["focused_autoresearch"] is focused
 
 
@@ -826,7 +830,7 @@ def direct_runner(tmp_path):
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
 @pytest.mark.parametrize("launcher", [False, True])
-def test_ordinary_evaluator_failure_still_requests_repair(
+def test_autoresearch_evaluator_failure_still_requests_repair(
     tmp_path, scheduler, isolated_score, monkeypatch, mode, focused, launcher,
 ):
     from contextlib import nullcontext
@@ -842,7 +846,7 @@ def test_ordinary_evaluator_failure_still_requests_repair(
     class Checked(Exception):
         pass
 
-    def check(*args):
+    def check(*args, **kwargs):
         control = slurm.active_hitl_run_stop_control()
         if launcher:
             assert control is outer
@@ -858,13 +862,50 @@ def test_ordinary_evaluator_failure_still_requests_repair(
         assert "FAILED, exit 7:0" in review["prompt"]
         raise Checked
 
-    monkeypatch.setattr("core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume", check)
+    monkeypatch.setattr("core.hitl_autoresearch.finalize_previous_budget_exhaustion_if_needed", check)
     with activate_hitl_run_stop_control(outer) if launcher else nullcontext():
         with pytest.raises(Checked):
-            runner.run_research("idea", hitl_research="web", hitl_mode=mode,
+            runner.run_research("idea", hitl_autoresearch="web", hitl_mode=mode,
                                 compute_backend=slurm.NATIVE, focused_autoresearch=focused)
         assert slurm.active_hitl_run_stop_control() is outer
     assert_no_score(tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("broken", [False, True])
+def test_ordinary_preserves_scorer_preferences(tmp_path, scheduler, monkeypatch, mode, focused, broken):
+    from core.hitl_paths import hitl_scorer_resources_path
+    from core.hitl_workspace_view import HitlWorkspaceView
+
+    runner = direct_runner(tmp_path)
+    ScorerResources(cpus=3).save(tmp_path)
+    path = hitl_scorer_resources_path(tmp_path)
+    if broken:
+        path.write_text("broken")
+    before = path.read_bytes()
+    monkeypatch.setenv("NEURICO_DSI_SCORER_ARGS", "--invalid")
+    options = dict(hitl_research="cli", compute_backend=slurm.NATIVE, hitl_mode=mode,
+                   focused_autoresearch=focused)
+    with pytest.raises(ValueError, match="Ordinary research"):
+        runner.run_research("idea", scorer_resources=ScorerResources().to_dict(), **options)
+
+    class Checked(Exception):
+        pass
+
+    def check(*args):
+        service = slurm.service_for(tmp_path)
+        assert service.scorer_options == ()
+        assert slurm.active_hitl_run_stop_control().request_id == service.launch
+        assert not HitlWorkspaceView(tmp_path).live_status()["scorer_summary"]
+        service.submit("experiment", "job.sh", key=uuid4().hex, stage="experiment_runner")
+        raise Checked
+
+    monkeypatch.setattr("core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume", check)
+    with pytest.raises(Checked):
+        runner.run_research("idea", **options)
+    assert path.read_bytes() == before
+    assert scheduler.cancelled == {"100"} and not scheduler.live
 
 
 def test_direct_local_ordinary_does_not_install_control(tmp_path, monkeypatch):
@@ -907,13 +948,15 @@ def test_real_runner_cleans_before_recovery(tmp_path, scheduler, mode, entry, fo
         assert not scheduler.live
         assert json.loads(unsubmitted.read_text())["state"] == "ABANDONED"
         assert slurm.service_for(tmp_path).interrupted == ["100"]
-        assert slurm.service_for(tmp_path).scorer_options == resources.arguments()
+        assert slurm.service_for(tmp_path).scorer_options == (resources.arguments() if resources else ())
         raise ReachedRecovery
 
     check = Mock(side_effect=verify)
     monkeypatch.setattr(boundary, check)
-    resources = ScorerResources(gpu_count=0, cpus=3)
-    run_args = {entry: "cli", "scorer_resources": resources.to_dict()}
+    resources = None if entry == "hitl_research" else ScorerResources(gpu_count=0, cpus=3)
+    run_args = {entry: "cli"}
+    if resources:
+        run_args["scorer_resources"] = resources.to_dict()
     if focused is not None:
         run_args["focused_autoresearch"] = focused
     scheduler.offline = True
@@ -1486,6 +1529,62 @@ def test_late_cancel_reports_verified_outcome(
             runtime.clear_idea_tool_context()
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("workflow", ["ordinary", None], ids=["ordinary", "autoresearch"])
+@pytest.mark.parametrize("operation", ["status", "cancel", "restart"])
+@pytest.mark.parametrize("failure", ["FAILED", "TIMEOUT", "OUT_OF_MEMORY", "PREEMPTED"])
+def test_mixed_array_preserves_failure_and_cancellation(
+    tmp_path, scheduler, cleanup_clock, monkeypatch, mode, focused, workflow, operation, failure,
+):
+    PipelineState(tmp_path, workflow=workflow, focused_autoresearch=focused)
+    rows = [(0, "CANCELLED", "0:15"), (1, failure, "7:0"), (2, "COMPLETED", "0:0")]
+    service = slurm.NativeSlurm(tmp_path, "initial")
+    service.connect()
+    for jid, order in (("100", rows), ("101", rows[::-1])):
+        scheduler.array_ids[jid] = [0, 1, 2]
+        scheduler.array_results[jid] = order
+        service.submit("experiment", "job.sh", key=uuid4().hex, stage="experiment_runner")
+    if operation == "restart":
+        service = slurm.NativeSlurm(tmp_path, "restart")
+        service.recover()
+        assert set(service.interrupted) == {"100", "101"}
+        assert not scheduler.live
+    else:
+        if operation == "status":
+            scheduler.live.clear()
+            service.refresh("experiment")
+            cleanup_clock.return_value = slurm.POLL_SECONDS
+        monkeypatch.setitem(slurm._SERVICES, tmp_path.resolve(), service)
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+        monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+        monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("initial")
+
+        def command(op, **kwargs):
+            return runtime.slurm_command(dict(operation=op, owner=runtime._slurm_owner, **kwargs))
+
+        try:
+            for jid in ("100", "101"):
+                assert command(operation, id=jid)["state"] == "FAILED"
+            runtime.end_slurm_worker()
+            runtime.begin_slurm_worker("replacement", replacement=True)
+            assert command("list")["active"] == []
+            for jid in ("100", "101"):
+                info = command("status", id=jid)
+                assert info["state"] == "FAILED" and info["done"]
+                assert info["reason"] == ("Process exited with code 7" if failure == "FAILED" else failure)
+                assert (jid + "_1", failure, "7:0") in info["outcomes"]
+        finally:
+            runtime.clear_idea_tool_context()
+    for jid in ("100", "101"):
+        record = json.loads((scheduler.history[jid] / "job.json").read_text())
+        assert record["state"] == failure and record["done"]
+        assert sorted(record["outcomes"]) == [[f"{jid}_{i}", state, code] for i, state, code in rows]
+    service.close()
+
+
 @pytest.mark.parametrize("lost_response", [False, True])
 def test_cancel_waits_for_actual_termination(tmp_path, scheduler, lost_response):
     with slurm.managed_compute(tmp_path, "live", slurm.NATIVE) as service:
@@ -1977,6 +2076,61 @@ def test_artifacts_without_managed_native_service(tmp_path, monkeypatch, backend
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("workflow", ["ordinary", None], ids=["ordinary", "autoresearch"])
+@pytest.mark.parametrize("status", [200, 503])
+def test_truncated_submission_reply_retries_same_job(
+    tmp_path, scheduler, monkeypatch, capsys, mode, focused, workflow, status,
+):
+    from http.client import HTTPResponse
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from core import hitl_slurm
+
+    PipelineState(tmp_path, workflow=workflow, focused_autoresearch=focused)
+    with slurm.managed_compute(tmp_path, "run", slurm.NATIVE) as service:
+        runtime = HitlRuntime(tmp_path, "experiment_runner", manager=Mock(), hitl_mode=mode)
+        monkeypatch.setattr(runtime, "_start_idea_tool_server", lambda: None)
+        monkeypatch.setattr(runtime, "_write_idea_tool_commands", lambda: None)
+        runtime.prepare_idea_tool_context(hitl_stage="execution")
+        runtime.begin_slurm_worker("first")
+        monkeypatch.setenv("NEURICO_HITL_URL", "http://127.0.0.1")
+        monkeypatch.setenv("NEURICO_HITL_TOKEN", "test")
+        monkeypatch.setenv("NEURICO_SLURM_OWNER", runtime._slurm_owner)
+        requests = []
+
+        def reply(request, timeout):
+            payload = json.loads(request.data)
+            requests.append(payload)
+            result = runtime.slurm_command(payload)
+            code = status if len(requests) == 1 else 200
+            body = json.dumps({"ok": True, **result} if code == 200 else {"error": "lost"}).encode()
+            headers = f"HTTP/1.1 {code} Reply\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+            stream = BytesIO(headers + (body[:6] if len(requests) == 1 else body))
+            response = HTTPResponse(Mock(makefile=Mock(return_value=stream)))
+            response.begin()
+            if code != 200:
+                raise HTTPError(request.full_url, code, "lost", response.headers, response)
+            return response
+
+        monkeypatch.setattr("urllib.request.urlopen", reply)
+        try:
+            capsys.readouterr()
+            assert hitl_slurm.main(["submit", "job.sh"]) == 2
+            key, = service.jobs
+            assert f"--key {key}" in capsys.readouterr().err
+            runtime.end_slurm_worker()
+            runtime.begin_slurm_worker("replacement", replacement=True)
+            monkeypatch.setenv("NEURICO_SLURM_OWNER", runtime._slurm_owner)
+            assert hitl_slurm.main(["submit", "job.sh", "--key", key]) == 0
+            assert json.loads(capsys.readouterr().out)["id"] == "100"
+            assert [request["key"] for request in requests] == [key, key]
+            assert sum(argv[0] == "sbatch" for argv in scheduler.calls) == 1
+        finally:
+            runtime.clear_idea_tool_context()
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
 def test_worker_submission_outcomes(tmp_path, scheduler, monkeypatch, capsys, mode, focused):
     from core import hitl_slurm
     from core.hitl_tool_client import HitlToolClientError
@@ -2329,8 +2483,15 @@ def test_replacement_reconstructs_experiments(tmp_path, scheduler, mode, focused
             scheduler.live.pop(late["id"])
             assert command("cancel", late["id"])["state"] == "COMPLETED"
             assert command("wait", late["id"])["state"] == "COMPLETED"
+            scheduler.array_ids["104"] = [0, 1]
+            scheduler.array_results["104"] = [(0, "CANCELLED", "0:15"), (1, "FAILED", "7:0")]
+            assert command("submit", "job.sh")["id"] == "104"
+            assert command("cancel", "104")["state"] == "FAILED"
+            mixed_result = command("wait", "104", ok=False)
+            assert mixed_result["reason"] == "Process exited with code 7"
+            assert mixed_result["outcomes"] == command("status", "104")["outcomes"]
             assert runtime.finish_tool_phase({}, invocation=runtime._slurm_owner)["final"]
-            assert len(scheduler.history) == 4
+            assert len(scheduler.history) == 5
         finally:
             scheduler.offline = False
             runtime.clear_idea_tool_context()

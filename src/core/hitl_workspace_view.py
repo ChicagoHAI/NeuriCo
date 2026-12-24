@@ -737,7 +737,7 @@ class HitlWorkspaceView:
     ) -> Dict[str, Any]:
         """Interpret runtime facts once for every HITL user interface."""
         from core.native_slurm import compute_state
-        from core.slurm_resources import ScorerResources
+        from core.slurm_resources import ScorerResources, uses_runtime_scorer
 
         compute = compute_state(self.work_dir)
         if not owner_checked:
@@ -933,7 +933,9 @@ class HitlWorkspaceView:
                 "slurm_jobs": compute.get("jobs", {}),
                 "scorer_resources": (resources or ScorerResources()).to_dict(),
                 "scorer_resources_error": resource_error,
-                "scorer_summary": resources.summary() if resources else "",
+                "scorer_summary": (
+                    resources.summary() if resources and uses_runtime_scorer(workflow, operation) else ""
+                ),
                 "hitl_mode": hitl_mode if hitl_mode in {"full", "auto"} else "full",
                 "provider": provider,
                 "started_at": started_at,

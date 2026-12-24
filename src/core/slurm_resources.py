@@ -18,6 +18,10 @@ _PATTERNS = {
 }
 
 
+def uses_runtime_scorer(workflow: str, operation: str) -> bool:
+    return workflow == "autoresearch" or operation == "construct_baseline"
+
+
 def resource_value(field: str, value):
     """Normalize one input, also used for field-specific terminal retries."""
     if field in ("cpus", "gpu_count"):

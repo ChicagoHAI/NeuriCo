@@ -59,6 +59,10 @@ worktree.
 
 ### Scoring resources
 
+AutoResearch and baseline construction use a private scorer in Auto and Full
+HITL, including focused mode. Ordinary research skips scorer setup in both
+interfaces and leaves saved settings unchanged.
+
 In the browser, selecting **Native Slurm** opens **Scoring resources**.
 In terminal `/run`, select `dsi-slurm-native` and press Enter at each prompt
 to keep the displayed value. Use `-` to clear an optional terminal setting
@@ -80,7 +84,7 @@ values, including after a switch to local compute. Changing settings affects
 new scoring submissions. Cached scores remain valid and workers cannot change
 the active selection through their tools.
 
-For scripted managed launches, pass `--scorer-resources FILE` with a JSON
+For scripted managed AutoResearch launches, pass `--scorer-resources FILE` with a JSON
 object. For example, save the following CPU-only configuration as `cpu.json`.
 
 ```json
@@ -93,7 +97,7 @@ uv run python src/core/runner.py IDEA_ID --hitl-autoresearch cli \
 ```
 
 Optional JSON keys are `gpu_type`, `account`, `qos`, `constraint` and `exclude`.
-An explicit selection overrides saved settings. Managed launches without either
+An explicit selection overrides saved settings. Direct scored launches without either
 use the earlier `NEURICO_DSI_SCORER_ARGS` fallback and its ten-minute limit
 when no other timeout is set. Users migrating from that variable should enter
 their settings in the interface once. The runtime passes a limited environment
@@ -108,6 +112,12 @@ worker replacement, use `--all` to check for jobs that finished during the
 handoff. Both views exclude private scoring jobs and earlier launches.
 Workers use `hitl-slurm submit SCRIPT`, then
 `hitl-slurm status ID`, `hitl-slurm wait ID` or `hitl-slurm cancel ID`.
+If a submit reply is lost or truncated, retry the same script with the
+printed `--key` so the runtime can find the original submission. A replacement
+worker can reuse that key during the same run.
+
+When some array tasks fail and others are cancelled, the job reports a
+failure. Use status or wait to inspect the individual outcomes.
 Status and wait check only the requested experiment. If verification fails
 for one job, both list views include an `error` on that entry alongside its
 last known state. Other jobs still update. A failed shared queue query

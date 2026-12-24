@@ -262,7 +262,7 @@ class _RecoveryManager:
 
 
 def _seed_interrupted_initial_scoring(
-    work_dir: Path, *, score_cached: bool, mode: str, ordinary=False, focused=False,
+    work_dir: Path, *, score_cached: bool, mode: str, focused=False,
 ):
     """Create the durable boundary left by process loss during initial scoring."""
     subprocess.run(["git", "init", "-q", str(work_dir)], check=True)
@@ -294,7 +294,7 @@ def _seed_interrupted_initial_scoring(
         work_dir,
         templates_dir=Path(__file__).resolve().parents[1] / "templates",
         hitl_manager=manager,
-        hitl_autoresearch=not ordinary,
+        hitl_autoresearch=True,
         managed_initial_run=True,
         focused_autoresearch=focused,
         hitl_mode=mode,
@@ -500,27 +500,20 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
 
 @pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("focused", [False, True])
-@pytest.mark.parametrize(("entry", "failure"), [
-    ("hitl_research", "Invalid account"),
-    ("hitl_research", "Accounting unavailable"),
-    ("hitl_autoresearch", "Invalid account"),
-    ("hitl_autoresearch", "Accounting unavailable"),
-    ("hitl_autoresearch", "missing marker"),
-    ("hitl_autoresearch", "invalid marker"),
-    ("hitl_autoresearch", "stale marker"),
-    ("hitl_autoresearch", "unknown restarts"),
+@pytest.mark.parametrize("failure", [
+    "Invalid account", "Accounting unavailable", "missing marker",
+    "invalid marker", "stale marker", "unknown restarts",
 ])
 def test_direct_native_scoring_failure_and_recovery(
-    tmp_path, monkeypatch, mode, focused, entry, failure,
+    tmp_path, monkeypatch, mode, focused, failure,
 ):
     from unittest.mock import Mock, patch
     from core import native_slurm as slurm
     from core.hitl_run_control import raise_if_hitl_run_stop_requested
     from core.runner import ResearchRunner
 
-    ordinary = entry == "hitl_research"
     orchestrator, manager, source, _ = _seed_interrupted_initial_scoring(
-        tmp_path, score_cached=False, mode=mode, ordinary=ordinary, focused=focused,
+        tmp_path, score_cached=False, mode=mode, focused=focused,
     )
     slurm.NativeSlurm(tmp_path, "original")._publish()
     monkeypatch.setattr(slurm.NativeSlurm, "connect", lambda self: None)
@@ -598,10 +591,8 @@ def test_direct_native_scoring_failure_and_recovery(
             ))
         raise Scored
 
-    boundary = ("core.pipeline_orchestrator.ResearchPipelineOrchestrator.prepare_initial_resume"
-                if ordinary else "core.hitl_autoresearch.finalize_previous_budget_exhaustion_if_needed")
-    monkeypatch.setattr(boundary, resume)
-    options = {entry: "cli", "hitl_mode": mode, "focused_autoresearch": focused}
+    monkeypatch.setattr("core.hitl_autoresearch.finalize_previous_budget_exhaustion_if_needed", resume)
+    options = {"hitl_autoresearch": "cli", "hitl_mode": mode, "focused_autoresearch": focused}
     backend = slurm.NATIVE if failure == "Invalid account" else None
     expected = (failure if failure in {"Invalid account", "Accounting unavailable"}
                 else "Cannot verify the final execution of Slurm scoring job 100")
@@ -620,7 +611,7 @@ def test_direct_native_scoring_failure_and_recovery(
     # No explicit backend on restart. Recover the same approved candidate.
     orchestrator = pipeline.ResearchPipelineOrchestrator(
         tmp_path, templates_dir=orchestrator.templates_dir, hitl_manager=manager,
-        managed_initial_run=True, hitl_autoresearch=not ordinary, hitl_mode=mode,
+        managed_initial_run=True, hitl_autoresearch=True, hitl_mode=mode,
         focused_autoresearch=focused,
     )
     with pytest.raises(Scored):

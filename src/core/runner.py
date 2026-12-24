@@ -188,6 +188,8 @@ def _with_hitl_workspace_run_ownership(method):
                 raise ValueError("Scoring resources require managed HITL with native Slurm.")
             return method(self, *args, **kwargs)
         if resources is not None:
+            if arguments.arguments["hitl_research"]:
+                raise ValueError("Ordinary research does not use scoring resources.")
             from core.slurm_resources import ScorerResources
 
             resources = ScorerResources.parse(resources).to_dict()
@@ -219,6 +221,7 @@ def _with_hitl_workspace_run_ownership(method):
         )
         hitl_mode = normalize_hitl_mode(arguments.arguments["hitl_mode"])
         baseline_construction = bool(arguments.arguments["hitl_construct_baseline"])
+        operation = "construct_baseline" if baseline_construction else "research"
         workflow = (
             "ordinary"
             if arguments.arguments["hitl_research"] or baseline_construction
@@ -241,9 +244,7 @@ def _with_hitl_workspace_run_ownership(method):
                     "idea_id": idea_id,
                     "interface": str(hitl_interface),
                     "mode": mode,
-                    "operation": (
-                        "construct_baseline" if baseline_construction else "research"
-                    ),
+                    "operation": operation,
                     "workflow": workflow,
                     "hitl_mode": hitl_mode.value,
                     "provider": str(arguments.arguments["provider"]),
@@ -254,19 +255,21 @@ def _with_hitl_workspace_run_ownership(method):
             )
             from core.native_slurm import NATIVE, managed_backend, managed_compute
             from core.pipeline_orchestrator import PipelineState
+            from core.slurm_resources import uses_runtime_scorer
 
             PipelineState.require_compatible_workflow(work_dir, workflow)
             backend = managed_backend(work_dir, arguments.arguments["compute_backend"])
             arguments.arguments["compute_backend"] = backend
             launch_id = control.request_id if control else uuid4().hex
             # Direct Ordinary runs may inherit native Slurm from the workspace.
-            # The scorer thread must be able to wake a worker held for approval.
+            # A scheduler failure must be able to wake a blocked worker.
             if backend == NATIVE and control is None:
                 control = HitlRunStopControl(work_dir, launch_id)
                 stack.enter_context(activate_hitl_run_stop_control(control))
             service = stack.enter_context(managed_compute(
                 work_dir, launch_id, backend,
                 scorer_resources=resources,
+                scoring_enabled=uses_runtime_scorer(workflow, operation),
             ))
             if baseline_construction:
                 from core.hitl_autoresearch import (
@@ -2360,7 +2363,7 @@ def main():
     )
     parser.add_argument(
         "--scorer-resources", type=Path, metavar="FILE",
-        help="JSON resource settings for managed native Slurm scoring jobs",
+        help="JSON resource settings for managed native Slurm AutoResearch scoring jobs",
     )
     parser.add_argument(
         "--compute-backend",
@@ -2635,8 +2638,8 @@ def main():
         from core.slurm_resources import ScorerResources
 
         if (args.comment_mode or args.compute_backend not in (None, "dsi-slurm-native")
-                or not (args.hitl_research or args.hitl_autoresearch or args.hitl_continue_autoresearch)):
-            parser.error("--scorer-resources requires managed HITL with native Slurm.")
+                or args.hitl_research or not (args.hitl_autoresearch or args.hitl_continue_autoresearch)):
+            parser.error("--scorer-resources requires managed AutoResearch with native Slurm.")
         try:
             data = json.loads(args.scorer_resources.read_text(encoding="utf-8"))
             scorer_resources = ScorerResources.parse(data).to_dict()

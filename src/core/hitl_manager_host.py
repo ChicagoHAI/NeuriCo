@@ -1050,8 +1050,10 @@ class HitlTerminalChannel(UserChannel):
                 default_compute, {"local", "dsi-slurm-native"},
                 "Choose local or dsi-slurm-native.", cancellable=True,
             )
+            from core.slurm_resources import uses_runtime_scorer
+
             scoring = {}
-            if compute_backend == "dsi-slurm-native":
+            if compute_backend == "dsi-slurm-native" and uses_runtime_scorer(workflow, operation):
                 scoring["scorer_resources"] = self._read_scorer_resources(status)
             proposal_mode = SINGLE_PROPOSAL_MODE
             proposer_count = None

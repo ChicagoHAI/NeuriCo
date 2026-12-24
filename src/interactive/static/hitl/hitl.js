@@ -957,7 +957,9 @@
     const github = q("input", { id: "run-github", type: "checkbox", "data-focus-key": "run-github" }); github.checked = state.runDraft.github; github.onchange = () => { state.runDraft.github = github.checked; };
     const style = q("select", { id: "run-style", "data-focus-key": "run-style" }); [["auto", "Automatic"], ["neurips", "NeurIPS"], ["icml", "ICML"], ["acl", "ACL"]].forEach(([value, label]) => style.append(q("option", { value, text: label }))); style.value = state.runDraft.paperStyle; style.onchange = () => { state.runDraft.paperStyle = style.value; };
     const row = (label, control) => q("label", { class: "run-row" }, [q("span", { text: label }), control]);
-    const scoring = compute.value === "dsi-slurm-native" ? scoringFields(live, row) : null;
+    const autoresearchSetup = !constructingBaseline && workflow.value === "autoresearch";
+    const scoring = compute.value === "dsi-slurm-native" && (constructingBaseline || autoresearchSetup)
+      ? scoringFields(live, row) : null;
     const start = () => {
       const computeOptions = { compute_backend: compute.value };
       if (scoring) {
@@ -1047,7 +1049,6 @@
       }
       launchRun(payload);
     };
-    const autoresearchSetup = !constructingBaseline && workflow.value === "autoresearch";
     const rankedSetup = autoresearchSetup && proposalMode.value === "independent_ranked";
     const collaborativeSetup = autoresearchSetup && proposalMode.value === "collaborative";
     const collaborativePlanningSetup = autoresearchSetup && planningMode.value === "collaborative";
