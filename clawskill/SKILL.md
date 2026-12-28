@@ -24,7 +24,7 @@ tags:
 
 NeuriCo turns a structured research idea into experiments, results,
 documentation, and an optional paper. It supports Claude Code, Codex, and
-Gemini.
+Antigravity (agy).
 
 Source: [github.com/ChicagoHAI/neurico](https://github.com/ChicagoHAI/neurico)
 
@@ -60,7 +60,7 @@ cd neurico
 ```
 
 Quick setup pulls the current image, creates minimal configuration, and guides
-the user through Claude OAuth login. Run `./neurico setup` for Codex or Gemini,
+the user through Claude OAuth login. Run `./neurico setup` for Codex or agy,
 GitHub configuration, optional API keys, or a custom workspace.
 
 ### Local `uv`
@@ -72,7 +72,7 @@ git clone https://github.com/ChicagoHAI/neurico.git
 cd neurico
 uv sync
 cp .env.example .env
-claude  # or: codex, gemini
+claude  # or: codex, agy
 ```
 
 The final command performs OAuth login. API keys are optional for the basic
@@ -111,7 +111,7 @@ The web and terminal commands are two interfaces for the same HITL mode. Use
 `/run` in the interface to configure and start research. NeuriCo automatically
 detects fresh or continuing HITL state.
 
-Replace `claude` with an authenticated `codex` or `gemini` provider.
+Replace `claude` with an authenticated `codex` or `agy` provider.
 
 ## Other idea sources
 

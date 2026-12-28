@@ -260,6 +260,10 @@ Follow these conventions for empirical finance papers:
    - Binscatter plots: indicate controls absorbed
    - Event studies: show pre-trends and confidence intervals
    - All figures need self-contained captions
+   - Make data plots with the scientific-figures skill ({{ figures_skill_path }}):
+     plot only numbers from the experiment outputs, save each figure's data to
+     paper_draft/figures/data/<name>.json, include the PDF, and check the PNG
+     against the skill's Final Visual Check
 
 6. CITATIONS:
    - Use \citet{} for in-text: "As shown by \citet{fama1993}"

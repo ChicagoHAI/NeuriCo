@@ -29,6 +29,7 @@ from core.agent_cli import (
     append_prompt_block,
     build_agent_command,
     build_agent_environment,
+    encode_agent_prompt,
     provider_skill_root,
 )
 
@@ -85,6 +86,25 @@ def _generate_compute_backend_section(idea_spec: Dict[str, Any], provider: str =
     backend = get_runtime_compute_backend(idea_spec)
     skill_root = provider_skill_root(provider)
     dsi_skill_path = f"{skill_root}/dsi-slurm/SKILL.md"
+    if backend == "dsi-slurm-native":
+        native_skill_path = f"{skill_root}/dsi-slurm-native/SKILL.md"
+        return f"""
+═══════════════════════════════════════════════════════════════════════════════
+                         COMPUTE BACKEND: dsi-slurm-native
+═══════════════════════════════════════════════════════════════════════════════
+
+Runtime execution is pinned to DSI Slurm by `--compute-backend
+dsi-slurm-native`. NeuriCo runs on the cluster itself and the workspace is on
+the shared filesystem. Follow the installed {native_skill_path} for execution
+and log handling. Keep the proposal read-only. All training, evaluation,
+selection, benchmarks, smoke tests and result-changing checks must run in
+Slurm jobs. The controller is only for orchestration and reporting.
+
+Do not propose SSH-based submission, Modal, or any other backend. If missing
+DSI Slurm configuration or access would block the proposed change, make that
+blocker explicit in the proposal rather than suggesting a backend switch.
+
+"""
     if backend == "dsi-slurm":
         return f"""
 ═══════════════════════════════════════════════════════════════════════════════
@@ -408,20 +428,20 @@ def run_autoresearch_proposer(
     }
 
     try:
-        if hitl_submission:
+        if hitl_submission or provider == "agy":
             # HITL proposal submission is a live runtime interaction. Use the
             # shared runner so the configured deadline applies even while the
             # provider streams progress indefinitely.
             launch = run_prebuilt_cli_agent(
                 command_argv=shlex.split(cmd),
                 prompt=prompt,
-                work_dir=work_dir,
+                work_dir=work_dir if hitl_submission else attempt_dir,
                 log_file=artifact_dir / f"proposer_{provider}.log",
                 transcript_file=transcript_file,
                 env=env,
                 timeout=timeout,
                 provider=provider,
-                defer_provider_failure_to_runtime=True,
+                defer_provider_failure_to_runtime=hitl_submission,
                 cancel_event=cancel_event,
                 output_prefix=output_prefix,
             )
@@ -443,7 +463,7 @@ def run_autoresearch_proposer(
                     cwd=str(attempt_dir),
                 )
 
-                process.stdin.write(prompt)
+                process.stdin.write(encode_agent_prompt(provider, prompt))
                 process.stdin.close()
 
                 for line in iter(process.stdout.readline, ""):
@@ -467,6 +487,7 @@ def run_autoresearch_proposer(
     proposal_exists = proposal_path.exists() and proposal_path.stat().st_size > 0
     success = (
         return_code == 0
+        and (provider != "agy" or launch["success"])
         and (hitl_submission or proposal_exists)
         and error is None
         and not bool(launch.get("background_processes_terminated"))

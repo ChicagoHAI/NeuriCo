@@ -139,3 +139,15 @@ def test_codex_explicit_startup_failure_is_not_a_readiness_timeout(
         )
 
     assert not isinstance(raised.value, McpReadinessTimeout)
+
+
+def test_explicit_quota_exhaustion_stops_retries():
+    attempts = []
+
+    def exhausted(*args, **kwargs):
+        attempts.append(1)
+        raise llm_backend.ProviderQuotaExhausted("Check agy usage")
+
+    with pytest.raises(_ManagerProviderUnavailable, match="agy usage"):
+        HitlManager._send(_retrying_manager(exhausted), [], [])
+    assert len(attempts) == 1

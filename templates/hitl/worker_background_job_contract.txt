@@ -1,5 +1,6 @@
 It is illegal to end the session or request phase completion while any job you
-started is running in the background. You must monitor all jobs that you start
-until they complete successfully, and you must verify their outputs before
-proceeding. Any background job you leave behind unattended is considered
-illegal and dangerous, and it will be terminated.
+started or inherited is running in the background. Monitor jobs until they
+finish or cancel them. Check failures and verify the required outputs before
+proceeding. Runtime terminates unattended local processes on worker exit.
+If you replace a worker, check for managed Slurm jobs when authorized to
+execute. They can survive the previous worker's exit.

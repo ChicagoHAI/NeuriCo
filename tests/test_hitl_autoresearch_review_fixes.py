@@ -255,16 +255,16 @@ def test_snapshot_restore_agent_local_roundtrip(tmp_path):
 def test_restore_removes_agent_local_dir_absent_before(tmp_path):
     backup = tmp_path / "backup"
     backup.mkdir()
-    # .gemini did not exist at snapshot time.
+    # .agents did not exist at snapshot time.
     existed = _snapshot_bootstrap_agent_local(tmp_path, backup)
-    assert ".gemini" not in existed
+    assert ".agents" not in existed
 
     # Preparation creates it; restore must remove it to reach the prior state.
-    (tmp_path / ".gemini" / "skills").mkdir(parents=True)
-    (tmp_path / ".gemini" / "skills" / "new.txt").write_text("NEW")
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    (tmp_path / ".agents" / "skills" / "new.txt").write_text("NEW")
 
     _restore_bootstrap_agent_local(tmp_path, backup, existed)
-    assert not (tmp_path / ".gemini").exists()
+    assert not (tmp_path / ".agents").exists()
 
 
 def test_bootstrap_restores_provider_skills_on_prep_failure(tmp_path, monkeypatch):

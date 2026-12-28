@@ -25,6 +25,7 @@ from core.hitl_paths import (  # noqa: E402
 from core.hitl_runtime_state import HitlRuntimeState  # noqa: E402
 from core.hitl_workspace_guard import HitlWorkspaceWriteGuard  # noqa: E402
 from core.hitl_workspace_view import HitlWorkspaceView  # noqa: E402
+from core.slurm_resources import ScorerResources  # noqa: E402
 from core.scoring_seal import seal_scoring_files, sealed_dir_for  # noqa: E402
 
 
@@ -130,6 +131,8 @@ def test_private_hitl_restore_preserves_current_launch_identity(tmp_path):
     )
 
     store = HitlGitStateStore(tmp_path)
+    resources = ScorerResources(gpu_type="a100")
+    resources.save(tmp_path)
     launch_path.write_text('{"request_id":"current-run"}\n', encoding="utf-8")
     runtime_path.write_text('{"boundary":"after"}\n', encoding="utf-8")
     snapshot = store.create_rollback_snapshot()
@@ -148,8 +151,10 @@ def test_private_hitl_restore_preserves_current_launch_identity(tmp_path):
         text=True,
     ).stdout.splitlines()
     assert ".neurico/hitl/launch.json" not in captured_paths
+    assert ".neurico/hitl/control/scorer_resources.json" not in captured_paths
 
     store.restore(legacy_ref)
+    assert ScorerResources.load(tmp_path) == resources
 
     assert launch_path.read_text(encoding="utf-8") == '{"request_id":"current-run"}\n'
     assert runtime_path.read_text(encoding="utf-8") == '{"boundary":"before"}\n'
@@ -256,7 +261,9 @@ class _RecoveryManager:
         self.completed.set()
 
 
-def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool):
+def _seed_interrupted_initial_scoring(
+    work_dir: Path, *, score_cached: bool, mode: str, focused=False,
+):
     """Create the durable boundary left by process loss during initial scoring."""
     subprocess.run(["git", "init", "-q", str(work_dir)], check=True)
     (work_dir / "base.txt").write_text("pre-experiment\n", encoding="utf-8")
@@ -288,7 +295,9 @@ def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool):
         templates_dir=Path(__file__).resolve().parents[1] / "templates",
         hitl_manager=manager,
         hitl_autoresearch=True,
-        hitl_mode="auto",
+        managed_initial_run=True,
+        focused_autoresearch=focused,
+        hitl_mode=mode,
     )
     orchestrator._arm_experiment_runner_recovery_checkpoint()
     sealed_dir = seal_scoring_files(work_dir)
@@ -385,12 +394,14 @@ def _seed_interrupted_initial_scoring(work_dir: Path, *, score_cached: bool):
     return orchestrator, manager, source_sha, scorer_result
 
 
+@pytest.mark.parametrize("mode", ["auto", "full"])
 @pytest.mark.parametrize("score_cached", [False, True])
+@pytest.mark.parametrize("native", [False, True])
 def test_initial_scoring_resumes_without_rerunning_experiment(
-    tmp_path, monkeypatch, score_cached
+    tmp_path, monkeypatch, score_cached, mode, native, request
 ):
     orchestrator, manager, source_sha, scorer_result = _seed_interrupted_initial_scoring(
-        tmp_path, score_cached=score_cached
+        tmp_path, score_cached=score_cached, mode=mode
     )
     state_before = HitlRuntimeState(tmp_path).snapshot()
     candidate_before = (tmp_path / "candidate" / "model.py").read_bytes()
@@ -403,6 +414,33 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
         "_hitl_experiment_runner_source_prompt",
         lambda **_kwargs: "Experiment runner instructions",
     )
+    if native:
+        from contextlib import ExitStack
+        from core import native_slurm
+
+        ScorerResources(gpu_type="a100").save(tmp_path)
+        native_slurm.NativeSlurm(tmp_path, "original")._publish()
+        changed = ScorerResources(gpu_count=0, cpus=3)
+        monkeypatch.setattr(native_slurm.NativeSlurm, "connect", lambda self: None)
+        monkeypatch.setattr(native_slurm.NativeSlurm, "_queue", lambda self: [])
+        from unittest.mock import Mock
+        monkeypatch.setattr(native_slurm, "shutil", Mock(which=lambda name: name))
+        scope = ExitStack()
+        request.addfinalizer(scope.close)
+        service = scope.enter_context(native_slurm.managed_compute(
+            tmp_path, "recovered", native_slurm.NATIVE, scorer_resources=changed.to_dict()
+        ))
+
+        def submit(kind, script, *, cwd, resources, **kwargs):
+            assert kind == "scorer" and cwd != tmp_path
+            assert resources == changed.arguments()
+            scorer_calls.append(True)
+            (cwd / "scoring/results.json").write_text('{"score": 0.75}')
+            Path(script).with_suffix(".attempt").write_text("0\n")
+            return {"id": "100", "done": True, "state": "COMPLETED", "restarts": 0,
+                    "outcomes": [("100", "COMPLETED", "0:0")]}
+
+        monkeypatch.setattr(service, "submit", submit)
     runtime = orchestrator._create_hitl_runtime("experiment_runner")
     monkeypatch.setattr(orchestrator, "_create_hitl_runtime", lambda _stage: runtime)
     monkeypatch.setattr(
@@ -411,8 +449,11 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
         lambda _work_dir: {"valid": True, "issues": []},
     )
 
-    def resume_worker(**_kwargs):
-        result = runtime.resume_pending_worker_command()
+    def resume_worker(**kwargs):
+        invocation = kwargs["env_extra"].get("NEURICO_SLURM_OWNER")
+        if native:
+            assert invocation
+        result = runtime.resume_pending_worker_command(invocation=invocation)
         assert result["final"] is True
         return {"success": True}
 
@@ -422,7 +463,8 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
         scorer_calls.append(True)
         return dict(scorer_result)
 
-    monkeypatch.setattr(pipeline, "run_isolated_scorer", run_scorer)
+    if not native:
+        monkeypatch.setattr(pipeline, "run_isolated_scorer", run_scorer)
 
     assert orchestrator.prepare_initial_resume() is True
     assert HitlRuntimeState(tmp_path).snapshot() == state_before
@@ -441,6 +483,144 @@ def test_initial_scoring_resumes_without_rerunning_experiment(
     assert result["success"] is True
     assert len(scorer_calls) == (0 if score_cached else 1)
     assert (tmp_path / "candidate" / "model.py").read_bytes() == candidate_before
-    assert CheckpointManager(tmp_path).current_sha() == source_sha
+    if native and not score_cached:
+        # The real private worktree commits only the new evidence on top of
+        # the reviewed source. The cached and stubbed paths retain source_sha.
+        assert subprocess.check_output(
+            ["git", "rev-parse", "HEAD^"], cwd=tmp_path, text=True
+        ).strip() == source_sha
+        assert subprocess.check_output(
+            ["git", "diff", "--name-only", source_sha, "HEAD"], cwd=tmp_path, text=True
+        ).splitlines() == ["scoring/results.json"]
+    else:
+        assert CheckpointManager(tmp_path).current_sha() == source_sha
     assert HitlRuntimeState(tmp_path).pending_worker_command()["status"] == "resolved"
     assert manager.completed.is_set()
+
+
+@pytest.mark.parametrize("mode", ["auto", "full"])
+@pytest.mark.parametrize("focused", [False, True])
+@pytest.mark.parametrize("failure", [
+    "Invalid account", "Accounting unavailable", "missing marker",
+    "invalid marker", "stale marker", "unknown restarts",
+])
+def test_direct_native_scoring_failure_and_recovery(
+    tmp_path, monkeypatch, mode, focused, failure,
+):
+    from unittest.mock import Mock, patch
+    from core import native_slurm as slurm
+    from core.hitl_run_control import raise_if_hitl_run_stop_requested
+    from core.runner import ResearchRunner
+
+    orchestrator, manager, source, _ = _seed_interrupted_initial_scoring(
+        tmp_path, score_cached=False, mode=mode, focused=focused,
+    )
+    slurm.NativeSlurm(tmp_path, "original")._publish()
+    monkeypatch.setattr(slurm.NativeSlurm, "connect", lambda self: None)
+    monkeypatch.setattr(slurm.NativeSlurm, "_queue", lambda self: [])
+    monkeypatch.setattr(slurm, "shutil", Mock(which=lambda name: name))
+    monkeypatch.setattr(HitlRuntime, "_start_idea_tool_server", lambda self: None)
+    monkeypatch.setattr(HitlRuntime, "_write_idea_tool_commands", lambda self: None)
+    monkeypatch.setattr(pipeline.ResearchPipelineOrchestrator, "_hitl_experiment_runner_source_prompt",
+                        lambda self, **kwargs: "Experiment runner instructions")
+    monkeypatch.setattr(pipeline, "validate_required_artifact_contract",
+                        lambda work_dir: {"valid": True, "issues": []})
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.use_github = False
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {
+        "title": "Study", "metadata": {"local_workspace": str(tmp_path)},
+    }}
+    runner.runs_dir = tmp_path.parent
+    review = Mock(wraps=manager.review_initial_scoring_result)
+    manager.review_initial_scoring_result = review
+    manager.resume_worker_request = Mock(side_effect=lambda **kwargs: manager.completed.set())
+    wait = manager.wait_for_worker_request
+
+    def wait_or_stop(key):
+        for _ in range(500):
+            raise_if_hitl_run_stop_requested()
+            if manager.completed.wait(0.01):
+                return wait(key)
+        pytest.fail("Worker remained blocked after scoring")
+
+    manager.wait_for_worker_request = wait_or_stop
+    prepare = pipeline.ResearchPipelineOrchestrator.prepare_initial_resume
+    launches = []
+    scores = []
+
+    def submit(service, kind, script, *, cwd, **kwargs):
+        assert kind == "scorer"
+        launches.append((service.launch, slurm.active_hitl_run_stop_control()))
+        if len(launches) == 1 and failure == "Invalid account":
+            raise slurm.SlurmError(failure)
+        first = len(launches) == 1
+        (cwd / "scoring/results.json").write_text('{"score": 0.1}' if first else '{"score": 0.75}')
+        marker = Path(script).with_suffix(".attempt")
+        if first and failure == "invalid marker":
+            marker.write_bytes(b"\xff")
+        elif not first or failure != "missing marker":
+            marker.write_text("0\n")
+        if first and failure == "Accounting unavailable":
+            # Output exists, but the scheduler cannot verify the outcome.
+            service.refresh = Mock(side_effect=slurm.SlurmError(failure))
+            return {"id": "100", "done": False}
+        restarts = {"stale marker": 1, "unknown restarts": None}.get(failure, 0) if first else 0
+        return {"id": "100", "done": True, "state": "COMPLETED", "restarts": restarts,
+                "outcomes": [("100", "COMPLETED", "0:0")]}
+
+    monkeypatch.setattr(slurm.NativeSlurm, "submit", submit)
+
+    class Scored(Exception):
+        pass
+
+    def resume(*args, **kwargs):
+        assert prepare(orchestrator)
+        runtime = orchestrator._create_hitl_runtime("experiment_runner")
+
+        def reconnect(**options):
+            invocation = options["env_extra"]["NEURICO_SLURM_OWNER"]
+            assert runtime.resume_pending_worker_command(invocation=invocation)["final"]
+            return {"success": True}
+
+        with (patch.object(orchestrator, "_create_hitl_runtime", return_value=runtime),
+              patch.object(orchestrator, "_run_experiment_runner", reconnect)):
+            scores.append(orchestrator._run_experiment_runner_hitl(
+                idea={}, provider="codex", timeout=None, full_permissions=True,
+                scoring_enabled=True, scorer_timeout=None, sealed_dir=sealed_dir_for(tmp_path),
+            ))
+        raise Scored
+
+    monkeypatch.setattr("core.hitl_autoresearch.finalize_previous_budget_exhaustion_if_needed", resume)
+    options = {"hitl_autoresearch": "cli", "hitl_mode": mode, "focused_autoresearch": focused}
+    backend = slurm.NATIVE if failure == "Invalid account" else None
+    expected = (failure if failure in {"Invalid account", "Accounting unavailable"}
+                else "Cannot verify the final execution of Slurm scoring job 100")
+    with pytest.raises(slurm.SlurmError, match=expected):
+        runner.run_research("idea", compute_backend=backend, **options)
+    review.assert_not_called()
+    manager.resume_worker_request.assert_not_called()
+    assert not scores and slurm.active_hitl_run_stop_control() is None
+    launch, control = launches[0]
+    assert control.request_id == launch and control.stop_reason() == "slurm_failure"
+    pending = HitlRuntimeState(tmp_path).pending_worker_command()
+    assert pending["isolated_scoring"]["status"] == "prepared"
+    assert pending["isolated_scoring"]["source_checkpoint_sha"] == source
+    assert not (tmp_path / "scoring/results.json").exists()
+
+    # No explicit backend on restart. Recover the same approved candidate.
+    orchestrator = pipeline.ResearchPipelineOrchestrator(
+        tmp_path, templates_dir=orchestrator.templates_dir, hitl_manager=manager,
+        managed_initial_run=True, hitl_autoresearch=True, hitl_mode=mode,
+        focused_autoresearch=focused,
+    )
+    with pytest.raises(Scored):
+        runner.run_research("idea", **options)
+    assert len(launches) == 2 and launches[1][0] != launch
+    assert launches[1][1].request_id == launches[1][0] and not launches[1][1].requested()
+    assert len(scores) == 1 and scores[0]["success"]
+    review.assert_called_once()
+    assert review.call_args.kwargs["scorer_result"]["results"] == {"score": 0.75}
+    assert HitlRuntimeState(tmp_path).pending_worker_command()["status"] == "resolved"
+    assert subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=tmp_path, text=True).strip() == source
+    manager.resume_worker_request.assert_not_called()

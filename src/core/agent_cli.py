@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -13,13 +14,17 @@ from core.security import remove_github_credentials
 CLI_COMMANDS = {
     "claude": "claude -p",
     "codex": "codex exec",
-    "gemini": "gemini",
+    # Antigravity CLI (Google). Its -p flag only accepts the prompt as an argument,
+    # so NeuriCo feeds the prompt through stdin as one stream-json user message
+    # (see encode_agent_prompt). stream-json input requires stream-json output, so
+    # the output format is part of the base command rather than a transcript flag.
+    "agy": "agy --no-server --input-format stream-json --output-format stream-json",
 }
 
 TRANSCRIPT_FLAGS = {
     "claude": "--verbose --output-format stream-json",
     "codex": "--json",
-    "gemini": "--output-format stream-json",
+    "agy": "",
 }
 
 # Optional model override. The provider CLI's own default applies when unset.
@@ -28,13 +33,14 @@ MODEL_ENV_VAR = "NEURICO_AGENT_MODEL"
 MODEL_FLAGS = {
     "claude": "--model",
     "codex": "--model",
-    "gemini": "--model",
+    "agy": "--model",
 }
 
 PROVIDER_WORKSPACE_ROOTS = {
     "claude": ".claude",
     "codex": ".codex",
-    "gemini": ".gemini",
+    # agy discovers workspace skills under .agents/skills/.
+    "agy": ".agents",
 }
 
 
@@ -62,13 +68,30 @@ def model_slug(provider: str, model: Optional[str]) -> str:
     return slug
 
 
+# scribe launches the provider CLI itself. NeuriCo talks to agy only through
+# stream-json on stdin/stdout, and `scribe agy` is not known to pass agy's
+# --input-format/--output-format stream-json flags, so the combination is
+# rejected before any work starts.
+SCRIBE_UNSUPPORTED_PROVIDERS = frozenset({"agy"})
+
+
+def check_scribe_provider(provider: str, use_scribe: bool) -> None:
+    """Raise ValueError when ``--use-scribe`` cannot drive ``provider``."""
+    if use_scribe and provider in SCRIBE_UNSUPPORTED_PROVIDERS:
+        raise ValueError(
+            f"--use-scribe does not support --provider {provider}. NeuriCo sends "
+            f"{provider} its prompt as stream-json on stdin, and scribe does not "
+            f"launch {provider} in stream-json mode. Run without --use-scribe, "
+            "or use --provider claude or codex with scribe."
+        )
+
+
 def build_agent_command(
     provider: str,
     *,
     full_permissions: bool,
     use_scribe: bool = False,
     transcript_flags: Optional[Mapping[str, str]] = None,
-    gemini_skip_trust: bool = True,
     model: Optional[str] = None,
 ) -> str:
     """Build a provider command while leaving launch/completion policy to callers."""
@@ -76,16 +99,15 @@ def build_agent_command(
         raise ValueError(
             f"Unsupported provider: {provider}. Choose from: {list(CLI_COMMANDS.keys())}"
         )
+    check_scribe_provider(provider, use_scribe)
     command = f"scribe {provider}" if use_scribe else CLI_COMMANDS[provider]
     if full_permissions:
         if provider == "codex":
             command += " --yolo"
         elif provider == "claude":
             command += " --dangerously-skip-permissions"
-        elif provider == "gemini":
-            command += " --yolo"
-            if gemini_skip_trust:
-                command += " --skip-trust"
+        elif provider == "agy":
+            command += " --dangerously-skip-permissions"
     model_flag = agent_model_flag(provider, model)
     if model_flag:
         command += f" {model_flag}"
@@ -105,8 +127,6 @@ def build_agent_environment(
     env["PYTHONUNBUFFERED"] = "1"
     if env_extra:
         env.update({str(key): str(value) for key, value in env_extra.items()})
-    if provider == "gemini":
-        env["GEMINI_CLI_IDE_DISABLE"] = "1"
     remove_github_credentials(env)
     return env
 
@@ -119,6 +139,56 @@ def provider_workspace_root(provider: str) -> str:
 def provider_skill_root(provider: str) -> str:
     """Return the provider's workspace-local skills directory."""
     return f"{provider_workspace_root(provider)}/skills"
+
+
+def encode_agent_prompt(provider: Optional[str], prompt: str) -> str:
+    """Send one user event to agy. Other providers and local scripts use raw stdin."""
+    if provider != "agy":
+        return prompt
+    message = {"event": "user", "message": {"role": "user", "content": prompt}}
+    return json.dumps(message, ensure_ascii=False) + "\n"
+
+
+class AgyTurn:
+    """Parse one headless turn incrementally, retaining only the terminal event."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.result = None
+        self.permission_denied = False
+
+    def feed(self, line: str) -> None:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            # Worker logs may also contain stderr messages.
+            if "permission denied" in line.lower() or "requires approval" in line.lower():
+                self.permission_denied = True
+            return
+        if not isinstance(event, dict):
+            return
+        if event.get("event") == "result":
+            self.count += 1
+            self.result = event.get("result")
+
+    def response(self, *, require_text: bool = False) -> str:
+        if not self.count:
+            raise ValueError("agy output has no final result event")
+        if self.count != 1 or not isinstance(self.result, dict):
+            raise ValueError("agy expected exactly one valid final result")
+        if self.result.get("status") != "SUCCESS":
+            raise ValueError("agy result status was missing or unsuccessful")
+        text = self.result.get("response", "")
+        if not isinstance(text, str) or (require_text and not text.strip()):
+            raise ValueError("agy result event has an invalid or empty response")
+        return text
+
+
+def agy_final_response(stream: str, *, require_text: bool = False) -> str:
+    turn = AgyTurn()
+    for line in stream.splitlines():
+        turn.feed(line)
+    return turn.response(require_text=require_text)
 
 
 def append_prompt_block(prompt: str, block: str) -> str:

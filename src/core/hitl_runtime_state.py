@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterator, Optional
 
 import yaml
 
-from core.hitl_lock import exclusive_file_lock
+from core.hitl_lock import HITL_MANAGER_PROVIDERS, exclusive_file_lock
 from core.hitl_paths import hitl_runtime_state_path, hitl_state_dir
 from core.hitl_planning_mode import (
     PENDING_PLANNING_POLICY_FIELD,
@@ -617,13 +617,13 @@ class HitlRuntimeState:
     def manager_provider(self) -> str:
         """Return the workspace's selected manager backend, if configured."""
         provider = str(self.snapshot().get("manager_provider", "")).strip().lower()
-        return provider if provider in {"claude", "codex"} else ""
+        return provider if provider in HITL_MANAGER_PROVIDERS else ""
 
     def set_manager_provider(self, provider: str) -> str:
         """Persist the backend selected for this workspace's manager."""
         provider = str(provider or "").strip().lower()
-        if provider not in {"claude", "codex"}:
-            raise ValueError("Choose Claude or Codex for the HITL manager.")
+        if provider not in HITL_MANAGER_PROVIDERS:
+            raise ValueError("Choose Claude, Codex or Antigravity for the HITL manager.")
         with self._locked():
             self._state = self._load_unlocked() or self._default()
             self._state["manager_provider"] = provider

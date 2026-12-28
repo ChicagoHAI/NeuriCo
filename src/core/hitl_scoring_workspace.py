@@ -61,6 +61,9 @@ def _isolated_scoring_parent(work_dir: Path) -> Path:
 
 def discard_isolated_scoring_workspace(work_dir: Path) -> None:
     """Reclaim this workspace's runtime-owned scorer slot after completion or loss."""
+    from core.native_slurm import cleanup
+
+    cleanup(work_dir, kind="scorer")
     workspace = Path(work_dir).resolve()
     temporary_parent = _isolated_scoring_parent(workspace)
     scorer_dir = temporary_parent / "workspace"
@@ -500,13 +503,19 @@ def run_isolated_scorer(
         sealed_dir=sealed_dir,
         artifact_snapshot_id=artifact_snapshot_id,
     ) as (scorer_work_dir, evaluator_manifest_sha256):
-        raw_result = scorer(scorer_work_dir)
+        from core.native_slurm import scoring_scope
+
+        with scoring_scope(public_work_dir):
+            raw_result = scorer(scorer_work_dir)
         if not isinstance(raw_result, dict):
             raise HitlScoringWorkspaceError("Runtime scorer must return an object.")
         result = dict(raw_result)
         results = result.get("results")
         if not isinstance(results, dict):
-            raise HitlScoringWorkspaceError("Runtime scorer returned no structured results.")
+            message = "Runtime scorer returned no structured results."
+            if detail := result.get("failure_detail"):
+                message += f" {detail}"
+            raise HitlScoringWorkspaceError(message)
         scorer_results = scorer_work_dir / "scoring" / "results.json"
         scorer_results.parent.mkdir(parents=True, exist_ok=True)
         scorer_results.write_text(

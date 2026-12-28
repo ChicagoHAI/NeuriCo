@@ -82,7 +82,7 @@ IGNORED_DIR_NAMES = frozenset({
     ".venv", "venv", "env",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
     ".idea", ".vscode",
-    ".claude", ".gemini", ".codex",
+    ".claude", ".agents", ".gemini", ".codex",
     ".scoring_sealed",
     "node_modules",
     ".ipynb_checkpoints",

@@ -401,8 +401,15 @@ class HitlManager:
                 or self._manager_config.get("llm_model")
                 or None,
             )
+        if provider == "agy":
+            return LLMBackend(
+                backend="agy_cli",
+                model=self._manager_config.get("hitl_manager_llm_model")
+                or self._manager_config.get("agy_model")
+                or None,
+            )
         if provider != "codex":
-            raise ValueError("HITL manager provider must be codex or claude.")
+            raise ValueError("HITL manager provider must be codex, claude or agy.")
         return LLMBackend(
             backend="codex_cli",
             model=self._manager_config.get("hitl_manager_llm_model")
@@ -696,7 +703,7 @@ class HitlManager:
         return f"mcp__{cls._CLI_MCP_SERVER_NAME}__{tool_name}"
 
     def _uses_cli_mcp_bridge(self) -> bool:
-        return getattr(self.backend, "backend", None) in {"cli", "codex_cli", "codex"}
+        return getattr(self.backend, "backend", None) in {"cli", "codex_cli", "codex", "agy_cli"}
 
     def _ensure_cli_mcp_bridge(self) -> None:
         """Start the private manager bridge used only by HITL CLI turns."""
@@ -3152,7 +3159,7 @@ class HitlManager:
     def _send(
         self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], *, backend: Any = None
     ) -> Any:
-        from interactive.llm_backend import McpReadinessTimeout
+        from interactive.llm_backend import McpReadinessTimeout, ProviderQuotaExhausted
 
         with self._backend_lifecycle_lock:
             last: Optional[Exception] = None
@@ -3170,6 +3177,9 @@ class HitlManager:
                         backend=backend,
                         mcp_startup_timeout_seconds=mcp_timeout,
                     )
+                except ProviderQuotaExhausted as exc:
+                    LOGGER.warning("%s", exc)
+                    raise _ManagerProviderUnavailable(str(exc)) from exc
                 except McpReadinessTimeout as exc:
                     mcp_attempt += 1
                     LOGGER.warning(

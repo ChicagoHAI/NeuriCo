@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Dict, Iterator, List
 
@@ -40,7 +40,7 @@ class HitlManagerHistory:
         with exclusive_file_lock(lock_path):
             database_path = manager_dir / "history.sqlite"
             if database_path.exists():
-                with sqlite3.connect(database_path, timeout=30) as connection:
+                with closing(sqlite3.connect(database_path, timeout=30)) as connection:
                     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             yield
 
@@ -51,7 +51,7 @@ class HitlManagerHistory:
 
     def _initialize(self) -> None:
         with self._lock():
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 connection.executescript("""
                     PRAGMA journal_mode=WAL;
                     CREATE TABLE IF NOT EXISTS conversation_records (
@@ -103,7 +103,7 @@ class HitlManagerHistory:
         created_at = str(record["timestamp"])
         metadata_json = json.dumps(record.get("metadata", {}), ensure_ascii=True, separators=(",", ":"))
         with self._lock():
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 inserted = connection.execute(
                     "INSERT OR IGNORE INTO conversation_records "
                     "(record_id, record_type, speaker, content, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
@@ -162,7 +162,7 @@ class HitlManagerHistory:
         if not terms:
             return "Error: provide concrete words from the earlier discussion to recall."
         with self._lock():
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 rows = connection.execute(
                     """
                     SELECT c.content FROM conversation_chunks_fts AS f
@@ -199,7 +199,7 @@ class HitlManagerHistory:
 
     def messages(self) -> List[Dict[str, str]]:
         with self._lock():
-            with self._connect() as connection:
+            with closing(self._connect()) as connection, connection:
                 rows = connection.execute(
                     "SELECT record_id, speaker, content, created_at, metadata_json FROM conversation_records "
                     "WHERE record_type = 'message' ORDER BY sequence"

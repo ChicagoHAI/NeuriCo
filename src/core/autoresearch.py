@@ -33,6 +33,7 @@ from core.ignored_outputs import (
     ensure_ignored_outputs_snapshot,
     restore_ignored_outputs_snapshot,
 )
+from core.workspace_skills import managed_skill_paths
 from core.whiteboard import (
     Whiteboard,
     clear_current_attempt_marker,
@@ -66,7 +67,9 @@ AUTORESEARCH_LOG_PATTERNS = (
 )
 AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
-AGENT_LOCAL_PATTERNS = (".claude/", ".gemini/", ".codex/")
+# .gemini/ held the retired Gemini CLI provider's workspace files; existing
+# workspaces may still have it, so it stays excluded alongside .agents/.
+AGENT_LOCAL_PATTERNS = (".claude/", ".agents/", ".gemini/", ".codex/")
 PRIVATE_RUNTIME_PATTERNS = (
     f"{HITL_RELATIVE_ROOT.as_posix()}/",
     ".neurico/hitl-artifacts/",
@@ -75,13 +78,14 @@ PRIVATE_RUNTIME_PATTERNS = (
     ".experiment_runner_plan_complete",
     ".experiment_runner_complete",
 )
-PAPER_OUTPUT_PATTERNS = (
-    "paper/",
-    "paper_draft/",
+PAPER_DIRECTORIES = ("paper/", "paper_draft/")
+PAPER_WRITER_INTERNALS = (
     "templates/paper_writing/",
     "logs/paper_writer_prompt.txt",
     "logs/paper_writer_*.log",
+    "logs/paper_writer_*.jsonl",
 )
+PAPER_OUTPUT_PATTERNS = PAPER_DIRECTORIES + PAPER_WRITER_INTERNALS
 # Transient dsi-slurm compute state: the remote-workspace contract file and any
 # pulled-back cluster artifacts. Both are normally cleared or archived before a
 # checkpoint; excluding them keeps a stale contract or transient artifacts out
@@ -90,6 +94,8 @@ PAPER_OUTPUT_PATTERNS = (
 DSI_SLURM_TRANSIENT_PATTERNS = (
     ".neurico/dsi_slurm_remote_workspace.json",
     "dsi-slurm-artifacts/",
+    # Where --continue-recover archives bundles of cancelled stale jobs.
+    "logs/interrupted/",
 )
 
 CHECKPOINT_EXCLUDE_PATTERNS = (
@@ -99,7 +105,7 @@ CHECKPOINT_EXCLUDE_PATTERNS = (
     + BOOTSTRAP_BASELINE_STATE_PATTERNS
     + AGENT_LOCAL_PATTERNS
     + PRIVATE_RUNTIME_PATTERNS
-    + PAPER_OUTPUT_PATTERNS
+    + PAPER_WRITER_INTERNALS
     + DSI_SLURM_TRANSIENT_PATTERNS
 )
 
@@ -374,6 +380,9 @@ class CheckpointManager:
         removed from checkpoint commits for existing repositories.
         """
         self.repo.git.add(A=True)
+        # Papers are publishable. Omit them only from the checkpoint index,
+        # including files staged before the first checkpoint.
+        self.repo.git.rm("-r", "--cached", "--ignore-unmatch", "--", *PAPER_DIRECTORIES)
 
         if self.has_commits:
             self._remove_checkpoint_excludes_from_index()
@@ -414,7 +423,8 @@ class CheckpointManager:
         try:
             self.repo.git.reset("--hard", sha)
             if clean_untracked_public:
-                self.repo.git.clean("-fd")
+                # A stopped paper writer may have started with an existing draft.
+                self.repo.git.clean("-fd", *(f"--exclude=/{path}" for path in PAPER_DIRECTORIES))
             if remove_hidden_scoring:
                 self._remove_workspace_paths(HIDDEN_SCORING_PATTERNS)
         finally:
@@ -444,6 +454,8 @@ class CheckpointManager:
     def _checkpoint_excludes_present_or_tracked(self) -> Iterable[str]:
         seen = set()
         for pattern in CHECKPOINT_EXCLUDE_PATTERNS:
+            if pattern in AGENT_LOCAL_PATTERNS:
+                continue
             if pattern.endswith("/"):
                 root = self.work_dir / pattern.rstrip("/")
                 if root.exists():
@@ -455,16 +467,46 @@ class CheckpointManager:
             if (self.work_dir / pattern).exists():
                 seen.add(pattern)
 
+        non_agent_patterns = [
+            pattern for pattern in CHECKPOINT_EXCLUDE_PATTERNS
+            if pattern not in AGENT_LOCAL_PATTERNS
+        ]
         if self.has_commits:
             try:
-                tracked = self.repo.git.ls_files(*CHECKPOINT_EXCLUDE_PATTERNS)
+                tracked = self.repo.git.ls_files(*non_agent_patterns)
                 for line in tracked.splitlines():
                     if line.strip():
                         seen.add(line.strip())
             except GitCommandError:
                 pass
 
+        seen.update(self._agent_local_paths_to_unstage())
         return sorted(seen)
+
+    def _agent_local_paths_to_unstage(self) -> Iterable[str]:
+        """Provider-local paths to keep out of the checkpoint index.
+
+        Untracked provider-local files are already ignored through
+        .git/info/exclude. Files the user committed under these directories
+        (for example their own skill in .agents/skills/) stay tracked, so a
+        checkpoint never records them as deleted. Only the skill copies
+        NeuriCo itself installed, and anything staged that is not in HEAD,
+        are removed from the index.
+        """
+        roots = [pattern.rstrip("/") for pattern in AGENT_LOCAL_PATTERNS]
+        head_tracked: set[str] = set()
+        if self.has_commits:
+            # A failed lookup cannot safely be interpreted as an empty HEAD.
+            listing = self.repo.git.ls_tree("-rz", "--name-only", "HEAD", "--", *roots)
+            head_tracked = set(filter(None, listing.split("\0")))
+        staged = set(filter(None, self.repo.git.ls_files("-z", "--", *roots).split("\0")))
+
+        managed = managed_skill_paths(
+            self.work_dir, [f"{root}/skills" for root in roots]
+        )
+        unstage = {path for path in staged if path not in head_tracked}
+        unstage.update(path for path in head_tracked | staged if path in managed)
+        return unstage
 
     def _has_staged_changes(self) -> bool:
         try:
@@ -1343,6 +1385,14 @@ def continue_from_current_best(
     print("=" * 80)
     print()
 
+    if continue_recover:
+        # An interrupted attempt (e.g. NeuriCo killed at a Slurm wall clock)
+        # may have left cluster jobs running that would otherwise keep writing
+        # into the workspace while the next attempt starts.
+        from core.dsi_slurm_remote import cancel_stale_dsi_slurm_jobs
+
+        cancel_stale_dsi_slurm_jobs(idea, work_dir)
+
     current_sha = validate_continue_autoresearch_workspace(
         work_dir, auto_restore=continue_recover
     )
@@ -1398,6 +1448,13 @@ def continue_from_current_best(
         proposal_timeout=proposer_timeout,
         comment_timeout=comment_timeout,
         scorer_timeout=scorer_timeout,
+        on_iteration_complete=lambda iteration, best_sha: write_autoresearch_state(
+            work_dir=work_dir,
+            history_root=history_root,
+            lineage_source_sha=lineage_source_sha,
+            current_best_sha=best_sha,
+            last_iteration=previous_last_iteration + iteration,
+        ),
     )
     payload = autoresearch_result_payload(autoresearch_result)
     payload["initial_sha"] = lineage_source_sha
@@ -1455,12 +1512,9 @@ def validate_continue_autoresearch_workspace(
         work_dir / "scoring" / "interface.md",
         work_dir / "scoring" / "eval.py",
     ]
-    missing = [str(path.relative_to(work_dir)) for path in required_paths if not path.exists()]
-    if missing:
-        raise ValueError(
-            "Cannot continue AutoResearch because required scoring files are missing: "
-            + ", ".join(missing)
-        )
+
+    def _missing_required():
+        return [str(path.relative_to(work_dir)) for path in required_paths if not path.exists()]
 
     def _disallowed_dirty():
         return [
@@ -1470,7 +1524,13 @@ def validate_continue_autoresearch_workspace(
         ]
 
     status_lines = _disallowed_dirty()
-    if auto_restore and (status_lines or checkpoints.current_sha() != current_best_sha):
+    if auto_restore and (
+        status_lines
+        or checkpoints.current_sha() != current_best_sha
+        # e.g. the scorer was interrupted while scoring files were sealed away;
+        # the saved best commit still tracks them.
+        or _missing_required()
+    ):
         # An interrupted attempt can leave the working tree dirty or HEAD ahead
         # of the saved current best. Restore to current_best_sha and treat the
         # interrupted attempt as rejected. restore_checkpoint resets only tracked
@@ -1489,6 +1549,13 @@ def validate_continue_autoresearch_workspace(
             current_best_sha,
             rejected_label="interrupted",
             extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+        )
+
+    missing = _missing_required()
+    if missing:
+        raise ValueError(
+            "Cannot continue AutoResearch because required scoring files are missing: "
+            + ", ".join(missing)
         )
 
     if status_lines:
@@ -1598,12 +1665,12 @@ def _finish_bootstrap_initial_node_attempt(
 
 
 def _is_allowed_continue_dirty_status(status_line: str) -> bool:
-    """Allow known paper-writer outputs to coexist with continuation."""
+    """Allow paper-writer outputs and transient compute state during continuation."""
     rel_path = _status_line_path(status_line)
     if rel_path is None:
         return False
 
-    for pattern in PAPER_OUTPUT_PATTERNS:
+    for pattern in PAPER_OUTPUT_PATTERNS + DSI_SLURM_TRANSIENT_PATTERNS:
         if pattern.endswith("/") and rel_path.startswith(pattern):
             return True
         if fnmatch.fnmatch(rel_path, pattern):
@@ -1637,7 +1704,9 @@ class AutoResearchController:
         checkpoint_manager: Optional[CheckpointManager] = None,
         history_manager: Optional[AttemptHistoryManager] = None,
         comparator: Optional[ScoringResultComparator] = None,
+        on_iteration_complete: Optional[Callable[[int, str], None]] = None,
     ):
+        self.on_iteration_complete = on_iteration_complete
         self.idea = idea
         self.idea_id = idea_id
         self.work_dir = Path(work_dir)
@@ -1663,6 +1732,11 @@ class AutoResearchController:
             results.append(result)
             if result.accepted and result.child_sha:
                 current_best_sha = result.child_sha
+            if self.on_iteration_complete is not None:
+                # Persist progress after every iteration so a later crash
+                # (e.g. a quota error or Slurm wall clock) cannot make
+                # --continue-recover roll back to a pre-accept checkpoint.
+                self.on_iteration_complete(iteration, current_best_sha)
         return AutoResearchRunResult(
             success=True,
             initial_sha=initial.sha,
@@ -2033,6 +2107,7 @@ def run_autoresearch_loop(
     proposal_timeout: int = 900,
     comment_timeout: int = 1800,
     scorer_timeout: int = 600,
+    on_iteration_complete: Optional[Callable[[int, str], None]] = None,
 ) -> AutoResearchRunResult:
     """Run ordinary AutoResearch with NeuriCo's proposer, worker, and scorer."""
     from agents.autoresearch_proposer import run_autoresearch_proposer
@@ -2087,6 +2162,7 @@ def run_autoresearch_loop(
         proposal_generator=proposal_generator,
         comment_mode=comment_mode,
         scorer=scorer,
+        on_iteration_complete=on_iteration_complete,
     )
     return controller.run(iterations=iterations)
 

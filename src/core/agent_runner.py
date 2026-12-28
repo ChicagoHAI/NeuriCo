@@ -20,6 +20,7 @@ Usage (inside Docker):
 Supported agents: resource_finder, experiment_runner, paper_writer, comment_handler
 """
 
+from contextlib import suppress
 from pathlib import Path
 from typing import Dict, Any, Optional
 import argparse
@@ -39,8 +40,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.compute_backend import attach_runtime_compute_backend
 from core.agent_cli import (
+    AgyTurn,
     build_agent_command,
     build_agent_environment,
+    check_scribe_provider,
+    encode_agent_prompt,
 )
 from core.security import remove_github_credentials, sanitize_text
 from core.hitl_util import utc_now
@@ -145,11 +149,11 @@ def _build_agent_command(
         provider,
         full_permissions=full_permissions,
         use_scribe=use_scribe,
-        gemini_skip_trust=False,
     )
 
 
 def _run_cli_agent(
+    provider: str,
     cmd: str,
     prompt: str,
     work_dir: Path,
@@ -163,7 +167,13 @@ def _run_cli_agent(
 
     This is the common execution pattern shared by all agents.
     """
-    env = build_agent_environment("gemini" if "gemini" in cmd else "", env_extra)
+    env = build_agent_environment(provider, env_extra)
+    if provider == "agy":
+        return run_prebuilt_cli_agent(
+            command_argv=shlex.split(cmd), provider=provider, prompt=prompt, env=env,
+            work_dir=work_dir, log_file=log_file, transcript_file=transcript_file,
+            tracker=tracker,
+        )
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -184,7 +194,7 @@ def _run_cli_agent(
         tracker.mark_running(process.pid)
 
         # Send prompt via stdin
-        process.stdin.write(prompt)
+        process.stdin.write(encode_agent_prompt(provider, prompt))
         process.stdin.close()
 
         # Stream output
@@ -316,6 +326,9 @@ def run_prebuilt_cli_agent(
             open(log_file, "w", encoding="utf-8") as log_f,
             open(transcript_file, "w", encoding="utf-8") as transcript_f,
         ):
+            # Until we observe the worker exit, every unwind must stop its group.
+            terminate = True
+            writer = reader = None
             try:
                 process = subprocess.Popen(
                     command_argv,
@@ -340,90 +353,130 @@ def run_prebuilt_cli_agent(
                         "HITL run stopped because its provider was unavailable."
                     ) from exc
                 raise
-            trace_outcome["process_started"] = True
-            process_group_id = getattr(process, "pid", None) if os.name == "posix" else None
-            if tracker is not None:
-                tracker.mark_running(process.pid)
+            try:
+                trace_outcome["process_started"] = True
+                if tracker is not None:
+                    tracker.mark_running(process.pid)
 
-            if process.stdin is not None:
-                process.stdin.write(prompt)
-                process.stdin.close()
+                agy_turn = AgyTurn() if provider == "agy" else None
+                input_failed = threading.Event()
 
-            output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
-
-            def _drain_output() -> None:
-                assert process.stdout is not None
-                try:
-                    for line in iter(process.stdout.readline, ""):
-                        if line:
-                            sanitized_line = sanitize_text(line)
-                            output_queue.put(sanitized_line)
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    output_queue.put(None)
-
-            def _flush_output() -> None:
-                while True:
+                def _send_agy_prompt() -> None:
+                    # agy may emit its init event before consuming a large prompt.
+                    # Keep draining stdout and monitoring the deadline concurrently.
                     try:
-                        line = output_queue.get_nowait()
-                    except queue.Empty:
-                        return
-                    if line is None:
-                        continue
-                    write_agent_console(line, prefix=output_prefix, end="")
-                    log_f.write(line)
-                    transcript_f.write(line)
+                        with process.stdin:
+                            process.stdin.write(encode_agent_prompt(provider, prompt))
+                    except (OSError, ValueError):
+                        input_failed.set()
 
-            reader = threading.Thread(target=_drain_output, daemon=True)
-            reader.start()
+                if process.stdin is not None:
+                    if agy_turn is not None:
+                        writer = threading.Thread(target=_send_agy_prompt, daemon=True)
+                        writer.start()
+                    else:
+                        try:
+                            process.stdin.write(encode_agent_prompt(provider, prompt))
+                            process.stdin.close()
+                        except BrokenPipeError:
+                            if not defer_provider_failure_to_runtime:
+                                raise
+                            input_failed.set()
 
-            deadline = (start_time + timeout) if timeout is not None else None
-            while True:
-                _flush_output()
-                poll = getattr(process, "poll", None)
-                return_code = poll() if callable(poll) else process.wait(timeout=0)
-                if return_code is not None:
-                    break
-                if hitl_run_stop_requested():
-                    stopped = True
-                    _terminate_process_group(process)
-                    break
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    _terminate_process_group(process)
-                    break
-                if deadline is not None and time.time() >= deadline:
-                    timed_out = True
-                    _terminate_process_group(process)
-                    break
-                time.sleep(0.05)
+                output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
 
-            if timed_out or stopped or cancelled:
+                def _drain_output() -> None:
+                    assert process.stdout is not None
+                    try:
+                        for line in iter(process.stdout.readline, ""):
+                            if line:
+                                if agy_turn is not None:
+                                    agy_turn.feed(line)
+                                sanitized_line = sanitize_text(line)
+                                output_queue.put(sanitized_line)
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        output_queue.put(None)
+
+                def _flush_output() -> None:
+                    while True:
+                        try:
+                            line = output_queue.get_nowait()
+                        except queue.Empty:
+                            return
+                        if line is None:
+                            continue
+                        write_agent_console(line, prefix=output_prefix, end="")
+                        log_f.write(line)
+                        transcript_f.write(line)
+
+                reader = threading.Thread(target=_drain_output, daemon=True)
+                reader.start()
+
+                deadline = (start_time + timeout) if timeout is not None else None
+                while True:
+                    _flush_output()
+                    poll = getattr(process, "poll", None)
+                    return_code = poll() if callable(poll) else process.wait(timeout=0)
+                    if return_code is not None:
+                        terminate = False
+                        break
+                    if hitl_run_stop_requested():
+                        stopped = True
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    if deadline is not None and time.time() >= deadline:
+                        timed_out = True
+                        break
+                    if input_failed.is_set():
+                        break
+                    time.sleep(0.05)
+            finally:
                 try:
-                    return_code = process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    _kill_process_group(process)
-                    return_code = process.wait()
-            else:
-                return_code = process.wait()
-            # A stopped/timed-out parent may exit before a child that ignores TERM.
-            # Reuse the retained group ID after reaping the parent in every case.
-            if process_group_id is not None:
-                background_processes_terminated = _terminate_lingering_process_group(
-                    process_group_id
-                )
-            reader.join(timeout=5)
+                    return_code, background_processes_terminated = finish_cli_process(
+                        process, terminate=terminate
+                    )
+                except OSError as error:
+                    if defer_provider_failure_to_runtime or process_env.get("NEURICO_HITL_URL"):
+                        from core.hitl_run_control import record_local_cleanup_failure
+
+                        record_local_cleanup_failure(work_dir, process.pid, error)
+                    raise
+                finally:
+                    for thread, pipe in ((writer, process.stdin), (reader, process.stdout)):
+                        if thread is not None and thread.ident is not None:
+                            thread.join(timeout=5)
+                            if thread.is_alive():
+                                continue
+                        if pipe is not None:
+                            # A failed prompt write may leave buffered data.
+                            with suppress(OSError):
+                                pipe.close()
             _flush_output()
 
         elapsed = time.time() - start_time
+        protocol_error = None
+        if not (stopped or timed_out or cancelled) and (
+            input_failed.is_set() or (writer is not None and writer.is_alive())
+        ):
+            protocol_error = f"{provider} did not receive the full worker prompt"
+        elif agy_turn is not None and return_code == 0 and not (stopped or timed_out or cancelled):
+            try:
+                agy_turn.response()
+            except ValueError as exc:
+                protocol_error = str(exc)
+            if agy_turn.permission_denied:
+                write_agent_console("agy reported a permission denial; verify required outputs.")
         provider_process_failed = bool(
             str(provider or "").strip()
-            and return_code not in {None, 0}
+            and (return_code not in {None, 0} or protocol_error)
             and not timed_out
             and not stopped
             and not cancelled
-            and not background_processes_terminated
+            and (defer_provider_failure_to_runtime or not background_processes_terminated)
         )
         if (
             provider_process_failed
@@ -439,6 +492,7 @@ def run_prebuilt_cli_agent(
             tracker.mark_stopped()
         success = (
             (return_code == 0)
+            and not protocol_error
             and not timed_out
             and not stopped
             and not cancelled
@@ -455,10 +509,31 @@ def run_prebuilt_cli_agent(
             "background_processes_terminated": background_processes_terminated,
             "provider_process_failed": provider_process_failed,
         }
+        if protocol_error:
+            result["error"] = protocol_error
         if cancel_event is not None:
             result["cancelled"] = cancelled
         trace_outcome.update(result)
         return result
+
+
+def finish_cli_process(process: subprocess.Popen, *, terminate: bool) -> tuple[int, bool]:
+    """Reap a CLI started in its own POSIX session and report lingering children."""
+    # The session leader's PID remains the group ID even after the leader exits.
+    process_group_id = getattr(process, "pid", None) if os.name == "posix" else None
+    if terminate:
+        _terminate_process_group(process)
+        try:
+            return_code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(process)
+            return_code = process.wait()
+    else:
+        return_code = process.wait()
+
+    # The parent can exit before a child that ignores TERM.
+    lingering = process_group_id is not None and _terminate_lingering_process_group(process_group_id)
+    return return_code, lingering
 
 
 def _terminate_process_group(process: subprocess.Popen) -> None:
@@ -476,31 +551,24 @@ def _kill_process_group(process: subprocess.Popen) -> None:
 
 
 def _terminate_lingering_process_group(process_group_id: int) -> bool:
-    """Stop children left behind by a clean provider parent exit."""
-    try:
-        os.killpg(process_group_id, 0)
-    except ProcessLookupError:
+    """Return True only after verifying that lingering children are gone."""
+    from core.hitl_run_control import local_group_exists
+
+    if not local_group_exists(process_group_id):
         return False
-    except OSError:
-        return False
-    try:
-        os.killpg(process_group_id, signal.SIGTERM)
-    except OSError:
-        return False
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            os.killpg(process_group_id, 0)
+            os.killpg(process_group_id, sig)
         except ProcessLookupError:
             return True
-        except OSError:
+        deadline = time.monotonic() + 2
+        while local_group_exists(process_group_id):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        else:
             return True
-        time.sleep(0.05)
-    try:
-        os.killpg(process_group_id, signal.SIGKILL)
-    except OSError:
-        pass
-    return True
+    raise TimeoutError(f"Process group {process_group_id} still exists after SIGKILL")
 
 
 def run_resource_finder(
@@ -527,6 +595,7 @@ def run_resource_finder(
     prompt = generate_resource_finder_prompt(
         idea,
         templates_dir,
+        provider=provider,
         workspace_mode=read_workspace_mode(work_dir).value,
     )
 
@@ -541,7 +610,7 @@ def run_resource_finder(
     log_file = work_dir / "logs" / f"resource_finder_{provider}.log"
     transcript_file = work_dir / "logs" / f"resource_finder_{provider}_transcript.jsonl"
 
-    result = _run_cli_agent(cmd, prompt, work_dir, log_file, transcript_file, tracker)
+    result = _run_cli_agent(provider, cmd, prompt, work_dir, log_file, transcript_file, tracker)
 
     # Check for outputs
     outputs = {}
@@ -642,6 +711,7 @@ def run_experiment_runner(
 
         # Experiment runner uses session_instructions (not raw prompt) as input
         result = _run_cli_agent(
+            provider,
             cmd,
             session_instructions,
             work_dir,
@@ -735,6 +805,7 @@ def run_comment_handler(
         transcript_file = work_dir / "logs" / f"comment_handler_{provider}_transcript.jsonl"
 
         result = _run_cli_agent(
+            provider,
             cmd,
             prompt,
             work_dir,
@@ -769,7 +840,7 @@ def run_agent(
         agent_name: One of: resource_finder, experiment_runner, paper_writer, comment_handler
         idea: Full idea specification (parsed YAML dict)
         work_dir: Workspace directory for the research
-        provider: AI provider (claude, codex, gemini)
+        provider: AI provider (claude, codex, agy)
         run_id: Unique identifier for this invocation
         **kwargs: Additional agent-specific arguments (paper_style, use_scribe, etc.)
 
@@ -810,13 +881,13 @@ def main():
     parser.add_argument(
         "--provider",
         default="claude",
-        choices=["claude", "codex", "gemini"],
+        choices=["claude", "codex", "agy"],
         help="AI provider (default: claude)",
     )
     parser.add_argument(
         "--compute-backend",
         default="local",
-        choices=["local", "dsi-slurm", "modal"],
+        choices=["local", "dsi-slurm", "dsi-slurm-native", "modal"],
         help="Compute backend for experiment/comment agents (default: local)",
     )
     parser.add_argument("--run-id", required=True, help="Unique identifier for this invocation")
@@ -840,6 +911,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        check_scribe_provider(args.provider, args.use_scribe and args.agent == "experiment_runner")
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # Load idea spec
     import yaml

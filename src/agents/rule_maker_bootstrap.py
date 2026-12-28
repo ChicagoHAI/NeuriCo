@@ -23,6 +23,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Optional
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -31,8 +32,15 @@ import time
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from core.agent_runner import finish_cli_process
 from core.security import sanitize_text
-from core.agent_cli import CLI_COMMANDS, build_agent_command, build_agent_environment
+from core.agent_cli import (
+    AgyTurn,
+    CLI_COMMANDS,
+    build_agent_command,
+    build_agent_environment,
+    encode_agent_prompt,
+)
 from core.research_environment import (
     read_workspace_mode,
     research_environment_template_variables,
@@ -262,26 +270,41 @@ def run_bootstrap_rule_maker(
             encoding="utf-8",
             bufsize=1,
             cwd=str(work_dir),
+            start_new_session=os.name == "posix",
         )
 
         transcript_file = transcript_path.open("w", encoding="utf-8") if transcript_path else None
         try:
-            process.stdin.write(prompt)
-            process.stdin.close()
+            turn = AgyTurn() if provider == "agy" else None
+            if provider == "agy":
+                # Apply the timeout to input and output, including a stalled CLI.
+                output, _ = process.communicate(input=encode_agent_prompt(provider, prompt), timeout=timeout)
+                lines = output.splitlines(keepends=True)
+            else:
+                process.stdin.write(encode_agent_prompt(provider, prompt))
+                process.stdin.close()
+                lines = iter(process.stdout.readline, "")
 
-            for line in iter(process.stdout.readline, ""):
+            for line in lines:
                 if not line:
                     continue
+                if turn is not None:
+                    turn.feed(line)
                 clean = sanitize_text(line)
                 if transcript_file is not None:
                     transcript_file.write(clean)
 
             return_code = process.wait(timeout=timeout)
+            if turn is not None and return_code == 0:
+                try:
+                    turn.response()
+                except ValueError as exc:
+                    error = str(exc)
         finally:
             if transcript_file is not None:
                 transcript_file.close()
     except subprocess.TimeoutExpired:
-        process.kill()
+        finish_cli_process(process, terminate=True)
         error = f"bootstrap rule_maker timed out after {timeout}s"
         print(f"⏱️  {error}")
     except Exception as e:

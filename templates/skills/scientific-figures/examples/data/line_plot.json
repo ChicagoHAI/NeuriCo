@@ -1,0 +1,30 @@
+{
+  "plot_type": "line",
+  "x_label": "Adapter Rank (r)",
+  "y_label": "Task Score (%)",
+  "x_scale": "log2",
+  "x_ticks": [1, 2, 4, 8, 16, 32],
+  "y_lim": [62, 87],
+  "markers": "auto",
+  "legend": {
+    "show": true,
+    "loc": "lower right"
+  },
+  "series": [
+    {
+      "name": "Ours",
+      "x": [1, 2, 4, 8, 16, 32],
+      "y": [72.1, 75.4, 78.9, 81.2, 83.0, 83.6]
+    },
+    {
+      "name": "LoRA",
+      "x": [1, 2, 4, 8, 16, 32],
+      "y": [70.5, 74.1, 77.5, 80.1, 81.9, 82.5]
+    },
+    {
+      "name": "Prompt Tuning",
+      "x": [1, 2, 4, 8, 16, 32],
+      "y": [65.2, 68.4, 71.9, 74.0, 75.8, 76.4]
+    }
+  ]
+}
