@@ -124,8 +124,22 @@ def clear_current_attempt_marker(work_dir: Path) -> None:
     clear_attempt_marker_file(current_attempt_marker_path(work_dir))
 
 
+def read_current_attempt_details(work_dir: Path) -> dict:
+    """Legacy text markers predate backups. New markers identify a specific attempt."""
+    raw = read_attempt_marker_file(current_attempt_marker_path(work_dir))
+    if not raw:
+        return {}
+    if not raw.startswith("{"):
+        return {"attempt_id": raw}
+    record = json.loads(raw)
+    for key in ("attempt_id", "transaction", "rollback_snapshot"):
+        if not isinstance(record.get(key), str) or not record[key]:
+            raise ValueError("Invalid AutoResearch attempt marker")
+    return record
+
+
 def read_current_attempt_marker(work_dir: Path) -> str:
-    return read_attempt_marker_file(current_attempt_marker_path(work_dir))
+    return read_current_attempt_details(work_dir).get("attempt_id", "")
 
 
 # Directories that identify a NeuriCo AutoResearch workspace. Auto-detect

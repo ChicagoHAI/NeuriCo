@@ -283,12 +283,12 @@ def test_kept_snapshot_survives_snapshot_of_new_parent(tmp_path):
     work = _workspace(tmp_path / "ws")
     ensure_ignored_outputs_snapshot(work, "a" * 40)
     (work / "results" / "ckpt" / "agent_s0.pt").write_text("accepted child weights")
-    ensure_ignored_outputs_snapshot(work, "c" * 40, keep_shas=["a" * 40])
+    ensure_ignored_outputs_snapshot(work, "c" * 40, keep_ids=["a" * 40])
     (work / "results" / "ckpt" / "agent_s0.pt").write_text("interrupted attempt")
     restore_ignored_outputs_snapshot(work, "a" * 40)
     assert (work / "results" / "ckpt" / "agent_s0.pt").read_text() == "parent weights"
     # Once "a" is no longer the saved best, its snapshot is pruned.
-    ensure_ignored_outputs_snapshot(work, "c" * 40, keep_shas=["c" * 40])
+    ensure_ignored_outputs_snapshot(work, "c" * 40, keep_ids=["c" * 40])
     assert not (snapshot_root(work) / ("a" * 40)).exists()
     assert (snapshot_root(work) / ("c" * 40)).exists()
 
@@ -436,7 +436,8 @@ def test_new_checkpoint_from_rejected_attempt_is_not_scored_next_time(tmp_path, 
     first = controller.run_iteration(1, parent)
     assert not first.accepted, first.reason
     assert not (work / "results" / "ckpt" / "epoch-2.pt").exists()
-    moved = rejected_outputs_dir(work, parent) / first.attempt_dir.name / "files"
+    generation, = snapshot_root(work).glob(f"{parent}.*")
+    moved = generation / "rejected" / first.attempt_dir.name / "files"
     assert json.loads((moved / "results" / "ckpt" / "epoch-2.pt").read_text())["score"] == 0.6
 
     controller.run_iteration(2, parent)
@@ -485,7 +486,8 @@ def test_continue_recover_moves_out_checkpoints_created_after_saved_best(tmp_pat
     assert validate_continue_autoresearch_workspace(work, auto_restore=True) == baseline
     assert not read_current_attempt_marker(work)
     assert sorted(p.name for p in (work / "results" / "ckpt").iterdir()) == ["epoch-1.pt"]
-    assert (rejected_outputs_dir(work, baseline) / "interrupted" / "files" / "results" / "ckpt"
+    generation, = snapshot_root(work).glob(f"{baseline}.*")
+    assert (generation / "rejected" / "interrupted" / "files" / "results" / "ckpt"
             / "epoch-2.pt").is_file()
 
     # Recovery without an outstanding attempt leaves manual changes alone.
@@ -696,3 +698,216 @@ def test_redirected_parent_directory_stops_restore(tmp_path):
     with pytest.raises(SnapshotError, match="symlink"):
         restore_ignored_outputs_snapshot(work, SHA)
     assert (external / "agent_s0.pt").read_text() == "shared data"
+
+
+def _scored_workspace(tmp_path, monkeypatch, *, ignore_score=False):
+    from core.autoresearch import CheckpointManager, write_autoresearch_state
+
+    for key, value in GIT_ENV.items():
+        monkeypatch.setenv(key, value)
+    work = _workspace(tmp_path / "ws")
+    if ignore_score:
+        with (work / ".gitignore").open("a") as stream:
+            stream.write("scoring/results.json\n")
+    (work / WEIGHTS).write_text("0.8")
+    _write_results(work, 0.8)
+    (work / "scoring/interface.md").write_text("interface")
+    (work / "scoring/eval.py").write_text("# eval")
+    (work / "scoring/targets.json").write_text("{}")
+    checkpoints = CheckpointManager(work)
+    parent = checkpoints.create_checkpoint("baseline").sha
+    write_autoresearch_state(
+        work_dir=work, history_root=work / "logs/experiment-autoresearch",
+        lineage_source_sha=parent, current_best_sha=parent, last_iteration=0,
+    )
+    return work, checkpoints, parent
+
+
+def _scores_controller(work, checkpoints, scores):
+    values = iter(scores)
+
+    def candidate(idea, workspace):
+        (workspace / WEIGHTS).write_text(str(next(values)))
+        return {"success": True}
+
+    def scorer(workspace):
+        _write_results(workspace, float((workspace / WEIGHTS).read_text()))
+        return {"success": True}
+
+    return _controller(work, candidate, scorer, checkpoints)
+
+
+def test_same_sha_acceptance_refreshes_rollback_baseline(tmp_path, monkeypatch):
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch, ignore_score=True)
+    result = _scores_controller(work, checkpoints, [0.9, 0.7, 0.6]).run(3)
+    assert [r.accepted for r in result.iterations] == [True, False, False]
+    assert all(r.child_sha == parent for r in result.iterations)
+    assert (work / WEIGHTS).read_text() == "0.9"
+    assert json.loads((work / "scoring/results.json").read_text())["properties"]["acc"]["value"] == 0.9
+    # The two generations correspond to the initial and accepted baselines.
+    copies = list(snapshot_root(work).glob(f"{parent}.*/files/{WEIGHTS}"))
+    assert sorted(path.read_text() for path in copies) == ["0.8", "0.9"]
+
+
+def test_new_session_captures_manual_changes(tmp_path, monkeypatch):
+    from core.autoresearch import validate_continue_autoresearch_workspace
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.7, 0.6])
+    controller.run(1)
+    (work / WEIGHTS).write_text("0.95")
+    (work / "manual.pt").write_text("manual")
+    assert validate_continue_autoresearch_workspace(work) == parent
+    controller.run(1)
+    assert (work / WEIGHTS).read_text() == "0.95"
+    assert (work / "manual.pt").read_text() == "manual"
+
+
+@pytest.mark.parametrize("after_save", [False, True])
+@pytest.mark.parametrize("same_sha", [False, True])
+def test_recovery_at_state_commit_boundary(tmp_path, monkeypatch, after_save, same_sha):
+    from core import autoresearch as ar
+    from core.whiteboard import read_current_attempt_marker
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch, ignore_score=same_sha)
+
+    def run_loop(**kwargs):
+        controller = _scores_controller(work, checkpoints, [0.9])
+        controller.on_iteration_complete = kwargs["on_iteration_complete"]
+        return controller.run(1)
+
+    persist = ar.write_autoresearch_state
+
+    def interrupted_save(**kwargs):
+        assert read_current_attempt_marker(work).endswith("attempt_1")
+        if after_save:
+            persist(**kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ar, "run_autoresearch_loop", run_loop)
+    monkeypatch.setattr(ar, "write_autoresearch_state", interrupted_save)
+    with pytest.raises(KeyboardInterrupt):
+        ar.continue_from_current_best(
+            idea={}, idea_id="demo", work_dir=work, templates_dir=tmp_path,
+            provider="claude", full_permissions=False, scorer_timeout=60,
+            iterations=1, autoresearch_history_dir=None, proposer_timeout=60, comment_timeout=60,
+        )
+    assert read_current_attempt_marker(work)
+    assert (checkpoints.current_sha() == parent) == same_sha
+    expected = "0.9" if after_save else "0.8"
+    ar.validate_continue_autoresearch_workspace(work, auto_restore=True)
+    assert (work / WEIGHTS).read_text() == expected
+    assert not read_current_attempt_marker(work)
+    assert str(json.loads((work / "scoring/results.json").read_text())["properties"]["acc"]["value"]) == expected
+
+
+def test_text_marker_requires_explicit_legacy_confirmation(tmp_path, monkeypatch):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.whiteboard import read_current_attempt_marker, write_current_attempt_marker
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    write_current_attempt_marker(work, f"{parent}/attempt_1")
+    (work / "src/train.py").write_text("unfinished")
+    with pytest.raises(ValueError, match="--acknowledge-legacy-outputs"):
+        resume(work, auto_restore=True)
+    assert read_current_attempt_marker(work)
+    assert (work / "src/train.py").read_text() == "v = 1\n"
+    assert resume(work, auto_restore=True, acknowledge_legacy_outputs=True) == parent
+    assert not read_current_attempt_marker(work)
+
+
+def test_acknowledgment_cannot_override_missing_modern_backup(tmp_path, monkeypatch):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.whiteboard import read_current_attempt_marker
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.5])
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    controller.comment_mode = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+    generation, = snapshot_root(work).glob(f"{parent}.*")
+    generation.rename(tmp_path / "missing")
+    with pytest.raises(SnapshotError):
+        resume(work, auto_restore=True, acknowledge_legacy_outputs=True)
+    assert read_current_attempt_marker(work)
+
+
+def test_hard_stop_leaves_no_visible_restore_artifacts(tmp_path, monkeypatch):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    monkeypatch.setenv("NEURICO_IGNORED_OUTPUT_SNAPSHOT_DIR", str(tmp_path / "backups"))
+    ensure_ignored_outputs_snapshot(work, parent)
+    before = sorted(work.rglob("*.pt"))
+    script = """
+import os, sys
+from pathlib import Path
+from core import ignored_outputs as io
+def stop(*args):
+    os._exit(71)
+io.os.replace = stop
+io.restore_ignored_outputs_snapshot(Path(sys.argv[1]), sys.argv[2])
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    assert subprocess.run([sys.executable, "-c", script, str(work), parent], env=env).returncode == 71
+    assert sorted(work.rglob("*.pt")) == before
+    stage, = tmp_path.glob(".neurico_ignored_outputs/*/.restore-*")
+    unrelated = stage.parent / ".restore-unrelated"
+    unrelated.mkdir()
+    resume(work, auto_restore=True)
+    assert unrelated.is_dir() and not stage.exists()
+
+
+def test_rollback_archives_sharded_directory_and_restores_single_file(tmp_path):
+    work = _workspace(tmp_path)
+    ensure_ignored_outputs_snapshot(work, SHA)
+    model = work / WEIGHTS
+    model.unlink()
+    model.mkdir()
+    (model / "shard.pt").write_text("shard")
+    restore_ignored_outputs_snapshot(work, SHA, "attempt")
+    assert model.read_text() == "parent weights"
+    archive = rejected_outputs_dir(work, SHA) / "attempt/files" / WEIGHTS
+    assert (archive / "shard.pt").read_text() == "shard"
+
+
+def test_rollback_restores_directory_replaced_by_file(tmp_path):
+    work = _workspace(tmp_path)
+    model = work / "model.pt"
+    model.mkdir()
+    (model / "shard.pt").write_text("parent shard")
+    ensure_ignored_outputs_snapshot(work, SHA)
+    (model / "shard.pt").unlink()
+    model.rmdir()
+    model.write_text("single file")
+    restore_ignored_outputs_snapshot(work, SHA, "attempt")
+    assert (model / "shard.pt").read_text() == "parent shard"
+    assert (rejected_outputs_dir(work, SHA) / "attempt/files/model.pt").read_text() == "single file"
+
+
+@pytest.mark.parametrize("entry", ["keep.log", "manual.txt", ".venv"])
+def test_rollback_refuses_to_archive_conflicting_protected_directory(tmp_path, entry):
+    work = _workspace(tmp_path)
+    ensure_ignored_outputs_snapshot(work, SHA)
+    model = work / WEIGHTS
+    model.unlink()
+    model.mkdir()
+    (model / entry).write_text("keep")
+    (model / "part.pt").write_text("candidate")
+    with pytest.raises(SnapshotError, match="protected"):
+        restore_ignored_outputs_snapshot(work, SHA)
+    assert (model / entry).read_text() == "keep"
+    assert (model / "part.pt").read_text() == "candidate"
+
+
+def test_invalid_continuation_preserves_existing_snapshot(tmp_path, monkeypatch):
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch, ignore_score=True)
+    ensure_ignored_outputs_snapshot(work, parent)
+    (work / "scoring/results.json").write_text("{}")
+    with pytest.raises(ValueError, match="Invalid AutoResearch baseline"):
+        _scores_controller(work, checkpoints, [0.5]).run(1)
+    assert (snapshot_root(work) / parent / "files" / WEIGHTS).read_text() == "0.8"

@@ -506,6 +506,7 @@ class ResearchRunner:
         workspace_mode: Optional[str] = None,
         _hitl_host_scope: Optional[ExitStack] = None,
         scorer_resources: Optional[Dict[str, Any]] = None,
+        acknowledge_legacy_outputs: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute research for a given idea.
@@ -670,6 +671,8 @@ class ResearchRunner:
                 )
         if hitl and not multi_agent:
             raise ValueError("Managed research requires the multi-agent pipeline.")
+        if acknowledge_legacy_outputs and not continue_recover:
+            raise ValueError("--acknowledge-legacy-outputs requires --continue-recover.")
         if continue_recover and not continue_autoresearch:
             raise ValueError(
                 "--continue-recover only applies with --continue-autoresearch."
@@ -1241,6 +1244,7 @@ class ResearchRunner:
                         proposer_timeout=proposer_timeout,
                         comment_timeout=timeout,
                         continue_recover=continue_recover,
+                        acknowledge_legacy_outputs=acknowledge_legacy_outputs,
                     )
                 success = pipeline_result.get("success", False)
 
@@ -2520,6 +2524,12 @@ def main():
              "best checkpoint and continue, instead of refusing.",
     )
     parser.add_argument(
+        "--acknowledge-legacy-outputs",
+        action="store_true",
+        help="With --continue-recover, confirm you verified or regenerated the ignored "
+             "outputs of an interrupted legacy attempt that predates backups.",
+    )
+    parser.add_argument(
         "--autoresearch-iterations",
         type=int,
         default=1,
@@ -2726,6 +2736,7 @@ def main():
             autoresearch_history_dir=args.autoresearch_history_dir,
             continue_autoresearch=args.continue_autoresearch,
             continue_recover=args.continue_recover,
+            acknowledge_legacy_outputs=args.acknowledge_legacy_outputs,
             bootstrap_autoresearch_baseline=args.bootstrap_autoresearch_baseline,
             hitl_bootstrap_autoresearch_baseline=args.hitl_bootstrap_autoresearch_baseline,
             proposer_timeout=args.proposer_timeout,

@@ -84,3 +84,9 @@ def test_agy_with_scribe_is_rejected_before_research(research_cli, capsys):
     assert "--use-scribe does not support --provider agy" in capsys.readouterr().err
     constructor.assert_not_called()
     research.run_research.assert_not_called()
+
+
+def test_legacy_recovery_acknowledgment(research_cli):
+    invoke, _, research = research_cli
+    invoke("--continue-autoresearch", "--continue-recover", "--acknowledge-legacy-outputs")
+    assert research.run_research.call_args.kwargs["acknowledge_legacy_outputs"] is True

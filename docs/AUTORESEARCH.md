@@ -33,12 +33,19 @@ The existing workspace must have complete scoring files, a valid Git `HEAD`,
 and no uncommitted changes. After an interruption, add `--continue-recover`
 even when Git reports a clean workspace. An unfinished attempt can change
 ignored model weights without changing Git status. The command restores the
-saved Git checkpoint when needed. It restores ignored outputs only when the
-workspace has an unfinished attempt marker.
+saved Git checkpoint when needed. Each attempt records which backup to use.
+If its outcome was already saved before the interruption, recovery keeps
+that result. Otherwise it restores the saved best, including ignored outputs.
 
 | Docker | Local `uv` |
 | --- | --- |
 | `./neurico run <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --continue-recover --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --continue-recover --autoresearch-iterations 3` |
+
+For an interruption that predates backups, recovery restores Git and stops
+with a warning if it cannot verify the ignored outputs. Verify or regenerate
+the weights and confirm that the recorded score still matches them. Then
+rerun the recovery command with `--acknowledge-legacy-outputs`. This flag
+cannot bypass a missing or corrupt backup required by a newer attempt.
 
 ### Backups of ignored outputs
 
@@ -50,24 +57,30 @@ backup preserves the link itself. Its target needs its own backup if it falls
 outside the captured files.
 
 Backups live in `.neurico_ignored_outputs/` beside the workspace, grouped by
-workspace name, path hash and parent commit. Keep the same workspace location
-and backup settings through recovery. The controller can reuse a snapshot for
-the same Git commit across sessions. Manually replacing ignored weights does
-not update the snapshot or recorded score. Preserve manual work separately
-before continuing, since a later rejection can restore the older weights.
+workspace name and path hash. Each session starts with a fresh backup. Every
+accepted result gets a unique snapshot even if the Git commit stays the same.
+Consecutive rejected attempts reuse the current baseline. Keep the same
+workspace location and backup settings through recovery. If you change weights
+between sessions, verify the score before continuing. A fresh backup preserves
+your files but does not rerun the evaluator.
 
 | Environment variable | Behavior |
 | --- | --- |
 | `NEURICO_IGNORED_OUTPUT_SNAPSHOT_DIR` | Overrides the backup base directory. Use persistent storage outside the workspace. |
 | `NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB` | Limits each new snapshot to 20 GiB by default. Increase it and retry if capture exceeds the limit. |
-| `NEURICO_IGNORED_OUTPUT_REJECTED_KEEP` | Retains the last three sets of new files from rejected attempts per checkpoint by default. They expire when the associated snapshot is pruned. |
+| `NEURICO_IGNORED_OUTPUT_REJECTED_KEEP` | Retains the last three sets of new files from rejected attempts per snapshot by default. They expire when the associated snapshot is pruned. |
 
 Leave space for the saved best, the current parent, and rejected outputs.
-Rollback also needs space in the workspace for a temporary copy of all saved
-outputs. It verifies SHA-256 checksums before replacing files. If capture
-fails, the attempt stops before the agent runs. If rollback fails, keep the
-backup and attempt marker, correct the storage or backup problem, then retry
-with `--continue-recover`.
+Rollback stages a temporary copy outside the workspace on the same filesystem
+and verifies SHA-256 checksums before replacing files. Recovery cleans up
+abandoned staging directories marked as belonging to this workspace. If a
+checkpoint changed between a file and a directory, rollback archives the
+conflict only when its contents can be identified as new experiment outputs.
+Protected or unrelated entries stop restoration.
+
+If the initial backup fails, the agent does not start. If saving an accepted
+result or restoring the parent fails, keep the backup and attempt marker,
+correct the storage or backup problem, then retry with `--continue-recover`.
 
 ### Long runs on the DSI cluster
 

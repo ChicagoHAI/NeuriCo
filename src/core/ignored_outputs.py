@@ -1,6 +1,6 @@
 """Local backups for legacy AutoResearch, outside the evaluator's workspace.
 
-Capture ignored outputs once per parent. Only publish complete snapshots.
+Capture ignored outputs once per baseline generation. Only publish complete snapshots.
 Rollback verifies all files before replacing outputs and archives new paths
 under rejected/<attempt>/files. Failures propagate to the controller so a
 new attempt cannot start on an uncertain baseline.
@@ -18,6 +18,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -128,10 +129,16 @@ def snapshot_root(work_dir: Path) -> Path:
     return root
 
 
-def _snapshot_dir(work_dir: Path, sha: str) -> Path:
-    if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", sha):
-        raise SnapshotError(f"Invalid checkpoint SHA: {sha!r}")
-    snap = snapshot_root(work_dir) / sha
+def new_snapshot_id(sha: str) -> str:
+    """An accepted result can change ignored weights without changing Git HEAD."""
+    return f"{sha}.{uuid.uuid4().hex}"
+
+
+def _snapshot_dir(work_dir: Path, snapshot_id: str) -> Path:
+    # Bare SHAs identify snapshots from before generation IDs were introduced.
+    if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?(\.[0-9a-f]{32})?", snapshot_id):
+        raise SnapshotError(f"Invalid snapshot ID: {snapshot_id!r}")
+    snap = snapshot_root(work_dir) / snapshot_id
     if snap.is_symlink():
         raise SnapshotError(f"Unexpected snapshot symlink: {snap}")
     return snap
@@ -165,9 +172,9 @@ def _copy_file(source: Path, target: Path) -> dict:
     return {"size": size, "sha256": digest.hexdigest()}
 
 
-def _read_manifest(work_dir: Path, sha: str) -> dict:
+def _read_manifest(work_dir: Path, snapshot_id: str) -> dict:
     """Check ownership, shape and stored sizes. Verify bytes during restoration."""
-    snap = _snapshot_dir(work_dir, sha)
+    snap = _snapshot_dir(work_dir, snapshot_id)
     path = snap / MANIFEST_NAME
     invalid = SnapshotError(f"Invalid or incomplete ignored-output snapshot: {snap}")
     if path.is_symlink() or (snap / FILES_DIRNAME).is_symlink():
@@ -183,7 +190,8 @@ def _read_manifest(work_dir: Path, sha: str) -> dict:
     if (
         manifest.get("version") != MANIFEST_VERSION
         or manifest.get("workspace") != str(work_dir.resolve())
-        or manifest.get("parent_sha") != sha
+        or manifest.get("parent_sha") != snapshot_id.partition(".")[0]
+        or manifest.get("snapshot_id", manifest.get("parent_sha")) != snapshot_id
         or manifest.get("complete") is not True
         or manifest.get("contents_saved") is not True
         or not isinstance(patterns, list)
@@ -233,16 +241,16 @@ def _prune_snapshots(work_dir: Path, keep: set[str]) -> None:
 
 def ensure_ignored_outputs_snapshot(
     work_dir: Path,
-    parent_sha: str,
+    snapshot_id: str,
     extra_skip_patterns: Iterable[str] = (),
-    keep_shas: Iterable[Optional[str]] = (),
+    keep_ids: Iterable[Optional[str]] = (),
 ) -> dict:
     work_dir = Path(work_dir).resolve()
-    snap = _snapshot_dir(work_dir, parent_sha)
+    snap = _snapshot_dir(work_dir, snapshot_id)
     extra = list(extra_skip_patterns)
-    keep = {parent_sha, *(sha for sha in keep_shas if sha)}
+    keep = {snapshot_id, *(key for key in keep_ids if key)}
     if snap.exists():
-        existing = _read_manifest(work_dir, parent_sha)
+        existing = _read_manifest(work_dir, snapshot_id)
         if existing["skip_patterns"] != extra:
             raise SnapshotError(f"Snapshot exclusions changed for {snap}")
         _prune_snapshots(work_dir, keep)
@@ -276,7 +284,8 @@ def ensure_ignored_outputs_snapshot(
             manifest = {
                 "version": MANIFEST_VERSION,
                 "workspace": str(work_dir),
-                "parent_sha": parent_sha,
+                "parent_sha": snapshot_id.partition(".")[0],
+                "snapshot_id": snapshot_id,
                 "complete": True,
                 "contents_saved": True,
                 "skip_patterns": extra,
@@ -292,29 +301,94 @@ def ensure_ignored_outputs_snapshot(
     return manifest
 
 
+def _restoration_root(work_dir: Path) -> Path:
+    # The configured backup volume may differ from the workspace volume.
+    # Keep staging outside recursive evaluators and on the workspace filesystem.
+    root = work_dir.parent / SNAPSHOT_BASE_DIRNAME / snapshot_root(work_dir).name
+    if root.parent.is_symlink() or root.is_symlink() or root.is_relative_to(work_dir):
+        raise SnapshotError(f"Unsafe restoration directory: {root}")
+    return root
+
+
+def cleanup_abandoned_restores(work_dir: Path) -> None:
+    """Only remove marked restoration directories owned by this workspace."""
+    workspace = Path(work_dir).resolve()
+    root = _restoration_root(workspace)
+    for child in root.glob(".restore-*"):
+        marker = child / ".owner"
+        if child.is_symlink() or marker.is_symlink() or not marker.is_file():
+            continue
+        if marker.read_text(encoding="utf-8") == str(workspace):
+            shutil.rmtree(child)
+
+
+def _archive_paths(work_dir: Path, current: list[str], files: dict, patterns: list[str]) -> list[str]:
+    """Archive whole conflicting directories only if all their files are new outputs."""
+    new = set(current).difference(files)
+    conflicts = set()
+
+    def check_directory(directory: Path, conflict: Path) -> None:
+        for child in directory.iterdir():
+            rel = child.relative_to(work_dir).as_posix()
+            if not _skipped(rel, patterns):
+                if stat.S_ISDIR(child.lstat().st_mode):
+                    check_directory(child, conflict)
+                    continue
+                if rel in new:
+                    # A directory named model.pt makes *all* of its contents
+                    # ignored. Require the file to qualify without that name.
+                    sibling = conflict.parent / child.name
+                    check = subprocess.run(
+                        ["git", "check-ignore", "-q", "--", sibling.relative_to(work_dir)],
+                        cwd=work_dir, capture_output=True,
+                    )
+                    if check.returncode == 0 and not check.stderr:
+                        continue
+            raise SnapshotError(f"Cannot replace directory containing protected entry: {rel}")
+
+    for rel in files:
+        target = _output_path(work_dir, rel)
+        # If a file replaced a directory, it must be archived before mkdir.
+        for parent in target.parents:
+            if parent == work_dir:
+                break
+            if parent.exists() and not parent.is_dir():
+                if parent.relative_to(work_dir).as_posix() not in new:
+                    raise SnapshotError(f"Unrelated file blocks restoration: {parent}")
+                break
+        if not target.is_symlink() and target.is_dir():
+            check_directory(target, target)
+            conflicts.add(rel)
+    # A directory move already archives every descendant.
+    descendants = {rel for rel in new if any(p.as_posix() in conflicts for p in Path(rel).parents)}
+    return sorted(conflicts | (new - descendants))
+
+
 def restore_ignored_outputs_snapshot(
     work_dir: Path,
-    parent_sha: str,
+    snapshot_id: str,
     rejected_label: Optional[str] = None,
     extra_skip_patterns: Iterable[str] = (),
 ) -> list[str]:
     """Verify everything before replacing any output. Failures leave the backup intact."""
     work_dir = Path(work_dir).resolve()
-    manifest = _read_manifest(work_dir, parent_sha)
-    snap = _snapshot_dir(work_dir, parent_sha)
+    manifest = _read_manifest(work_dir, snapshot_id)
+    snap = _snapshot_dir(work_dir, snapshot_id)
     files = manifest["files"]
     patterns = [*manifest["skip_patterns"], *extra_skip_patterns]
     try:
         if any(_skipped(rel, patterns) for rel in files):
             raise SnapshotError(f"Snapshot exclusions changed for {snap}")
         current = list_ignored_outputs(work_dir, patterns)
-        # Stage in private workspace storage even if backups live on another volume.
-        private = work_dir / ".neurico"
-        if private.is_symlink():
-            raise SnapshotError(f"Unexpected symlink: {private}")
-        private.mkdir(exist_ok=True)
+        new_files = _archive_paths(work_dir, current, files, patterns)
+        private = _restoration_root(work_dir)
+        private.mkdir(parents=True, exist_ok=True)
+        if private.stat().st_dev != work_dir.stat().st_dev:
+            raise SnapshotError("Restoration requires staging on the workspace filesystem.")
+        cleanup_abandoned_restores(work_dir)
         with tempfile.TemporaryDirectory(dir=private, prefix=".restore-") as tmp:
-            staging = Path(tmp)
+            (Path(tmp) / ".owner").write_text(str(work_dir), encoding="utf-8")
+            staging = Path(tmp) / FILES_DIRNAME
             for rel, info in files.items():
                 _output_path(work_dir, rel)
                 target = _output_path(staging, rel)
@@ -324,9 +398,8 @@ def restore_ignored_outputs_snapshot(
                 elif _copy_file(snap / FILES_DIRNAME / rel, target) != info:
                     raise SnapshotError(f"Checksum mismatch in ignored-output snapshot: {rel}")
 
-            new_files = [rel for rel in current if rel not in files]
             if new_files:
-                _move_new_outputs_out(work_dir, parent_sha, new_files, rejected_label)
+                _move_new_outputs_out(work_dir, snapshot_id, new_files, rejected_label)
             for rel in files:
                 target = _output_path(work_dir, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -339,17 +412,17 @@ def restore_ignored_outputs_snapshot(
     return list(files)
 
 
-def rejected_outputs_dir(work_dir: Path, parent_sha: str) -> Path:
-    return _snapshot_dir(work_dir, parent_sha) / REJECTED_DIRNAME
+def rejected_outputs_dir(work_dir: Path, snapshot_id: str) -> Path:
+    return _snapshot_dir(work_dir, snapshot_id) / REJECTED_DIRNAME
 
 
 def _move_new_outputs_out(
     work_dir: Path,
-    parent_sha: str,
+    snapshot_id: str,
     new_files: list[str],
     rejected_label: Optional[str],
 ) -> None:
-    root = rejected_outputs_dir(work_dir, parent_sha)
+    root = rejected_outputs_dir(work_dir, snapshot_id)
     if root.is_symlink():
         raise SnapshotError(f"Unexpected symlink: {root}")
     root.mkdir(exist_ok=True)
@@ -367,7 +440,8 @@ def _move_new_outputs_out(
         shutil.move(str(source), str(target))
     # Leave empty directories alone. They may predate the attempt.
     record = {
-        "parent_sha": parent_sha,
+        "parent_sha": snapshot_id.partition(".")[0],
+        "snapshot_id": snapshot_id,
         "label": rejected_label,
         "moved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "files": new_files,
@@ -381,7 +455,7 @@ def _move_new_outputs_out(
             continue
         try:
             metadata = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(metadata, dict) and metadata.get("parent_sha") == parent_sha:
+            if isinstance(metadata, dict) and metadata.get("snapshot_id", metadata.get("parent_sha")) == snapshot_id:
                 entries.append((path.stat().st_mtime_ns, child))
         except (OSError, ValueError):
             continue
