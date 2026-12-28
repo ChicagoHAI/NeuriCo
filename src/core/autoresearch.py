@@ -37,6 +37,7 @@ from core.workspace_skills import managed_skill_paths
 from core.whiteboard import (
     Whiteboard,
     clear_current_attempt_marker,
+    read_current_attempt_marker,
     whiteboard_path,
     write_current_attempt_marker,
 )
@@ -1523,6 +1524,13 @@ def validate_continue_autoresearch_workspace(
             if line.strip() and not _is_allowed_continue_dirty_status(line)
         ]
 
+    interrupted = read_current_attempt_marker(work_dir)
+    if interrupted and not auto_restore:
+        raise ValueError(
+            f"AutoResearch attempt {interrupted} was interrupted. "
+            "Use --continue-recover before starting another attempt."
+        )
+
     status_lines = _disallowed_dirty()
     if auto_restore and (
         status_lines
@@ -1541,15 +1549,6 @@ def validate_continue_autoresearch_workspace(
         )
         checkpoints.restore_checkpoint(current_best_sha)
         status_lines = _disallowed_dirty()
-    if auto_restore:
-        # An interrupted attempt may also have rewritten or created git-ignored
-        # outputs (e.g. checkpoints) even when the tracked tree looks clean.
-        restore_ignored_outputs_snapshot(
-            checkpoints.work_dir,
-            current_best_sha,
-            rejected_label="interrupted",
-            extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
-        )
 
     missing = _missing_required()
     if missing:
@@ -1577,6 +1576,16 @@ def validate_continue_autoresearch_workspace(
             "current_best_sha. "
             f"HEAD={current_sha}; current_best_sha={current_best_sha}"
         )
+    if interrupted:
+        # Git status cannot see changes to ignored files. Keep the marker on
+        # any failure so a normal continuation cannot bypass recovery.
+        restore_ignored_outputs_snapshot(
+            work_dir,
+            current_best_sha,
+            rejected_label="interrupted",
+            extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+        )
+        clear_current_attempt_marker(work_dir)
     return current_best_sha
 
 

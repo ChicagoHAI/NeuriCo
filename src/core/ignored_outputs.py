@@ -1,52 +1,22 @@
-"""
-Snapshot and restore git-ignored experiment outputs around AutoResearch attempts.
+"""Local backups for legacy AutoResearch, outside the evaluator's workspace.
 
-AutoResearch rolls a rejected attempt back with `git reset --hard`, which only
-restores tracked files. Experiment outputs that the workspace .gitignore
-excludes (model checkpoints such as ``*.pt`` / ``*.safetensors``, saved
-predictions, ...) are left exactly as the rejected attempt wrote them. When the
-sealed scorer reads those files, the next attempt can be scored on the rejected
-attempt's outputs instead of the current best's.
-
-Before each attempt we copy the current best's ignored outputs into a
-per-checkpoint snapshot (keyed by the parent checkpoint SHA, so repeated
-attempts from the same parent reuse one snapshot). After a rejected or
-interrupted attempt, every snapshotted file that was modified or deleted is
-copied back, and ignored outputs the attempt newly created (e.g. an
-``epoch-2.pt`` next to the parent's ``epoch-1.pt``) are moved out of the
-workspace into ``<sha>/rejected/<attempt>/files/``. Otherwise an evaluator that
-picks the latest or best checkpoint by name would keep scoring the rejected
-attempt's file. The most recent rejected attempts per checkpoint are kept
-(``NEURICO_IGNORED_OUTPUT_REJECTED_KEEP``, default 3) and are pruned together
-with their checkpoint's snapshot.
-
-Snapshots live outside the workspace, in a hidden sibling directory
-(``<parent>/.neurico_ignored_outputs/<workspace name>/<sha>/``), so evaluators
-that search the workspace for checkpoints cannot find and score the backup.
-``NEURICO_IGNORED_OUTPUT_SNAPSHOT_DIR`` overrides the base directory.
-
-A snapshot is only pruned once it is neither the current parent nor a
-checkpoint the caller asks to keep (the saved best recorded for recovery), so
-an interrupted run can always restore the outputs of the commit it recovers to.
-
-Large shared resources (virtualenvs, base models, datasets, caches) and
-AutoResearch's own private paths are never snapshotted, and the total snapshot
-size is capped (``NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB``, default 20 GB).
-Over the cap the file contents are not copied (a warning is printed), but the
-file list is still recorded, so newly created outputs can still be moved out on
-rollback; modified files are then left as the attempt wrote them. When no
-manifest exists (an I/O error, or a snapshot written by an older version that
-did not record its skip patterns), nothing is moved: without a trustworthy list
-of the parent's files we cannot tell which files are new.
+Capture ignored outputs once per parent. Only publish complete snapshots.
+Rollback verifies all files before replacing outputs and archives new paths
+under rejected/<attempt>/files. Failures propagate to the controller so a
+new attempt cannot start on an uncertain baseline.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Iterable, Optional
@@ -59,7 +29,7 @@ REJECTED_DIRNAME = "rejected"
 REJECTED_RECORD_NAME = "rejected.json"
 DEFAULT_MAX_BYTES = 20 * 1024**3
 DEFAULT_REJECTED_KEEP = 3
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 3
 
 # Ignored directories that hold tool state at any depth.
 SKIP_DIR_NAMES = frozenset({
@@ -84,7 +54,7 @@ def _max_bytes() -> int:
         return DEFAULT_MAX_BYTES
     try:
         return int(float(raw) * 1024**3)
-    except ValueError:
+    except (ValueError, OverflowError):
         return DEFAULT_MAX_BYTES
 
 
@@ -94,96 +64,171 @@ def _rejected_keep() -> int:
         return DEFAULT_REJECTED_KEEP
     try:
         return max(0, int(raw))
-    except ValueError:
+    except (ValueError, OverflowError):
         return DEFAULT_REJECTED_KEEP
 
 
 def _skipped(rel: str, extra_patterns: Iterable[str]) -> bool:
-    parts = rel.rstrip("/").split("/")
-    if parts[0] in SKIP_TOP_LEVEL and (len(parts) > 1 or rel.endswith("/")):
-        return True
-    dir_parts = parts if rel.endswith("/") else parts[:-1]
-    if any(part in SKIP_DIR_NAMES for part in dir_parts):
+    parts = rel.split("/")
+    if parts[0] in SKIP_TOP_LEVEL or any(part in SKIP_DIR_NAMES for part in parts):
         return True
     name = parts[-1]
     if any(fnmatch.fnmatch(name, pattern) for pattern in SKIP_FILE_PATTERNS):
         return True
     for pattern in extra_patterns:
         if pattern.endswith("/"):
-            if rel == pattern or rel.startswith(pattern):
+            if rel == pattern.rstrip("/") or rel.startswith(pattern):
                 return True
         elif fnmatch.fnmatch(rel, pattern):
             return True
     return False
 
 
-def list_ignored_outputs(work_dir: Path, extra_skip_patterns: Iterable[str] = ()) -> list[str]:
-    """Return workspace-relative paths of git-ignored output files worth snapshotting."""
-    work_dir = Path(work_dir)
-    extra = tuple(extra_skip_patterns)
-    try:
-        out = subprocess.run(
-            ["git", "ls-files", "--others", "--ignored", "--exclude-standard",
-             "--directory", "-z"],
-            cwd=work_dir, check=True, capture_output=True, text=True,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return []
+class SnapshotError(RuntimeError):
+    """The ignored outputs cannot be safely captured or restored."""
 
-    files: set[str] = set()
-    for entry in filter(None, out.split("\0")):
-        if _skipped(entry, extra):
-            continue
-        path = work_dir / entry
-        if entry.endswith("/") or path.is_dir():
-            for root, dirs, names in os.walk(path):
-                dirs[:] = [d for d in dirs if d not in SKIP_DIR_NAMES]
-                for name in names:
-                    rel = (Path(root) / name).relative_to(work_dir).as_posix()
-                    if not _skipped(rel, extra) and (Path(root) / name).is_file():
-                        files.add(rel)
-        elif path.is_file() and not path.is_symlink():
-            files.add(entry)
+
+def list_ignored_outputs(work_dir: Path, extra_skip_patterns: Iterable[str] = ()) -> list[str]:
+    """Enumerate fully or raise. A partial list would misclassify parent files as new."""
+    extra = tuple(extra_skip_patterns)
+    result = subprocess.run(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+        cwd=work_dir, check=True, capture_output=True,
+    )
+    # Git may exit successfully with a warning when it cannot read a directory.
+    if result.stderr.strip():
+        raise SnapshotError(f"Cannot verify ignored output list: {os.fsdecode(result.stderr)}")
+    files = set()
+
+    def collect(rel: str) -> None:
+        if _skipped(rel, extra):
+            return
+        path = work_dir / rel
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            # Unlike os.walk's default, iterdir propagates directory read errors.
+            for child in path.iterdir():
+                collect(child.relative_to(work_dir).as_posix())
+        elif stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+            files.add(rel)
+
+    for entry in filter(None, result.stdout.split(b"\0")):
+        collect(os.fsdecode(entry).rstrip("/"))
     return sorted(files)
 
 
-def _signature(path: Path) -> list[int]:
-    st = path.stat()
-    return [st.st_size, st.st_mtime_ns]
-
-
 def snapshot_root(work_dir: Path) -> Path:
-    """Directory holding this workspace's per-checkpoint snapshots (outside the workspace)."""
-    work_dir = Path(work_dir).resolve()
+    workspace = Path(work_dir).resolve()
     override = os.environ.get(SNAPSHOT_DIR_ENV_VAR)
-    base = Path(override).expanduser() if override else work_dir.parent / SNAPSHOT_BASE_DIRNAME
-    return base / work_dir.name
+    base = Path(override).expanduser() if override else workspace.parent / SNAPSHOT_BASE_DIRNAME
+    identity = hashlib.sha256(os.fsencode(workspace)).hexdigest()[:16]
+    root = base.resolve() / f"{workspace.name}-{identity}"
+    if root.is_symlink() or root.is_relative_to(workspace) or workspace.is_relative_to(root):
+        raise SnapshotError(f"Unsafe snapshot directory {root}. Check {SNAPSHOT_DIR_ENV_VAR}.")
+    return root
 
 
 def _snapshot_dir(work_dir: Path, sha: str) -> Path:
-    return snapshot_root(work_dir) / sha
+    if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", sha):
+        raise SnapshotError(f"Invalid checkpoint SHA: {sha!r}")
+    snap = snapshot_root(work_dir) / sha
+    if snap.is_symlink():
+        raise SnapshotError(f"Unexpected snapshot symlink: {snap}")
+    return snap
 
 
-def _read_manifest(work_dir: Path, sha: str) -> Optional[dict]:
-    manifest_path = _snapshot_dir(work_dir, sha) / MANIFEST_NAME
+def _output_path(root: Path, rel: str) -> Path:
+    """Allow a leaf link, never write through a redirected parent directory."""
+    path = Path(rel)
+    if path.is_absolute() or not path.parts or ".." in path.parts or path.as_posix() != rel:
+        raise SnapshotError(f"Invalid ignored output path: {rel!r}")
+    parent = root
+    for part in path.parts[:-1]:
+        parent /= part
+        if parent.is_symlink():
+            raise SnapshotError(f"Unexpected symlink in output path: {parent}")
+    return root / path
+
+
+def _copy_file(source: Path, target: Path) -> dict:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    size = 0
+    if source.is_symlink() or not source.is_file():
+        raise SnapshotError(f"Expected a regular file: {source}")
+    with source.open("rb") as src, target.open("xb") as dst:
+        while chunk := src.read(1024 * 1024):
+            dst.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+    shutil.copystat(source, target, follow_symlinks=False)
+    return {"size": size, "sha256": digest.hexdigest()}
+
+
+def _read_manifest(work_dir: Path, sha: str) -> dict:
+    """Check ownership, shape and stored sizes. Verify bytes during restoration."""
+    snap = _snapshot_dir(work_dir, sha)
+    path = snap / MANIFEST_NAME
+    invalid = SnapshotError(f"Invalid or incomplete ignored-output snapshot: {snap}")
+    if path.is_symlink() or (snap / FILES_DIRNAME).is_symlink():
+        raise invalid
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(manifest, dict) or manifest.get("parent_sha") != sha:
-        return None
-    return manifest if manifest.get("complete") else None
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise invalid from exc
+    if not isinstance(manifest, dict):
+        raise invalid
+    files = manifest.get("files")
+    patterns = manifest.get("skip_patterns")
+    if (
+        manifest.get("version") != MANIFEST_VERSION
+        or manifest.get("workspace") != str(work_dir.resolve())
+        or manifest.get("parent_sha") != sha
+        or manifest.get("complete") is not True
+        or manifest.get("contents_saved") is not True
+        or not isinstance(patterns, list)
+        or not all(isinstance(pattern, str) for pattern in patterns)
+        or not isinstance(files, dict)
+        or manifest.get("file_count") != len(files)
+    ):
+        raise invalid
+    total = 0
+    for rel, info in files.items():
+        source = _output_path(snap / FILES_DIRNAME, rel)
+        if not isinstance(info, dict) or _skipped(rel, patterns):
+            raise invalid
+        if set(info) == {"link"}:
+            if not isinstance(info["link"], str) or not info["link"] or "\0" in info["link"]:
+                raise invalid
+            continue
+        if (
+            set(info) != {"size", "sha256"}
+            or type(info["size"]) is not int
+            or not isinstance(info["sha256"], str)
+            or not re.fullmatch("[a-f0-9]{64}", info["sha256"])
+        ):
+            raise invalid
+        try:
+            stored = source.lstat()
+        except OSError as exc:
+            raise invalid from exc
+        if not stat.S_ISREG(stored.st_mode) or stored.st_size != info["size"]:
+            raise invalid
+        total += stored.st_size
+    if total != manifest.get("total_bytes"):
+        raise invalid
+    return manifest
 
 
 def _prune_snapshots(work_dir: Path, keep: set[str]) -> None:
-    root = snapshot_root(work_dir)
-    try:
-        children = list(root.iterdir())
-    except OSError:
-        return
-    for child in children:
-        if child.name not in keep:
-            shutil.rmtree(child, ignore_errors=True)
+    for child in snapshot_root(work_dir).iterdir():
+        if child.name in keep:
+            continue
+        try:
+            _read_manifest(work_dir, child.name)
+        except (SnapshotError, OSError):
+            continue  # Unknown, incomplete, or owned by another workspace.
+        shutil.rmtree(child, ignore_errors=True)
 
 
 def ensure_ignored_outputs_snapshot(
@@ -191,77 +236,60 @@ def ensure_ignored_outputs_snapshot(
     parent_sha: str,
     extra_skip_patterns: Iterable[str] = (),
     keep_shas: Iterable[Optional[str]] = (),
-) -> Optional[dict]:
-    """Snapshot the parent checkpoint's ignored outputs unless already snapshotted.
-
-    Snapshots of other checkpoints are deleted, except those in ``keep_shas``
-    (e.g. the saved best that recovery would restore to). Returns the manifest
-    (also when the parent has no ignored outputs, or only the file list was
-    recorded because the outputs exceed the size cap), or None on an I/O error.
-    Never raises.
-    """
-    work_dir = Path(work_dir)
+) -> dict:
+    work_dir = Path(work_dir).resolve()
+    snap = _snapshot_dir(work_dir, parent_sha)
+    extra = list(extra_skip_patterns)
     keep = {parent_sha, *(sha for sha in keep_shas if sha)}
-    existing = _read_manifest(work_dir, parent_sha)
-    if existing:
+    if snap.exists():
+        existing = _read_manifest(work_dir, parent_sha)
+        if existing["skip_patterns"] != extra:
+            raise SnapshotError(f"Snapshot exclusions changed for {snap}")
         _prune_snapshots(work_dir, keep)
         return existing
 
-    snap = _snapshot_dir(work_dir, parent_sha)
-    _clear_snapshot_contents(snap)
-    extra = list(extra_skip_patterns)
     try:
         rels = list_ignored_outputs(work_dir, extra)
-        signatures = {rel: _signature(work_dir / rel) for rel in rels}
-        total = sum(sig[0] for sig in signatures.values())
+        entries = {rel: (work_dir / rel).lstat() for rel in rels}
+        total = sum(st.st_size for st in entries.values() if stat.S_ISREG(st.st_mode))
         limit = _max_bytes()
-        contents_saved = total <= limit
-        if not contents_saved:
-            print(
-                f"⚠️  Not snapshotting {len(rels)} git-ignored output files "
-                f"({total / 1024**3:.1f} GB > {limit / 1024**3:.1f} GB cap). A rejected "
-                "attempt may leave its modified ignored outputs (e.g. checkpoints) on "
-                "disk; only files it newly creates will be moved out on rollback. "
-                "Raise NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB to enable restoring them."
+        if total > limit:
+            raise SnapshotError(
+                f"Cannot start AutoResearch attempt. Ignored outputs require {total} bytes "
+                f"({total / 1024**3:.2f} GiB), exceeding the {limit} byte limit. "
+                f"Set NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB={total // 1024**3 + 1} "
+                "or higher and retry."
             )
-        else:
-            files_root = snap / FILES_DIRNAME
-            for rel in rels:
-                target = files_root / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(work_dir / rel, target)
-        manifest = {
-            "version": MANIFEST_VERSION,
-            "parent_sha": parent_sha,
-            "complete": True,
-            "contents_saved": contents_saved,
-            "skip_patterns": extra,
-            "total_bytes": total,
-            "files": signatures,
-        }
-        # The manifest is written last, so a partial snapshot is never trusted.
-        snap.mkdir(parents=True, exist_ok=True)
-        (snap / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
-        _prune_snapshots(work_dir, keep)
-        if rels and contents_saved:
-            print(
-                f"📦 Snapshotted {len(rels)} git-ignored output files "
-                f"({total / 1024**2:.0f} MB) for checkpoint {parent_sha[:12]}"
-            )
-        return manifest
-    except OSError as exc:
-        _clear_snapshot_contents(snap)
-        print(f"⚠️  Could not snapshot git-ignored outputs: {exc}")
-        return None
-
-
-def _clear_snapshot_contents(snap: Path) -> None:
-    """Drop a snapshot's manifest and copied files, keeping moved-out rejected outputs."""
-    try:
-        (snap / MANIFEST_NAME).unlink()
-    except OSError:
-        pass
-    shutil.rmtree(snap / FILES_DIRNAME, ignore_errors=True)
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        files = {}
+        # Staging and final directory must be on the same filesystem.
+        with tempfile.TemporaryDirectory(dir=snap.parent, prefix=".capture-") as tmp:
+            staging = Path(tmp)
+            for rel, st in entries.items():
+                source = _output_path(work_dir, rel)
+                if stat.S_ISLNK(st.st_mode):
+                    files[rel] = {"link": os.readlink(source)}
+                else:
+                    files[rel] = _copy_file(source, staging / FILES_DIRNAME / rel)
+                    if files[rel]["size"] != st.st_size:
+                        raise SnapshotError(f"Output changed during capture: {source}")
+            manifest = {
+                "version": MANIFEST_VERSION,
+                "workspace": str(work_dir),
+                "parent_sha": parent_sha,
+                "complete": True,
+                "contents_saved": True,
+                "skip_patterns": extra,
+                "total_bytes": total,
+                "file_count": len(files),
+                "files": files,
+            }
+            (staging / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+            staging.rename(snap)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SnapshotError(f"Could not snapshot ignored outputs before attempt: {exc}") from exc
+    _prune_snapshots(work_dir, keep)
+    return manifest
 
 
 def restore_ignored_outputs_snapshot(
@@ -270,131 +298,93 @@ def restore_ignored_outputs_snapshot(
     rejected_label: Optional[str] = None,
     extra_skip_patterns: Iterable[str] = (),
 ) -> list[str]:
-    """Roll the workspace's git-ignored outputs back to the `parent_sha` snapshot.
-
-    Snapshotted files that were modified or deleted are copied back (when the
-    snapshot saved their contents), and ignored outputs that are not in the
-    snapshot are moved out of the workspace into
-    ``<snapshot>/rejected/<rejected_label>/files/``. Only acts when a complete
-    snapshot of `parent_sha` exists. Returns the restored paths. Never raises.
-    """
-    work_dir = Path(work_dir)
+    """Verify everything before replacing any output. Failures leave the backup intact."""
+    work_dir = Path(work_dir).resolve()
     manifest = _read_manifest(work_dir, parent_sha)
-    if not manifest:
-        return []
     snap = _snapshot_dir(work_dir, parent_sha)
-    files_root = snap / FILES_DIRNAME
-    snapshotted = manifest.get("files", {})
-    restored = []
-    if manifest.get("contents_saved", True):
-        for rel, signature in snapshotted.items():
-            target = work_dir / rel
-            try:
-                if target.is_file() and _signature(target) == list(signature):
-                    continue
-                source = files_root / rel
-                if not source.is_file():
-                    continue
+    files = manifest["files"]
+    patterns = [*manifest["skip_patterns"], *extra_skip_patterns]
+    try:
+        if any(_skipped(rel, patterns) for rel in files):
+            raise SnapshotError(f"Snapshot exclusions changed for {snap}")
+        current = list_ignored_outputs(work_dir, patterns)
+        # Stage in private workspace storage even if backups live on another volume.
+        private = work_dir / ".neurico"
+        if private.is_symlink():
+            raise SnapshotError(f"Unexpected symlink: {private}")
+        private.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=private, prefix=".restore-") as tmp:
+            staging = Path(tmp)
+            for rel, info in files.items():
+                _output_path(work_dir, rel)
+                target = _output_path(staging, rel)
+                if "link" in info:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(info["link"])
+                elif _copy_file(snap / FILES_DIRNAME / rel, target) != info:
+                    raise SnapshotError(f"Checksum mismatch in ignored-output snapshot: {rel}")
+
+            new_files = [rel for rel in current if rel not in files]
+            if new_files:
+                _move_new_outputs_out(work_dir, parent_sha, new_files, rejected_label)
+            for rel in files:
+                target = _output_path(work_dir, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if target.is_symlink() or target.exists():
-                    target.unlink()
-                shutil.copy2(source, target)
-                restored.append(rel)
-            except OSError as exc:
-                print(f"⚠️  Could not restore git-ignored output {rel}: {exc}")
-    if restored:
-        print(
-            f"♻️  Restored {len(restored)} git-ignored output files to checkpoint "
-            f"{parent_sha[:12]} (e.g. {restored[0]})"
-        )
-    _move_new_outputs_out(work_dir, parent_sha, manifest, rejected_label, extra_skip_patterns)
-    return restored
+                os.replace(staging / rel, target)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SnapshotError(
+            f"Rollback failed, backup preserved at {snap}. Fix the error and retry "
+            f"with --continue-recover: {exc}"
+        ) from exc
+    return list(files)
 
 
 def rejected_outputs_dir(work_dir: Path, parent_sha: str) -> Path:
-    """Where outputs created by rejected attempts from `parent_sha` are moved."""
     return _snapshot_dir(work_dir, parent_sha) / REJECTED_DIRNAME
 
 
 def _move_new_outputs_out(
     work_dir: Path,
     parent_sha: str,
-    manifest: dict,
+    new_files: list[str],
     rejected_label: Optional[str],
-    extra_skip_patterns: Iterable[str],
-) -> list[str]:
-    # Manifests from before version 2 did not record the skip patterns they
-    # were built with, so files they excluded would look new. Leave them alone.
-    if manifest.get("version", 1) < MANIFEST_VERSION:
-        return []
-    snapshotted = set(manifest.get("files", {}))
-    patterns = [*manifest.get("skip_patterns", []), *extra_skip_patterns]
-    new_files = [rel for rel in list_ignored_outputs(work_dir, patterns) if rel not in snapshotted]
-    if not new_files:
-        return []
-
-    rejected_root = rejected_outputs_dir(work_dir, parent_sha)
-    label = _safe_label(rejected_label or time.strftime("rollback-%Y%m%dT%H%M%S"))
-    dest = rejected_root / label
+) -> None:
+    root = rejected_outputs_dir(work_dir, parent_sha)
+    if root.is_symlink():
+        raise SnapshotError(f"Unexpected symlink: {root}")
+    root.mkdir(exist_ok=True)
+    label = re.sub(r"[^a-zA-Z0-9._-]", "_", rejected_label or "").strip("._") or "rollback"
+    dest = root / label
     suffix = 1
-    while dest.exists():
+    while dest.exists() or dest.is_symlink():
         suffix += 1
-        dest = rejected_root / f"{label}-{suffix}"
-
-    # Directories that held the parent's outputs must stay, even if emptied.
-    parent_dirs = {parent.as_posix() for rel in snapshotted for parent in Path(rel).parents}
-    moved = []
+        dest = root / f"{label}-{suffix}"
+    dest.mkdir()
     for rel in new_files:
-        source = work_dir / rel
+        source = _output_path(work_dir, rel)
         target = dest / FILES_DIRNAME / rel
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            moved.append(rel)
-        except OSError as exc:
-            print(f"⚠️  Could not move new git-ignored output {rel} out of the workspace: {exc}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+    # Leave empty directories alone. They may predate the attempt.
+    record = {
+        "parent_sha": parent_sha,
+        "label": rejected_label,
+        "moved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "files": new_files,
+    }
+    (dest / REJECTED_RECORD_NAME).write_text(json.dumps(record, indent=1), encoding="utf-8")
+    print(f"Archived {len(new_files)} rejected outputs in {dest}")
+    entries = []
+    for child in root.iterdir():
+        path = child / REJECTED_RECORD_NAME
+        if child.is_symlink() or path.is_symlink():
             continue
-        for parent in Path(rel).parents:
-            if parent.as_posix() in parent_dirs or parent == Path("."):
-                break
-            try:
-                (work_dir / parent).rmdir()
-            except OSError:
-                break
-    if not moved:
-        return []
-    try:
-        (dest / REJECTED_RECORD_NAME).write_text(
-            json.dumps({
-                "parent_sha": parent_sha,
-                "label": rejected_label,
-                "moved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "files": moved,
-            }, indent=1),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
-    print(
-        f"🗃️  Moved {len(moved)} git-ignored output files created by the rolled-back "
-        f"attempt out of the workspace to {dest} (e.g. {moved[0]})"
-    )
-    _prune_rejected(rejected_root)
-    return moved
-
-
-def _safe_label(label: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in label).strip("._")
-    return cleaned or "rollback"
-
-
-def _prune_rejected(rejected_root: Path) -> None:
-    """Keep only the most recently moved rejected attempts' outputs."""
-    try:
-        entries = [child for child in rejected_root.iterdir() if child.is_dir()]
-        entries.sort(key=lambda child: child.stat().st_mtime_ns)
-    except OSError:
-        return
-    keep = _rejected_keep()
-    for child in entries[: max(0, len(entries) - keep)]:
+        try:
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(metadata, dict) and metadata.get("parent_sha") == parent_sha:
+                entries.append((path.stat().st_mtime_ns, child))
+        except (OSError, ValueError):
+            continue
+    entries.sort()
+    for _, child in entries[: max(0, len(entries) - _rejected_keep())]:
         shutil.rmtree(child, ignore_errors=True)
