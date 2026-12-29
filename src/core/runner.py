@@ -1589,6 +1589,7 @@ class ResearchRunner:
             idea_spec=idea.get("idea", {}),
             provider=provider,
             scoring_enabled=scoring_enabled,
+            full_permissions=full_permissions,
         )
 
         # Save session instructions
@@ -1672,7 +1673,10 @@ class ResearchRunner:
                 print("✅ Research execution completed successfully!")
                 success = True
             else:
-                print(f"⚠️  Research execution finished with return code: {return_code}")
+                if provider == "agy" and launch.get("error"):
+                    print(f"⚠️  Research execution failed: {launch['error']}")
+                else:
+                    print(f"⚠️  Research execution finished with return code: {return_code}")
                 success = False
 
         except subprocess.TimeoutExpired:

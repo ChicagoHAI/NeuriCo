@@ -2332,6 +2332,7 @@ class ResearchPipelineOrchestrator:
                     idea_spec=idea.get("idea", {}),
                     provider=provider,
                     scoring_enabled=scoring_enabled,
+                    full_permissions=full_permissions,
                 )
             else:
                 prompt = runtime_prompt
@@ -2418,7 +2419,10 @@ class ResearchPipelineOrchestrator:
                 print("✅ Experiment execution completed successfully!")
                 success = True
             else:
-                print(f"⚠️  Experiment execution finished with return code: {return_code}")
+                if run_result.get("error"):
+                    print(f"⚠️  Experiment execution failed: {run_result['error']}")
+                else:
+                    print(f"⚠️  Experiment execution finished with return code: {return_code}")
                 success = False
 
             result = {
@@ -2431,6 +2435,10 @@ class ResearchPipelineOrchestrator:
                     run_result.get("background_processes_terminated")
                 ),
             }
+            if run_result.get("error"):
+                result["error"] = run_result["error"]
+            if run_result.get("permission_denied"):
+                result["permission_denied"] = True
             if runtime_prompt is not None:
                 result["provider_process_failed"] = bool(
                     run_result.get("provider_process_failed")

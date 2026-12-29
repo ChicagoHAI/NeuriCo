@@ -41,7 +41,8 @@ def generate_instructions(prompt: str, work_dir: str, use_scribe: bool = False,
                           phase_name: str = "experiment_runner",
                           focused_autoresearch: bool = False,
                           focused_managed_ordinary: bool = False,
-                          benchmark_mode: bool = False) -> str:
+                          benchmark_mode: bool = False,
+                          full_permissions: bool = True) -> str:
     """
     Generate comprehensive session instructions for the research agent.
 
@@ -74,6 +75,8 @@ def generate_instructions(prompt: str, work_dir: str, use_scribe: bool = False,
         generator_kwargs["focused_managed_ordinary"] = True
     if benchmark_mode:
         generator_kwargs["benchmark_mode"] = True
+    if not full_permissions:
+        generator_kwargs["full_permissions"] = False
     try:
         return generator.generate_session_instructions(
             prompt,

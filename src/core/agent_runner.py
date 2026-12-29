@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from core.compute_backend import attach_runtime_compute_backend
 from core.agent_cli import (
+    AgyPermissionDeniedError,
     AgyTurn,
     build_agent_command,
     build_agent_environment,
@@ -459,6 +460,7 @@ def run_prebuilt_cli_agent(
 
         elapsed = time.time() - start_time
         protocol_error = None
+        permission_denial_error = None
         if not (stopped or timed_out or cancelled) and (
             input_failed.is_set() or (writer is not None and writer.is_alive())
         ):
@@ -466,9 +468,12 @@ def run_prebuilt_cli_agent(
         elif agy_turn is not None and return_code == 0 and not (stopped or timed_out or cancelled):
             try:
                 agy_turn.response()
+            except AgyPermissionDeniedError as exc:
+                permission_denial_error = str(exc)
+                write_agent_console(permission_denial_error)
             except ValueError as exc:
                 protocol_error = str(exc)
-            if agy_turn.permission_denied:
+            if agy_turn.permission_denied and not permission_denial_error:
                 write_agent_console("agy reported a permission denial; verify required outputs.")
         provider_process_failed = bool(
             str(provider or "").strip()
@@ -493,6 +498,7 @@ def run_prebuilt_cli_agent(
         success = (
             (return_code == 0)
             and not protocol_error
+            and not permission_denial_error
             and not timed_out
             and not stopped
             and not cancelled
@@ -509,8 +515,11 @@ def run_prebuilt_cli_agent(
             "background_processes_terminated": background_processes_terminated,
             "provider_process_failed": provider_process_failed,
         }
-        if protocol_error:
-            result["error"] = protocol_error
+        error_message = protocol_error or permission_denial_error
+        if error_message:
+            result["error"] = error_message
+        if permission_denial_error:
+            result["permission_denied"] = True
         if cancel_event is not None:
             result["cancelled"] = cancelled
         trace_outcome.update(result)
@@ -693,6 +702,7 @@ def run_experiment_runner(
             idea_spec=idea.get("idea", {}),
             provider=provider,
             scoring_enabled=scoring_enabled,
+            full_permissions=full_permissions,
         )
 
         # Save session instructions
