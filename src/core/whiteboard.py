@@ -57,7 +57,8 @@ from core.autoresearch_common import (
 
 SCHEMA_VERSION = 2
 WHITEBOARD_FILENAME = "whiteboard.json"
-CURRENT_ATTEMPT_FILENAME = ".current_attempt"
+ATTEMPT_STATE_PATH = ".neurico/autoresearch_current_attempt.json"
+LEGACY_ATTEMPT_PATH = "logs/experiment-autoresearch/.current_attempt"
 
 CATEGORIES: tuple[str, ...] = ("insight", "design", "pitfall", "code_pattern", "informative")
 INFORMATIVE_CATEGORY = "informative"
@@ -105,19 +106,19 @@ def whiteboard_path(work_dir: Path) -> Path:
 
 
 def current_attempt_marker_path(work_dir: Path) -> Path:
-    return Path(work_dir) / "logs" / "experiment-autoresearch" / CURRENT_ATTEMPT_FILENAME
+    """Prefer durable state, falling back to pre-upgrade JSON and text markers."""
+    state = Path(work_dir) / ATTEMPT_STATE_PATH
+    legacy = Path(work_dir) / LEGACY_ATTEMPT_PATH
+    if state.exists() or state.is_symlink():
+        return state
+    if legacy.exists() or legacy.is_symlink():
+        return legacy
+    return state
 
 
 def write_current_attempt_marker(work_dir: Path, attempt_id: str) -> None:
-    """Record the attempt id the whiteboard CLI should attribute mutations to.
-
-    Called by the AutoResearch controller at the start of each iteration so
-    that comment_handler / proposer subprocesses running `whiteboard
-    clear-tip` and `whiteboard prune-tip` can automatically tag their
-    mutations. If the marker is missing, the CLI still works but the
-    mutation is unattributed and cannot be rolled back if the attempt fails.
-    """
-    write_attempt_marker_file(current_attempt_marker_path(work_dir), attempt_id)
+    """Write a legacy whiteboard attribution marker without replacing transaction state."""
+    write_attempt_marker_file(Path(work_dir) / LEGACY_ATTEMPT_PATH, attempt_id)
 
 
 def clear_current_attempt_marker(work_dir: Path) -> None:
@@ -611,7 +612,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--attempt",
         default=None,
         help="Attempt id to attribute this clear to. Defaults to the "
-        ".current_attempt marker written by AutoResearch, so on "
+        "attempt marker written by AutoResearch, so on "
         "rejection the controller can revert the clear.",
     )
     c.set_defaults(func=_cmd_clear_tip)
@@ -627,7 +628,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--attempt",
         default=None,
         help="Attempt id to attribute this prune to. Defaults to the "
-        ".current_attempt marker written by AutoResearch, so on "
+        "attempt marker written by AutoResearch, so on "
         "rejection the controller can revert the prune.",
     )
     p.set_defaults(func=_cmd_prune_tip)

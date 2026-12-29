@@ -17,7 +17,13 @@ import tempfile
 import uuid
 
 from core.scorer import load_scoring_results
-from core.scoring_seal import recover_sealed_evaluator, seal_scoring_files, unseal_scoring_files
+from core.scoring_seal import (
+    recover_sealed_evaluator,
+    seal_scoring_files,
+    sealed_dir_for,
+    unseal_scoring_files,
+    verify_sealed_scoring_manifest,
+)
 from core.dsi_slurm_artifacts import DSI_SLURM_ARTIFACTS_DIR, move_dsi_slurm_artifacts
 from core.autoresearch_common import (
     attempt_id_for,
@@ -41,6 +47,7 @@ from core.ignored_outputs import (
 )
 from core.workspace_skills import managed_skill_paths
 from core.whiteboard import (
+    ATTEMPT_STATE_PATH,
     Whiteboard,
     clear_current_attempt_marker,
     current_attempt_marker_path,
@@ -72,7 +79,11 @@ AUTORESEARCH_LOG_PATTERNS = (
     "logs/experiment-autoresearch/",
     "logs/bootstrap_baseline/",
 )
-AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
+AUTORESEARCH_STATE_PATTERNS = (
+    ".neurico/autoresearch_state.json",
+    ATTEMPT_STATE_PATH,
+    ".neurico/.autoresearch_current_attempt.json.*.tmp",
+)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
 # .gemini/ held the retired Gemini CLI provider's workspace files; existing
 # workspaces may still have it, so it stays excluded alongside .agents/.
@@ -1947,7 +1958,7 @@ class AutoResearchController:
         workspace = self.work_dir.resolve()
         if history.is_relative_to(workspace):
             marker["workspace_history"] = history.relative_to(workspace).as_posix()
-        atomic_write_json(current_attempt_marker_path(self.work_dir), marker)
+        atomic_write_json(self.work_dir / ATTEMPT_STATE_PATH, marker)
 
         def restore_parent() -> None:
             _record_ignored_before_reset(self.work_dir, marker, exclusions)
@@ -1961,6 +1972,7 @@ class AutoResearchController:
         comment_result: Dict[str, Any] = {}
         pre_scoring_error: Optional[str] = None
         sealed_dir: Optional[Path] = None
+        unseal_error: Optional[Exception] = None
         failure_stage = "scoring seal"
         try:
             sealed_dir = seal_scoring_files(self.work_dir)
@@ -1980,7 +1992,24 @@ class AutoResearchController:
                 "error": pre_scoring_error,
             }
         finally:
-            unseal_scoring_files(self.work_dir, sealed_dir)
+            # Shared unsealing is best-effort. Legacy scoring must wait until
+            # the active evaluator has been restored and retired completely.
+            if sealed_dir is not None:
+                try:
+                    verify_sealed_scoring_manifest(sealed_dir)
+                    unseal_scoring_files(self.work_dir, sealed_dir)
+                except (OSError, RuntimeError) as exc:
+                    unseal_error = exc
+
+        # Check after finally so a worker interrupt still propagates. A failed
+        # seal can also leave an active generation before returning its path.
+        active = sealed_dir_for(self.work_dir)
+        if unseal_error or active.exists():
+            detail = f": {unseal_error}" if unseal_error else ""
+            raise RuntimeError(
+                f"Evaluator restoration incomplete at {active}{detail}. "
+                "Fix the problem and retry with --continue-recover."
+            ) from unseal_error
 
         if pre_scoring_error is not None:
             self._move_dsi_slurm_artifacts_to_attempt(attempt_dir)

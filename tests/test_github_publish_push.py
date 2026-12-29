@@ -217,7 +217,10 @@ def test_ordinary_paper_uses_normal_commit(tmp_path):
     assert not repo.is_dirty(untracked_files=True)
 
 
-def test_legacy_pending_attempt_blocks_publication_until_recovery(tmp_path, capsys):
+@pytest.mark.parametrize("clean_logs", [False, True])
+def test_legacy_pending_attempt_blocks_publication_until_recovery(tmp_path, capsys, clean_logs):
+    import shutil
+    from core.whiteboard import ATTEMPT_STATE_PATH
     from core.runner import ResearchRunner
     from core.whiteboard import clear_current_attempt_marker, write_current_attempt_marker
 
@@ -229,7 +232,17 @@ def test_legacy_pending_attempt_blocks_publication_until_recovery(tmp_path, caps
     runner._publish_hf_dataset = Mock(return_value=None)
     checkpoints = CheckpointManager(work)
     parent = remote.commit("main").hexsha
-    write_current_attempt_marker(work, "attempt_1")
+    if clean_logs:
+        marker = work / ATTEMPT_STATE_PATH
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(json.dumps({
+            "attempt_id": f"{parent}/attempt_1", "transaction": "a" * 32,
+            "rollback_snapshot": parent,
+        }))
+        (work / "logs").mkdir(exist_ok=True)
+        shutil.rmtree(work / "logs")
+    else:
+        write_current_attempt_marker(work, "attempt_1")
     (work / "train.py").write_text("candidate")
     checkpoints.create_checkpoint("unfinished candidate")
     (work / "rejected.weights").write_text("untracked after reset")

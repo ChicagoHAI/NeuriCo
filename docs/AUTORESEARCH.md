@@ -35,7 +35,10 @@ even when Git reports a clean workspace. An unfinished attempt can change
 ignored model weights without changing Git status. While an attempt is
 unfinished, a fresh `--autoresearch` run in that workspace is blocked.
 Use `--continue-autoresearch --continue-recover` to resume. The command restores the
-saved Git checkpoint when needed. Each attempt records which backup to use.
+saved Git checkpoint when needed. Each attempt records which backup to use
+in `.neurico/autoresearch_current_attempt.json`. Clearing training logs leaves
+this recovery state intact. Older runs can still recover using the marker in
+`logs/experiment-autoresearch/.current_attempt`.
 If its outcome was already saved before the interruption, recovery keeps
 that result and finalizes the acceptance in experiment history. Otherwise it
 restores the saved best, including ignored outputs, and marks any pending
@@ -43,6 +46,10 @@ acceptance as interrupted. Recovery also reactivates tips cleared or pruned
 by a rolled-back attempt and keeps newly added tips. While an attempt marker
 remains, the runner skips GitHub and dataset publication. Run
 `--continue-recover` to finish recovery before publishing.
+
+If restoring the evaluator fails after the worker finishes, AutoResearch stops
+before scoring and keeps the attempt marker and sealed backup. Fix the reported
+problem and run `--continue-recover`.
 
 If the worker stopped with the evaluator sealed, recovery verifies the sealed
 files before restoring them. If recovery itself stops partway through,

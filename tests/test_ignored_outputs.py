@@ -1329,3 +1329,122 @@ def test_evaluator_cleanup_is_retryable(tmp_path, monkeypatch, failure):
     assert not sealed.exists()
     assert (work / "scoring/eval.py").read_text() == "# eval"
     assert (work / "scoring/targets.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_worker_cleaning_logs_preserves_attempt_transaction(tmp_path, monkeypatch, interrupt):
+    import shutil
+    from core import autoresearch as ar
+    from core.whiteboard import ATTEMPT_STATE_PATH, read_current_attempt_details
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.9])
+    candidate = controller.comment_mode
+
+    def clean_logs(idea, workspace):
+        shutil.rmtree(workspace / "logs")
+        assert (workspace / ATTEMPT_STATE_PATH).is_file()
+        assert read_current_attempt_details(workspace)["rollback_snapshot"].startswith(parent)
+        result = candidate(idea, workspace)
+        if interrupt:
+            raise KeyboardInterrupt
+        return result
+
+    def loop(**kwargs):
+        controller.on_iteration_complete = kwargs["on_iteration_complete"]
+        return controller.run(kwargs["iterations"])
+
+    controller.comment_mode = clean_logs
+    monkeypatch.setattr(ar, "run_autoresearch_loop", loop)
+
+    def run():
+        return ar.continue_from_current_best(
+            idea=controller.idea, idea_id="demo", work_dir=work, templates_dir=tmp_path,
+            provider="test", full_permissions=False, scorer_timeout=5, iterations=1,
+            autoresearch_history_dir=None, proposer_timeout=5, comment_timeout=5,
+        )
+
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        with pytest.raises(ValueError, match="--continue-recover"):
+            controller.run(1)
+        assert ar.validate_continue_autoresearch_workspace(work, True) == parent
+        assert (work / WEIGHTS).read_text() == "0.8"
+    else:
+        assert run()["success"]
+        best = ar.validate_continue_autoresearch_workspace(work)
+        assert best != parent
+        assert (work / WEIGHTS).read_text() == "0.9"
+        assert ATTEMPT_STATE_PATH not in checkpoints.repo.git.ls_files().splitlines()
+    assert not read_current_attempt_details(work)
+
+
+def test_pre_upgrade_json_marker_recovers_from_logs(tmp_path, monkeypatch):
+    from core import autoresearch as ar
+    from core.whiteboard import ATTEMPT_STATE_PATH, LEGACY_ATTEMPT_PATH
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.4])
+
+    def stop(workspace):
+        raise KeyboardInterrupt
+
+    controller.scorer = stop
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+    (work / ATTEMPT_STATE_PATH).rename(work / LEGACY_ATTEMPT_PATH)
+    with pytest.raises(ValueError, match="--continue-recover"):
+        ar.require_no_unfinished_attempt(work)
+    assert ar.validate_continue_autoresearch_workspace(work, True) == parent
+    assert (work / WEIGHTS).read_text() == "0.8"
+    assert not (work / LEGACY_ATTEMPT_PATH).exists()
+
+
+@pytest.mark.parametrize(
+    "filename,interrupt", [("eval.py", False), ("targets.json", False), ("targets.json", True)]
+)
+def test_failed_worker_unseal_stops_before_scoring_and_recovers(
+    tmp_path, monkeypatch, filename, interrupt
+):
+    import shutil
+    from unittest.mock import Mock
+    from core import autoresearch as ar
+    from core.scoring_seal import sealed_dir_for
+    from core.whiteboard import read_current_attempt_details
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.4])
+    controller.scorer = Mock()
+    controller.on_iteration_complete = Mock()
+    move = shutil.move
+    target = work / "scoring" / filename
+    if interrupt:
+        def stop(idea, workspace):
+            (workspace / WEIGHTS).write_text("0.4")
+            raise KeyboardInterrupt
+
+        controller.comment_mode = stop
+
+    def unavailable(src, dst, *args, **kwargs):
+        if Path(dst) == target:
+            raise PermissionError("temporary storage failure")
+        return move(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "move", unavailable)
+        expected = pytest.raises(KeyboardInterrupt) if interrupt else pytest.raises(
+            RuntimeError, match="--continue-recover"
+        )
+        with expected:
+            controller.run(1)
+    controller.scorer.assert_not_called()
+    controller.on_iteration_complete.assert_not_called()
+    assert read_current_attempt_details(work)["transaction"]
+    assert (sealed_dir_for(work) / "scoring" / filename).is_file()
+    assert ar.validate_continue_autoresearch_workspace(work, True) == parent
+    assert (work / "scoring/eval.py").read_text() == "# eval"
+    assert (work / "scoring/targets.json").read_text() == "{}"
+    assert (work / WEIGHTS).read_text() == "0.8"
+    assert not read_current_attempt_details(work)
+    assert not sealed_dir_for(work).exists()
