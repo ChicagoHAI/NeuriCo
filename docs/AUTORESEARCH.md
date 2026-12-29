@@ -32,7 +32,9 @@ Continue from a workspace that already contains a scored best result:
 The existing workspace must have complete scoring files, a valid Git `HEAD`,
 and no uncommitted changes. After an interruption, add `--continue-recover`
 even when Git reports a clean workspace. An unfinished attempt can change
-ignored model weights without changing Git status. The command restores the
+ignored model weights without changing Git status. While an attempt is
+unfinished, a fresh `--autoresearch` run in that workspace is blocked.
+Use `--continue-autoresearch --continue-recover` to resume. The command restores the
 saved Git checkpoint when needed. Each attempt records which backup to use.
 If its outcome was already saved before the interruption, recovery keeps
 that result and finalizes the acceptance in experiment history. Otherwise it
@@ -46,7 +48,10 @@ If the worker stopped with the evaluator sealed, recovery verifies the sealed
 files before restoring them. If recovery itself stops partway through,
 retry the same command. It verifies files already restored to the workspace
 and resumes moving the remaining files. If both copies of a file exist,
-resolve the reported conflict manually and retry. Recovery also removes
+resolve the reported conflict manually and retry. Once all files are verified,
+recovery moves the sealed directory and its manifest together into temporary
+storage. If deletion fails, the next seal or evaluator recovery retries cleanup.
+Recovery also removes
 temporary state writes that it can identify as belonging to the interrupted
 attempt.
 
@@ -93,9 +98,11 @@ archive new outputs even if the experiment changed `.gitignore`. Files that
 were already untracked and visible to Git before the attempt are protected.
 
 If a non-empty directory or symlink blocks restoration of a regular file,
-rollback stops and preserves the backup. Move the conflicting entry aside
-and retry with `--continue-recover`. An empty directory can be replaced
-automatically.
+rollback stops and preserves the backup. Move the conflicting entry **outside
+the research workspace** before retrying with `--continue-recover`. Renaming
+it inside the workspace can leave it at a Git-ignored path. Rollback may
+archive those files as rejected outputs and later delete them. An empty
+directory can be replaced automatically.
 
 If the initial backup fails, the agent does not start. If saving an accepted
 result or restoring the parent fails, keep the backup and attempt marker,

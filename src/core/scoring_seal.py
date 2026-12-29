@@ -178,6 +178,25 @@ def _public_payload_matches_sealed_manifest(work_dir: Path, sealed_dir: Path) ->
     )
 
 
+def _staging_directory(sealed: Path) -> Path:
+    return sealed.with_name(f".{sealed.name}.staging-{uuid.uuid4().hex}")
+
+
+def _discard_staging_directories(sealed: Path) -> None:
+    """Retry cleanup of interrupted captures and retired evaluator generations."""
+    prefix = f".{sealed.name}.staging-"
+    if not sealed.parent.is_dir():
+        return
+    for child in sealed.parent.iterdir():
+        if not child.name.startswith(prefix):
+            continue
+        token = child.name[len(prefix):]
+        if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+            continue
+        if not child.is_symlink() and child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+
+
 def seal_scoring_files(work_dir: Path, *, immutable: bool = False) -> Optional[Path]:
     """
     Move hidden scoring files out of the workspace.
@@ -195,11 +214,7 @@ def seal_scoring_files(work_dir: Path, *, immutable: bool = False) -> Optional[P
     sealed_parent = sealed_dir.parent
     sealed_parent.mkdir(parents=True, exist_ok=True)
 
-    # A process can die before a staged generation becomes active.  Staging is
-    # never authoritative, so it is always safe to discard on the next call.
-    for staging in sealed_parent.glob(f".{sealed_dir.name}.staging-*"):
-        if staging.is_dir():
-            shutil.rmtree(staging, ignore_errors=True)
+    _discard_staging_directories(sealed_dir)
 
     manifest_path = sealed_dir / SEALED_MANIFEST_NAME
     if immutable and sealed_dir.exists():
@@ -220,7 +235,7 @@ def seal_scoring_files(work_dir: Path, *, immutable: bool = False) -> Optional[P
             )
         return sealed_dir
 
-    staging_dir = sealed_parent / f".{sealed_dir.name}.staging-{uuid.uuid4().hex}"
+    staging_dir = _staging_directory(sealed_dir)
     staging_dir.mkdir(parents=True, exist_ok=False)
     copied: list[str] = []
     public_copied: list[str] = []
@@ -316,6 +331,7 @@ def recover_sealed_evaluator(work_dir: Path) -> None:
     manifest = sealed / SEALED_MANIFEST_NAME
     if sealed.is_symlink() or sealed.parent.is_symlink() or manifest.is_symlink():
         raise ValueError(f"Unsafe sealed evaluator location: {sealed}")
+    _discard_staging_directories(sealed)
     if not sealed.exists():
         return
     _, entries = _read_manifest(sealed)
@@ -409,21 +425,26 @@ def unseal_scoring_files(
 
 
 def _cleanup_unsealed_directory(sealed_dir: Path) -> None:
+    """Retire the whole generation atomically, keeping its manifest until then."""
+    manifest = sealed_dir / SEALED_MANIFEST_NAME
     try:
-        (sealed_dir / SEALED_MANIFEST_NAME).unlink(missing_ok=True)
-        has_files = (
-            any(path.is_file() for path in sealed_dir.rglob("*")) if sealed_dir.exists() else False
-        )
-        if sealed_dir.exists() and not has_files:
-            shutil.rmtree(sealed_dir)
-            parent = sealed_dir.parent
-            try:
-                parent.rmdir()
-            except OSError:
-                pass
-        elif has_files:
-            print(
-                f"ℹ️  Unexpected files remain in {sealed_dir}; leaving the directory for inspection."
-            )
-    except OSError as e:
-        print(f"⚠️  Could not clean up {sealed_dir}: {e}")
+        for entry in sealed_dir.rglob("*"):
+            if entry.is_symlink() or (entry != manifest and not entry.is_dir()):
+                print(f"Unexpected entry in {sealed_dir}, leaving it for inspection: {entry}")
+                return
+        retired = _staging_directory(sealed_dir)
+        sealed_dir.rename(retired)
+        _fsync_directory(sealed_dir.parent)
+    except OSError as exc:
+        print(f"Could not retire {sealed_dir}: {exc}")
+        return
+
+    try:
+        shutil.rmtree(retired)
+    except OSError as exc:
+        print(f"Will retry evaluator cleanup later for {retired}: {exc}")
+        return
+    try:
+        sealed_dir.parent.rmdir()
+    except OSError:
+        pass  # Other workspaces may still have sealed evaluators.

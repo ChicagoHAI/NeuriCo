@@ -1079,6 +1079,16 @@ class ScoringResultComparator:
         }
 
 
+def require_no_unfinished_attempt(work_dir: Path) -> None:
+    """Protect the saved rollback target before any fresh legacy run."""
+    marker = current_attempt_marker_path(work_dir)
+    if marker.exists() or marker.is_symlink():
+        raise ValueError(
+            "An unfinished AutoResearch attempt exists in this workspace. "
+            "Run --continue-autoresearch --continue-recover before starting another run."
+        )
+
+
 def construct_fresh_initial_node(
     *,
     idea: Dict[str, Any],
@@ -1100,6 +1110,7 @@ def construct_fresh_initial_node(
     """Run the fresh scored pipeline and mark its output as the initial best node."""
     from core.pipeline_orchestrator import ResearchPipelineOrchestrator
 
+    require_no_unfinished_attempt(work_dir)
     orchestrator = ResearchPipelineOrchestrator(
         work_dir=work_dir,
         templates_dir=templates_dir,
@@ -1870,8 +1881,7 @@ class AutoResearchController:
         """Execute ordinary AutoResearch from the current scored workspace state."""
         if iterations < 0:
             raise ValueError("iterations must be non-negative")
-        if read_current_attempt_details(self.work_dir):
-            raise ValueError("An attempt is unfinished. Use --continue-recover first.")
+        require_no_unfinished_attempt(self.work_dir)
         # A new session may have different ignored weights at the same Git SHA.
         self._parent_snapshot = self._saved_snapshot = None
         self._ensure_results_json("initial")
@@ -1909,8 +1919,7 @@ class AutoResearchController:
         parent_summary = self.comparator.load_summary(
             self.work_dir / "scoring" / "results.json", source="parent"
         )
-        if read_current_attempt_details(self.work_dir):
-            raise ValueError("An attempt is unfinished. Use --continue-recover first.")
+        require_no_unfinished_attempt(self.work_dir)
         if not parent_summary.valid:
             raise ValueError(f"Invalid AutoResearch baseline: {parent_summary.error}")
         exclusions = _output_exclusions(self.work_dir, self.history.history_root)

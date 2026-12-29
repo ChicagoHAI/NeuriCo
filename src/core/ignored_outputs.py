@@ -361,7 +361,9 @@ def _archive_paths(work_dir: Path, current: set[str], files: dict) -> list[str]:
         if target.is_dir() and not target.is_symlink() and any(target.iterdir()):
             raise SnapshotError(
                 f"Cannot replace protected non-empty directory: {target}. "
-                "Move it aside and retry with --continue-recover."
+                "Move the conflicting directory outside the research workspace and retry "
+                "with --continue-recover. Files left in Git-ignored workspace paths "
+                "may be removed during rollback."
             )
     return sorted(new)
 

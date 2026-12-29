@@ -881,17 +881,31 @@ io.restore_ignored_outputs_snapshot(Path(sys.argv[1]), sys.argv[2])
 
 
 def test_rollback_requires_manual_resolution_of_sharded_directory(tmp_path):
-    work = _workspace(tmp_path)
+    work = _workspace(tmp_path / "ws")
     ensure_ignored_outputs_snapshot(work, SHA)
     model = work / WEIGHTS
     model.unlink()
     model.mkdir()
     (model / "shard.pt").write_text("shard")
-    with pytest.raises(SnapshotError, match="non-empty directory"):
+    with pytest.raises(SnapshotError, match="non-empty directory") as error:
         restore_ignored_outputs_snapshot(work, SHA, "attempt")
-    assert (model / "shard.pt").read_text() == "shard"
-    (model / "shard.pt").rename(work / "manual-backup")
+    assert "outside the research workspace" in str(error.value)
+    assert "Git-ignored" in str(error.value)
+    saved = tmp_path / "backup.pt"
+    model.rename(saved)
     restore_ignored_outputs_snapshot(work, SHA, "attempt")
+    assert model.read_text() == "parent weights"
+    ensure_ignored_outputs_snapshot(work, "b" * 40)
+    assert (saved / "shard.pt").read_text() == "shard"
+
+
+def test_rollback_replaces_empty_directory(tmp_path):
+    work = _workspace(tmp_path)
+    ensure_ignored_outputs_snapshot(work, SHA)
+    model = work / WEIGHTS
+    model.unlink()
+    model.mkdir()
+    restore_ignored_outputs_snapshot(work, SHA)
     assert model.read_text() == "parent weights"
 
 
@@ -1212,3 +1226,106 @@ def test_recovery_retries_partial_unseal(tmp_path, monkeypatch, damage):
     assert resume(work, True, acknowledge_legacy_outputs=True) == parent
     assert (work / "scoring/targets.json").read_text() == "{}"
     assert not sealed.exists()
+
+
+@pytest.mark.parametrize("github", [False, True])
+def test_fresh_run_refuses_unfinished_workspace_before_setup(tmp_path, github):
+    from unittest.mock import Mock, patch
+    from core.runner import ResearchRunner
+    from core.whiteboard import write_current_attempt_marker
+
+    write_current_attempt_marker(tmp_path, "attempt_1")
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {
+        "idea": {"metadata": {"local_workspace": str(tmp_path)}}
+    }
+    runner.use_github = github
+    runner.github_manager = Mock()
+    runner.github_manager.get_workspace_path.return_value = tmp_path
+    with patch("core.runner.configure_workspace_mode") as setup:
+        with pytest.raises(ValueError, match="--continue-autoresearch --continue-recover"):
+            runner.run_research("demo", autoresearch=True, paper_style="test")
+    runner.github_manager.pull_latest.assert_not_called()
+    setup.assert_not_called()
+
+
+def test_fresh_initialization_preserves_pending_rollback(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from core import autoresearch as ar
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.9])
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    controller.on_iteration_complete = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+    state = ar.autoresearch_state_path(work).read_bytes()
+    with patch("core.pipeline_orchestrator.ResearchPipelineOrchestrator") as pipeline:
+        with pytest.raises(ValueError, match="--continue-autoresearch --continue-recover"):
+            ar.construct_fresh_initial_node(
+                idea={}, work_dir=work, templates_dir=tmp_path, provider="claude",
+                pause_after_resources=False, skip_resource_finder=True,
+                resource_finder_timeout=60, experiment_runner_timeout=60,
+                full_permissions=False, use_scribe=False, rule_maker_timeout=60,
+                scorer_timeout=60, manifest_trimmer_timeout=60, autoresearch_history_dir=None,
+            )
+        pipeline.assert_not_called()
+    assert ar.autoresearch_state_path(work).read_bytes() == state
+    assert ar.validate_continue_autoresearch_workspace(work, auto_restore=True) == parent
+    assert (work / WEIGHTS).read_text() == "0.8"
+
+
+@pytest.mark.parametrize("failure", ["rename", "delete"])
+def test_evaluator_cleanup_is_retryable(tmp_path, monkeypatch, failure):
+    import shutil
+    from core import scoring_seal as seal
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.whiteboard import write_current_attempt_marker
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    write_current_attempt_marker(work, "attempt_1")
+    sealed = seal.seal_scoring_files(work)
+    manifest = sealed / seal.SEALED_MANIFEST_NAME
+    original = manifest.read_bytes()
+    rename = Path.rename
+    remove = shutil.rmtree
+    retired = []
+
+    def fail_rename(path, target):
+        if path == sealed:
+            raise OSError("temporary rename error")
+        return rename(path, target)
+
+    def fail_delete(path, *args, **kwargs):
+        if Path(path).parent == sealed.parent:
+            assert not sealed.exists()
+            assert (Path(path) / seal.SEALED_MANIFEST_NAME).read_bytes() == original
+            retired.append(Path(path))
+            raise OSError("temporary removal error")
+        return remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if failure == "rename":
+            patch.setattr(Path, "rename", fail_rename)
+            with pytest.raises(ValueError, match="Could not fully restore"):
+                resume(work, True, acknowledge_legacy_outputs=True)
+            assert manifest.read_bytes() == original
+        else:
+            patch.setattr(shutil, "rmtree", fail_delete)
+            assert resume(work, True, acknowledge_legacy_outputs=True) == parent
+            assert len(retired) == 1 and retired[0].exists()
+
+    if failure == "rename":
+        assert resume(work, True, acknowledge_legacy_outputs=True) == parent
+    else:
+        unrelated = sealed.parent / f".{sealed.name}.staging-other"
+        unrelated.mkdir()
+        seal.recover_sealed_evaluator(work)
+        assert unrelated.exists() and not retired[0].exists()
+    assert not sealed.exists()
+    assert (work / "scoring/eval.py").read_text() == "# eval"
+    assert (work / "scoring/targets.json").read_text() == "{}"

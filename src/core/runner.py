@@ -866,6 +866,11 @@ class ResearchRunner:
                 print(f"\n✅ Using existing workspace from submission")
                 print(f"   Local: {existing_workspace}")
 
+                if autoresearch and not hitl:
+                    from core.autoresearch import require_no_unfinished_attempt
+
+                    require_no_unfinished_attempt(existing_workspace)
+
                 # Pull latest changes (in case user added resources)
                 try:
                     self.github_manager.pull_latest(existing_workspace)
@@ -957,12 +962,19 @@ class ResearchRunner:
         if hitl_work_dir is None and not self.use_github:
             existing_workspace = idea.get("idea", {}).get("metadata", {}).get("local_workspace")
 
-            if not force_fresh and existing_workspace and Path(existing_workspace).exists():
-                work_dir = Path(existing_workspace)
+            reuse_workspace = (
+                not force_fresh and existing_workspace and Path(existing_workspace).exists()
+            )
+            work_dir = Path(existing_workspace) if reuse_workspace else self.runs_dir / idea_id
+            if autoresearch and not hitl:
+                from core.autoresearch import require_no_unfinished_attempt
+
+                require_no_unfinished_attempt(work_dir)
+
+            if reuse_workspace:
                 is_resuming = (work_dir / ".neurico" / "pipeline_state.json").exists()
                 print(f"\n✅ Using existing workspace: {work_dir}\n")
             else:
-                work_dir = self.runs_dir / idea_id
                 work_dir.mkdir(parents=True, exist_ok=True)
                 is_resuming = False
 
