@@ -29,12 +29,17 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def atomic_write_bytes(path: Path, payload: bytes, *, fsync_parent: bool = True) -> None:
+def atomic_write_bytes(
+    path: Path, payload: bytes, *, fsync_parent: bool = True, temporary_id: uuid.UUID | None = None
+) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    token = (temporary_id or uuid.uuid4()).hex
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{token}.tmp")
+    # Never unlink a pre-existing file if exclusive creation fails.
+    handle = temporary.open("xb")
     try:
-        with temporary.open("xb") as handle:
+        with handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())

@@ -798,6 +798,10 @@ def test_recovery_at_state_commit_boundary(tmp_path, monkeypatch, after_save, sa
     ar.validate_continue_autoresearch_workspace(work, auto_restore=True)
     assert (work / WEIGHTS).read_text() == expected
     assert not read_current_attempt_marker(work)
+    history = work / "logs/experiment-autoresearch" / parent / "attempt_1"
+    decision = json.loads((history / "decision.json").read_text())
+    assert decision["accepted"] is after_save
+    assert "pending_acceptance" not in decision
     assert str(json.loads((work / "scoring/results.json").read_text())["properties"]["acc"]["value"]) == expected
 
 
@@ -862,17 +866,19 @@ io.restore_ignored_outputs_snapshot(Path(sys.argv[1]), sys.argv[2])
     assert unrelated.is_dir() and not stage.exists()
 
 
-def test_rollback_archives_sharded_directory_and_restores_single_file(tmp_path):
+def test_rollback_requires_manual_resolution_of_sharded_directory(tmp_path):
     work = _workspace(tmp_path)
     ensure_ignored_outputs_snapshot(work, SHA)
     model = work / WEIGHTS
     model.unlink()
     model.mkdir()
     (model / "shard.pt").write_text("shard")
+    with pytest.raises(SnapshotError, match="non-empty directory"):
+        restore_ignored_outputs_snapshot(work, SHA, "attempt")
+    assert (model / "shard.pt").read_text() == "shard"
+    (model / "shard.pt").rename(work / "manual-backup")
     restore_ignored_outputs_snapshot(work, SHA, "attempt")
     assert model.read_text() == "parent weights"
-    archive = rejected_outputs_dir(work, SHA) / "attempt/files" / WEIGHTS
-    assert (archive / "shard.pt").read_text() == "shard"
 
 
 def test_rollback_restores_directory_replaced_by_file(tmp_path):
@@ -892,6 +898,8 @@ def test_rollback_restores_directory_replaced_by_file(tmp_path):
 @pytest.mark.parametrize("entry", ["keep.log", "manual.txt", ".venv"])
 def test_rollback_refuses_to_archive_conflicting_protected_directory(tmp_path, entry):
     work = _workspace(tmp_path)
+    with (work / ".gitignore").open("a") as stream:
+        stream.write("results/\n")
     ensure_ignored_outputs_snapshot(work, SHA)
     model = work / WEIGHTS
     model.unlink()
@@ -911,3 +919,187 @@ def test_invalid_continuation_preserves_existing_snapshot(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="Invalid AutoResearch baseline"):
         _scores_controller(work, checkpoints, [0.5]).run(1)
     assert (snapshot_root(work) / parent / "files" / WEIGHTS).read_text() == "0.8"
+
+
+def test_symlink_blocking_regular_file_is_preserved(tmp_path):
+    work = _workspace(tmp_path / "ws")
+    ensure_ignored_outputs_snapshot(work, SHA)
+    target = work / WEIGHTS
+    target.unlink()
+    target.symlink_to(tmp_path / "other")
+    with pytest.raises(SnapshotError, match="symlink"):
+        restore_ignored_outputs_snapshot(work, SHA)
+    assert target.is_symlink()
+
+
+def test_snapshot_failure_does_not_publish_acceptance(tmp_path, monkeypatch):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.9])
+
+    def grow(_, workspace):
+        (workspace / WEIGHTS).write_text("0.9")
+        (workspace / "large.pt").write_bytes(b"x" * 100)
+        return {"success": True}
+
+    controller.comment_mode = grow
+    monkeypatch.setenv("NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB", "0.00000005")
+    with pytest.raises(SnapshotError, match="exceeding"):
+        controller.run(1)
+    assert not controller.history.load_attempt_summaries(parent)[0]["decision"]["accepted"]
+    assert resume(work, True) == parent
+    decision = controller.history.load_attempt_summaries(parent)[0]["decision"]
+    assert not decision["accepted"] and "Interrupted" in decision["reason"]
+    assert (work / WEIGHTS).read_text() == "0.8"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_reset_remembers_new_ignore_rule_and_preserves_user_files(tmp_path, monkeypatch, interrupt):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    user = work / "existing.weights"
+    output = work / "model.weights"
+    seen = []
+
+    def candidate(_, workspace):
+        with (workspace / ".gitignore").open("a") as stream:
+            stream.write("*.weights\n")
+        output.write_text("0.55")
+        return {"success": True}
+
+    def score(workspace):
+        seen.append(float((output if output.exists() else workspace / WEIGHTS).read_text()))
+        _write_results(workspace, seen[-1])
+        return {"success": True}
+
+    controller = _controller(work, candidate, score, checkpoints)
+    if interrupt:
+        reset = checkpoints.restore_checkpoint
+
+        def crash_after_reset(*args, **kwargs):
+            reset(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(checkpoints, "restore_checkpoint", crash_after_reset)
+            with pytest.raises(KeyboardInterrupt):
+                controller.run_iteration(1, parent)
+        assert output.exists()
+        assert resume(work, True) == parent
+    else:
+        user.write_text("keep")
+        assert not controller.run_iteration(1, parent).accepted
+        assert user.read_text() == "keep"
+    assert not output.exists()
+    controller.comment_mode = lambda *_: {"success": True}
+    controller.run_iteration(2, parent)
+    assert seen == [0.55, 0.8]
+
+
+@pytest.mark.parametrize("phase", ["capture", "worker", "state", "partial_state"])
+def test_recover_after_process_exit(tmp_path, monkeypatch, phase):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    project = Path(__file__).resolve().parents[1]
+    script = """
+import os, runpy, sys
+from pathlib import Path
+from core import autoresearch as ar, ignored_outputs as io
+from core.whiteboard import read_current_attempt_details
+helpers = runpy.run_path("tests/test_ignored_outputs.py")
+work, parent, phase = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+controller = helpers["_scores_controller"](work, ar.CheckpointManager(work), [0.9])
+if phase == "capture":
+    copy = io._copy_file
+    def stop(src, dst):
+        copy(src, dst)
+        os._exit(71)
+    io._copy_file = stop
+elif phase == "worker":
+    def stop(_, workspace):
+        (workspace / helpers["WEIGHTS"]).write_text("0.55")
+        os._exit(72)
+    controller.comment_mode = stop
+else:
+    controller.on_iteration_complete = lambda n, best: ar.write_autoresearch_state(
+        work_dir=work, history_root=controller.history.history_root,
+        current_best_sha=best, last_iteration=n, lineage_source_sha=parent,
+        completed_attempt=read_current_attempt_details(work)["transaction"],
+    )
+    replace = os.replace
+    def stop(src, dst, *args, **kwargs):
+        if Path(dst) == ar.autoresearch_state_path(work):
+            if phase == "partial_state":
+                Path(src).write_bytes(b"{")
+            os._exit(73)
+        return replace(src, dst, *args, **kwargs)
+    os.replace = stop
+controller.run(1)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, work, parent, phase], cwd=project,
+        env=dict(os.environ, PYTHONPATH=str(project / "src")),
+    )
+    assert result.returncode == {"capture": 71, "worker": 72, "state": 73, "partial_state": 73}[phase]
+    if phase == "capture":
+        stage, = snapshot_root(work).glob(".capture-*")
+        unrelated = stage.parent / ".capture-unrelated"
+        unrelated.mkdir()
+        foreign = stage.parent / ".capture-foreign"
+        foreign.mkdir()
+        (foreign / ".owner").write_text(str(tmp_path))
+        (stage.parent / ".capture-link").symlink_to(foreign)
+    assert resume(work, True) == parent
+    assert (work / WEIGHTS).read_text() == "0.8"
+    assert (work / "scoring/eval.py").read_text() == "# eval"
+    if phase == "capture":
+        assert not stage.exists()
+        assert unrelated.is_dir() and foreign.is_dir()
+        assert (stage.parent / ".capture-link").is_symlink()
+
+
+@pytest.mark.parametrize("damage", ["conflict", "tamper"])
+def test_recovery_preserves_conflicting_or_invalid_evaluator(tmp_path, monkeypatch, damage):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.scoring_seal import seal_scoring_files
+    from core.whiteboard import write_current_attempt_marker
+
+    work, _, _ = _scored_workspace(tmp_path, monkeypatch)
+    write_current_attempt_marker(work, "attempt_1")
+    sealed = seal_scoring_files(work)
+    changed = (work if damage == "conflict" else sealed) / "scoring/targets.json"
+    changed.write_text("changed")
+    with pytest.raises((ValueError, RuntimeError), match="Conflicting|payload changed"):
+        resume(work, True)
+    assert changed.read_text() == "changed"
+    assert (sealed / "scoring/eval.py").read_text() == "# eval"
+    assert not (work / "scoring/eval.py").exists()
+
+
+def test_recovery_leaves_unrelated_state_temps(tmp_path, monkeypatch):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.whiteboard import read_current_attempt_details
+
+    work, checkpoints, _ = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.9])
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    controller.on_iteration_complete = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+    transaction = read_current_attempt_details(work)["transaction"]
+    prefix = ".autoresearch_state.json.123."
+    foreign = work / ".neurico" / (prefix + "a" * 32 + ".tmp")
+    foreign.write_text(json.dumps({"completed_attempt": "another"}))
+    unrelated = foreign.with_name(prefix + "manual.tmp")
+    unrelated.write_text(json.dumps({"completed_attempt": transaction}))
+    link = foreign.with_name(prefix + "b" * 32 + ".tmp")
+    link.symlink_to(unrelated)
+    with pytest.raises(ValueError, match="dirty workspace"):
+        resume(work, True)
+    assert foreign.is_file() and unrelated.is_file() and link.is_symlink()

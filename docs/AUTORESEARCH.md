@@ -35,7 +35,14 @@ even when Git reports a clean workspace. An unfinished attempt can change
 ignored model weights without changing Git status. The command restores the
 saved Git checkpoint when needed. Each attempt records which backup to use.
 If its outcome was already saved before the interruption, recovery keeps
-that result. Otherwise it restores the saved best, including ignored outputs.
+that result and finalizes the acceptance in experiment history. Otherwise it
+restores the saved best, including ignored outputs, and marks any pending
+acceptance as interrupted.
+
+If the worker stopped with the evaluator sealed, recovery verifies the sealed
+files before restoring them. If both copies exist, resolve the reported
+conflict manually and retry. Recovery also removes temporary state writes
+that it can identify as belonging to the interrupted attempt.
 
 | Docker | Local `uv` |
 | --- | --- |
@@ -73,10 +80,15 @@ your files but does not rerun the evaluator.
 Leave space for the saved best, the current parent, and rejected outputs.
 Rollback stages a temporary copy outside the workspace on the same filesystem
 and verifies SHA-256 checksums before replacing files. Recovery cleans up
-abandoned staging directories marked as belonging to this workspace. If a
-checkpoint changed between a file and a directory, rollback archives the
-conflict only when its contents can be identified as new experiment outputs.
-Protected or unrelated entries stop restoration.
+abandoned backup and restoration directories marked as belonging to this
+workspace. Rollback records ignored paths before resetting Git so it can
+archive new outputs even if the experiment changed `.gitignore`. Files that
+were already untracked and visible to Git before the attempt are protected.
+
+If a non-empty directory or symlink blocks restoration of a regular file,
+rollback stops and preserves the backup. Move the conflicting entry aside
+and retry with `--continue-recover`. An empty directory can be replaced
+automatically.
 
 If the initial backup fails, the agent does not start. If saving an accepted
 result or restoring the parent fails, keep the backup and attempt marker,

@@ -31,6 +31,8 @@ REJECTED_RECORD_NAME = "rejected.json"
 DEFAULT_MAX_BYTES = 20 * 1024**3
 DEFAULT_REJECTED_KEEP = 3
 MANIFEST_VERSION = 3
+CAPTURE_PREFIX = ".capture-"
+RESTORE_PREFIX = ".restore-"
 
 # Ignored directories that hold tool state at any depth.
 SKIP_DIR_NAMES = frozenset({
@@ -87,6 +89,17 @@ def _skipped(rel: str, extra_patterns: Iterable[str]) -> bool:
 
 class SnapshotError(RuntimeError):
     """The ignored outputs cannot be safely captured or restored."""
+
+
+def public_untracked_paths(work_dir: Path) -> set[str]:
+    """Paths outside the index and ignore rules, including files in new directories."""
+    result = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=work_dir, check=True, capture_output=True,
+    )
+    if result.stderr.strip():
+        raise SnapshotError(f"Cannot verify untracked paths: {os.fsdecode(result.stderr)}")
+    return {os.fsdecode(entry) for entry in result.stdout.split(b"\0") if entry}
 
 
 def list_ignored_outputs(work_dir: Path, extra_skip_patterns: Iterable[str] = ()) -> list[str]:
@@ -249,6 +262,7 @@ def ensure_ignored_outputs_snapshot(
     snap = _snapshot_dir(work_dir, snapshot_id)
     extra = list(extra_skip_patterns)
     keep = {snapshot_id, *(key for key in keep_ids if key)}
+    _cleanup_staging(snap.parent, CAPTURE_PREFIX, work_dir)
     if snap.exists():
         existing = _read_manifest(work_dir, snapshot_id)
         if existing["skip_patterns"] != extra:
@@ -271,8 +285,9 @@ def ensure_ignored_outputs_snapshot(
         snap.parent.mkdir(parents=True, exist_ok=True)
         files = {}
         # Staging and final directory must be on the same filesystem.
-        with tempfile.TemporaryDirectory(dir=snap.parent, prefix=".capture-") as tmp:
+        with tempfile.TemporaryDirectory(dir=snap.parent, prefix=CAPTURE_PREFIX) as tmp:
             staging = Path(tmp)
+            (staging / ".owner").write_text(str(work_dir), encoding="utf-8")
             for rel, st in entries.items():
                 source = _output_path(work_dir, rel)
                 if stat.S_ISLNK(st.st_mode):
@@ -310,42 +325,27 @@ def _restoration_root(work_dir: Path) -> Path:
     return root
 
 
-def cleanup_abandoned_restores(work_dir: Path) -> None:
-    """Only remove marked restoration directories owned by this workspace."""
+def cleanup_abandoned_staging(work_dir: Path) -> None:
     workspace = Path(work_dir).resolve()
-    root = _restoration_root(workspace)
-    for child in root.glob(".restore-*"):
-        marker = child / ".owner"
-        if child.is_symlink() or marker.is_symlink() or not marker.is_file():
+    _cleanup_staging(snapshot_root(workspace), CAPTURE_PREFIX, workspace)
+    _cleanup_staging(_restoration_root(workspace), RESTORE_PREFIX, workspace)
+
+
+def _cleanup_staging(root: Path, prefix: str, workspace: Path) -> None:
+    """Only remove marked temporary directories owned by this workspace."""
+    for child in root.glob(prefix + "*"):
+        if child.is_symlink() or not child.is_dir():
             continue
-        if marker.read_text(encoding="utf-8") == str(workspace):
+        marker = child / ".owner"
+        if marker.is_symlink() or not marker.is_file():
+            continue
+        if marker.read_bytes() == str(workspace).encode("utf-8"):
             shutil.rmtree(child)
 
 
-def _archive_paths(work_dir: Path, current: list[str], files: dict, patterns: list[str]) -> list[str]:
-    """Archive whole conflicting directories only if all their files are new outputs."""
-    new = set(current).difference(files)
-    conflicts = set()
-
-    def check_directory(directory: Path, conflict: Path) -> None:
-        for child in directory.iterdir():
-            rel = child.relative_to(work_dir).as_posix()
-            if not _skipped(rel, patterns):
-                if stat.S_ISDIR(child.lstat().st_mode):
-                    check_directory(child, conflict)
-                    continue
-                if rel in new:
-                    # A directory named model.pt makes *all* of its contents
-                    # ignored. Require the file to qualify without that name.
-                    sibling = conflict.parent / child.name
-                    check = subprocess.run(
-                        ["git", "check-ignore", "-q", "--", sibling.relative_to(work_dir)],
-                        cwd=work_dir, capture_output=True,
-                    )
-                    if check.returncode == 0 and not check.stderr:
-                        continue
-            raise SnapshotError(f"Cannot replace directory containing protected entry: {rel}")
-
+def _archive_paths(work_dir: Path, current: set[str], files: dict) -> list[str]:
+    """Validate all conflicts before moving any files."""
+    new = current.difference(files)
     for rel in files:
         target = _output_path(work_dir, rel)
         # If a file replaced a directory, it must be archived before mkdir.
@@ -356,12 +356,14 @@ def _archive_paths(work_dir: Path, current: list[str], files: dict, patterns: li
                 if parent.relative_to(work_dir).as_posix() not in new:
                     raise SnapshotError(f"Unrelated file blocks restoration: {parent}")
                 break
-        if not target.is_symlink() and target.is_dir():
-            check_directory(target, target)
-            conflicts.add(rel)
-    # A directory move already archives every descendant.
-    descendants = {rel for rel in new if any(p.as_posix() in conflicts for p in Path(rel).parents)}
-    return sorted(conflicts | (new - descendants))
+        if target.is_symlink() and "link" not in files[rel]:
+            raise SnapshotError(f"Cannot replace symlink blocking restoration: {target}")
+        if target.is_dir() and not target.is_symlink() and any(target.iterdir()):
+            raise SnapshotError(
+                f"Cannot replace protected non-empty directory: {target}. "
+                "Move it aside and retry with --continue-recover."
+            )
+    return sorted(new)
 
 
 def restore_ignored_outputs_snapshot(
@@ -369,6 +371,9 @@ def restore_ignored_outputs_snapshot(
     snapshot_id: str,
     rejected_label: Optional[str] = None,
     extra_skip_patterns: Iterable[str] = (),
+    *,
+    ignored_before_reset: Iterable[str] = (),
+    protected_untracked: Iterable[str] = (),
 ) -> list[str]:
     """Verify everything before replacing any output. Failures leave the backup intact."""
     work_dir = Path(work_dir).resolve()
@@ -379,14 +384,24 @@ def restore_ignored_outputs_snapshot(
     try:
         if any(_skipped(rel, patterns) for rel in files):
             raise SnapshotError(f"Snapshot exclusions changed for {snap}")
-        current = list_ignored_outputs(work_dir, patterns)
-        new_files = _archive_paths(work_dir, current, files, patterns)
+        current = set(list_ignored_outputs(work_dir, patterns))
+        if ignored_before_reset:
+            # A reverted ignore rule can expose a rejected output. Never move
+            # paths now tracked by the parent or present before the attempt.
+            exposed = public_untracked_paths(work_dir).intersection(ignored_before_reset)
+            for rel in exposed:
+                if not _skipped(rel, patterns):
+                    path = _output_path(work_dir, rel)
+                    if path.is_file() or path.is_symlink():
+                        current.add(rel)
+        current.difference_update(protected_untracked)
+        new_files = _archive_paths(work_dir, current, files)
         private = _restoration_root(work_dir)
         private.mkdir(parents=True, exist_ok=True)
         if private.stat().st_dev != work_dir.stat().st_dev:
             raise SnapshotError("Restoration requires staging on the workspace filesystem.")
-        cleanup_abandoned_restores(work_dir)
-        with tempfile.TemporaryDirectory(dir=private, prefix=".restore-") as tmp:
+        _cleanup_staging(private, RESTORE_PREFIX, work_dir)
+        with tempfile.TemporaryDirectory(dir=private, prefix=RESTORE_PREFIX) as tmp:
             (Path(tmp) / ".owner").write_text(str(work_dir), encoding="utf-8")
             staging = Path(tmp) / FILES_DIRNAME
             for rel, info in files.items():
@@ -403,6 +418,8 @@ def restore_ignored_outputs_snapshot(
             for rel in files:
                 target = _output_path(work_dir, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.is_symlink() and target.is_dir():
+                    target.rmdir()  # Never recursively remove a blocking directory.
                 os.replace(staging / rel, target)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise SnapshotError(

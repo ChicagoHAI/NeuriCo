@@ -17,7 +17,14 @@ import tempfile
 import uuid
 
 from core.scorer import load_scoring_results
-from core.scoring_seal import seal_scoring_files, unseal_scoring_files
+from core.scoring_seal import (
+    SEALED_MANIFEST_NAME,
+    SEALED_PATHS,
+    seal_scoring_files,
+    sealed_dir_for,
+    unseal_scoring_files,
+    verify_sealed_scoring_manifest,
+)
 from core.dsi_slurm_artifacts import DSI_SLURM_ARTIFACTS_DIR, move_dsi_slurm_artifacts
 from core.autoresearch_common import (
     attempt_id_for,
@@ -27,11 +34,13 @@ from core.autoresearch_common import (
     invoke_proposal_generator,
     revert_whiteboard_attempt,
 )
-from core.hitl_util import atomic_write_json, utc_now
+from core.hitl_util import atomic_write_bytes, atomic_write_json, utc_now
 from core.hitl_paths import HITL_RELATIVE_ROOT
 from core.research_environment import WORKSPACE_MODE_STATE_RELATIVE_PATH
 from core.ignored_outputs import (
-    cleanup_abandoned_restores,
+    cleanup_abandoned_staging,
+    list_ignored_outputs,
+    public_untracked_paths,
     ensure_ignored_outputs_snapshot,
     new_snapshot_id,
     restore_ignored_outputs_snapshot,
@@ -245,7 +254,14 @@ def write_autoresearch_state(
         "completed_attempt": completed_attempt,
         "updated_at": utc_now(),
     }
-    atomic_write_json(state_path, state)
+    if completed_attempt and re.fullmatch(r"[0-9a-f]{32}", completed_attempt):
+        # Identify even a zero-byte temporary file after a hard stop.
+        atomic_write_bytes(
+            state_path, (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode(),
+            temporary_id=uuid.UUID(completed_attempt),
+        )
+    else:
+        atomic_write_json(state_path, state)
 
 
 ProposalGeneratorHook = Callable[
@@ -1476,6 +1492,91 @@ def continue_from_current_best(
     }
 
 
+def _recover_sealed_evaluator(work_dir: Path) -> None:
+    """A hard stop can bypass the worker's finally block."""
+    sealed = sealed_dir_for(work_dir)
+    if sealed.is_symlink() or sealed.parent.is_symlink():
+        raise ValueError(f"Unsafe sealed evaluator location: {sealed}")
+    if not sealed.exists():
+        return
+    manifest = sealed / SEALED_MANIFEST_NAME
+    if manifest.is_symlink():
+        raise ValueError(f"Unsafe sealed evaluator manifest: {manifest}")
+    verify_sealed_scoring_manifest(sealed)
+    entries = json.loads(manifest.read_bytes())["entries"]
+    # unseal_scoring_files normally overwrites worker replacements. During
+    # recovery preserve both sides of a conflict for manual resolution.
+    for rel in SEALED_PATHS:
+        source, target = sealed / rel, work_dir / rel
+        if source.is_symlink() or source.parent.is_symlink() or target.parent.is_symlink():
+            raise ValueError(f"Unsafe evaluator path: {rel}")
+        if source.exists() and rel.rstrip("/") not in entries:
+            raise ValueError(f"Unverified evaluator file: {source}")
+        if source.exists() and (target.exists() or target.is_symlink()):
+            raise ValueError(f"Conflicting evaluator files: {source} and {target}")
+    unseal_scoring_files(work_dir, sealed)
+    if sealed.exists():
+        raise ValueError(f"Could not fully restore the sealed evaluator from {sealed}")
+
+
+def _cleanup_interrupted_state_write(work_dir: Path, transaction: str) -> None:
+    """Only reclaim an unpublished state write for this exact attempt."""
+    state = autoresearch_state_path(work_dir)
+    if state.parent.is_symlink():
+        raise ValueError(f"Unsafe state directory: {state.parent}")
+    pattern = rf"\.{re.escape(state.name)}\.[1-9][0-9]*\.[0-9a-f]{{32}}\.tmp"
+    for path in state.parent.glob(f".{state.name}.*.tmp"):
+        if not re.fullmatch(pattern, path.name) or path.is_symlink() or not path.is_file():
+            continue
+        if path.name.endswith(f".{transaction}.tmp"):
+            path.unlink()
+            continue
+        # Older writers used random names. Require a matching complete payload.
+        try:
+            payload = json.loads(path.read_bytes())
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("completed_attempt") == transaction:
+            path.unlink()
+
+
+def _record_ignored_before_reset(work_dir: Path, marker: dict) -> None:
+    """Keep the candidate's ignored paths across Git reset and interrupted retries."""
+    if "protected_untracked" not in marker or "ignored_before_reset" in marker:
+        return  # Older markers lack a baseline, or reset may already have run.
+    marker["ignored_before_reset"] = list_ignored_outputs(work_dir, CHECKPOINT_EXCLUDE_PATTERNS)
+    atomic_write_json(current_attempt_marker_path(work_dir), marker)
+
+
+def _restore_attempt_outputs(work_dir: Path, snapshot: str, label: str, marker: dict) -> None:
+    restore_ignored_outputs_snapshot(
+        work_dir, snapshot, rejected_label=label,
+        extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+        ignored_before_reset=marker.get("ignored_before_reset", ()),
+        protected_untracked=marker.get("protected_untracked", ()),
+    )
+
+
+def _finish_acceptance(attempt_dir: Path, transaction: str, committed: bool) -> None:
+    """Reconcile pending history with the durable state before removing the marker."""
+    path = attempt_dir / "decision.json"
+    if not path.is_file():
+        return
+    try:
+        decision = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        if committed:
+            raise
+        return  # Interrupted while writing the initial, uncommitted decision.
+    if not isinstance(decision, dict) or decision.get("pending_acceptance") != transaction:
+        return
+    del decision["pending_acceptance"]
+    decision["accepted"] = committed
+    if not committed:
+        decision["reason"] = "Interrupted before acceptance was saved"
+    atomic_write_json(path, decision)
+
+
 def validate_continue_autoresearch_workspace(
     work_dir: Path, auto_restore: bool = False, *, acknowledge_legacy_outputs: bool = False
 ) -> str:
@@ -1527,19 +1628,29 @@ def validate_continue_autoresearch_workspace(
 
     interrupted = read_current_attempt_details(work_dir)
     if auto_restore:
-        cleanup_abandoned_restores(work_dir)
+        cleanup_abandoned_staging(work_dir)
+        if interrupted:
+            _recover_sealed_evaluator(work_dir)
+            if interrupted.get("transaction"):
+                _cleanup_interrupted_state_write(work_dir, interrupted["transaction"])
     if interrupted and not auto_restore:
         raise ValueError(
             f"AutoResearch attempt {interrupted['attempt_id']} was interrupted. "
             "Use --continue-recover before starting another attempt."
         )
 
+    transaction = interrupted.get("transaction")
+    rollback = None
+    if transaction and transaction != state.get("completed_attempt"):
+        rollback = interrupted["rollback_snapshot"]
+        if rollback.partition(".")[0] != current_best_sha:
+            raise ValueError("Recovery snapshot does not match the saved best checkpoint.")
+        _record_ignored_before_reset(work_dir, interrupted)
+
     status_lines = _disallowed_dirty()
     if auto_restore and (
         status_lines
         or checkpoints.current_sha() != current_best_sha
-        # e.g. the scorer was interrupted while scoring files were sealed away;
-        # the saved best commit still tracks them.
         or _missing_required()
     ):
         # An interrupted attempt can leave the working tree dirty or HEAD ahead
@@ -1551,6 +1662,11 @@ def validate_continue_autoresearch_workspace(
             f"current best checkpoint {current_best_sha[:12]} before continuing."
         )
         checkpoints.restore_checkpoint(current_best_sha)
+    if rollback:
+        # Reset can turn ignored candidate outputs into ordinary untracked
+        # files. Archive those before checking for unrelated dirty paths.
+        _restore_attempt_outputs(work_dir, rollback, "interrupted", interrupted)
+    if auto_restore:
         status_lines = _disallowed_dirty()
 
     if status_lines:
@@ -1574,15 +1690,10 @@ def validate_continue_autoresearch_workspace(
         )
     # The state write is the commit point. An already committed attempt can
     # leave a marker behind if the process stopped just before unlinking it.
-    if interrupted and interrupted.get("transaction") is not None:
-        if interrupted["transaction"] != state.get("completed_attempt"):
-            rollback = interrupted["rollback_snapshot"]
-            if rollback.partition(".")[0] != current_best_sha:
-                raise ValueError("Recovery snapshot does not match the saved best checkpoint.")
-            restore_ignored_outputs_snapshot(
-                work_dir, rollback, rejected_label="interrupted",
-                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
-            )
+    if transaction:
+        attempt_id = interrupted["attempt_id"]
+        if state.get("history_root") and re.fullmatch(r"[0-9a-f]{40,64}/attempt_[0-9]+", attempt_id):
+            _finish_acceptance(Path(state["history_root"]) / attempt_id, transaction, rollback is None)
     elif interrupted:
         # Earlier PR builds saved a SHA-only snapshot with a text marker.
         if (snapshot_root(work_dir) / current_best_sha).exists():
@@ -1776,6 +1887,9 @@ class AutoResearchController:
                 # (e.g. a quota error or Slurm wall clock) cannot make
                 # --continue-recover roll back to a pre-accept checkpoint.
                 self.on_iteration_complete(iteration, current_best_sha)
+                marker = read_current_attempt_details(self.work_dir)
+                if result.accepted and marker.get("transaction"):
+                    _finish_acceptance(result.attempt_dir, marker["transaction"], True)
                 self._saved_snapshot = self._parent_snapshot
                 clear_current_attempt_marker(self.work_dir)
         return AutoResearchRunResult(
@@ -1812,11 +1926,13 @@ class AutoResearchController:
             self.work_dir, parent_snapshot, CHECKPOINT_EXCLUDE_PATTERNS,
             keep_ids=(self._saved_snapshot,),
         )
-        atomic_write_json(current_attempt_marker_path(self.work_dir), {
+        marker = {
             "attempt_id": attempt_marker,
             "transaction": uuid.uuid4().hex,
             "rollback_snapshot": self._saved_snapshot,
-        })
+            "protected_untracked": sorted(public_untracked_paths(self.work_dir)),
+        }
+        atomic_write_json(current_attempt_marker_path(self.work_dir), marker)
 
         proposal = ""
         comment_result: Dict[str, Any] = {}
@@ -1903,13 +2019,9 @@ class AutoResearchController:
                     results_path=results_path,
                     decision=decision,
                 )
+            _record_ignored_before_reset(self.work_dir, marker)
             self.checkpoints.restore_checkpoint(parent_sha)
-            restore_ignored_outputs_snapshot(
-                self.work_dir,
-                parent_snapshot,
-                rejected_label=attempt_dir.name,
-                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
-            )
+            _restore_attempt_outputs(self.work_dir, parent_snapshot, attempt_dir.name, marker)
             self._revert_whiteboard_for(attempt_marker)
             if self.on_iteration_complete is None:
                 clear_current_attempt_marker(self.work_dir)
@@ -1957,13 +2069,15 @@ class AutoResearchController:
             "parent_sha": parent_sha,
             "child_node_id": child_sha,
             "child_sha": child_sha,
-            "accepted": accepted,
+            "accepted": False,
             "reason": reason,
             "parent_score_summary": parent_summary.as_dict(),
             "child_score_summary": candidate_summary.as_dict(),
             "comment_result": comment_result,
             "scorer_result": scorer_result,
         }
+        if accepted:
+            decision["pending_acceptance"] = marker["transaction"]
         if child_sha:
             self.history.complete_attempt(
                 attempt_dir=attempt_dir,
@@ -1980,13 +2094,9 @@ class AutoResearchController:
                 decision=decision,
             )
         if not accepted:
+            _record_ignored_before_reset(self.work_dir, marker)
             self.checkpoints.restore_checkpoint(parent_sha)
-            restore_ignored_outputs_snapshot(
-                self.work_dir,
-                parent_snapshot,
-                rejected_label=attempt_dir.name,
-                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
-            )
+            _restore_attempt_outputs(self.work_dir, parent_snapshot, attempt_dir.name, marker)
             self._revert_whiteboard_for(attempt_marker)
         else:
             # Publish the accepted generation before committing the decision.
@@ -1998,6 +2108,8 @@ class AutoResearchController:
                 keep_ids=(self._saved_snapshot, parent_snapshot),
             )
             self._parent_snapshot = accepted_snapshot
+            if self.on_iteration_complete is None:
+                _finish_acceptance(attempt_dir, marker["transaction"], True)
         if self.on_iteration_complete is None:
             clear_current_attempt_marker(self.work_dir)
         return AutoResearchIterationResult(
