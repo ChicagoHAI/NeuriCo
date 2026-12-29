@@ -733,13 +733,16 @@ class GitHubManager:
             print(f"⚠️  Failed to create pull request: {e}")
             return None
 
-    def get_workspace_path(self, idea_id: str, repo_name: Optional[str] = None) -> Optional[Path]:
+    def get_workspace_path(
+        self, idea_id: str, repo_name: Optional[str] = None, *, allow_idea_id_fallback: bool = True
+    ) -> Optional[Path]:
         """
         Get workspace path for an idea if it exists.
 
         Args:
             idea_id: Idea identifier
             repo_name: Repository name (if known from metadata)
+            allow_idea_id_fallback: Try the idea ID if the named workspace is missing.
 
         Returns:
             Path to workspace if it exists, None otherwise
@@ -749,6 +752,8 @@ class GitHubManager:
             workspace_path = self.workspace_dir / repo_name
             if workspace_path.exists() and (workspace_path / ".git").exists():
                 return workspace_path
+            if not allow_idea_id_fallback:
+                return None
 
         # Fall back to old sanitized idea_id method (backward compatibility)
         repo_name_fallback = self._sanitize_repo_name(idea_id)

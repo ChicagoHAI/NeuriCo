@@ -231,6 +231,20 @@ def test_stage_copies_and_rewrites_paths(tmp_path):
     assert "code/local/" not in gitignore
 
 
+def test_recovery_preserves_scored_function_and_ignores_staged_dataset(tmp_path):
+    work_dir, idea_spec, _data, _fn = _staged_fixture(tmp_path)
+    scored = work_dir / "code/local/protocol_eval.py"
+    scored.parent.mkdir(parents=True)
+    scored.write_text("accepted function")
+    stage_local_resources(
+        work_dir, idea_spec, recovered_checkpoint=True, write_workspace_contract=False,
+    )
+    assert scored.read_text() == "accepted function"
+    assert (work_dir / "datasets/local/toy_dataset/train.csv").is_file()
+    assert "datasets/local/" in (work_dir / ".gitignore").read_text().splitlines()
+    assert not (work_dir / ".neurico/idea.yaml").exists()
+
+
 def test_staged_datasets_define_immutable_guard_roots(tmp_path):
     work_dir, idea_spec, _data, _fn = _staged_fixture(tmp_path)
     stage_local_resources(work_dir, idea_spec)

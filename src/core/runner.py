@@ -142,6 +142,17 @@ def _record_github_repository(
     metadata["github_repo_private"] = _github_repository_private(repo_info)
 
 
+def _legacy_attempt_blocks_publication(work_dir: Path) -> bool:
+    from core.autoresearch import UnfinishedAttemptError, require_no_unfinished_attempt
+
+    try:
+        require_no_unfinished_attempt(work_dir)
+    except UnfinishedAttemptError as exc:
+        print(f"Skipping publication. {exc}")
+        return True
+    return False
+
+
 def _enter_workspace_run_context(stack, work_dir, *, owner, install_control=True):
     """Keep the existing lease and stop control alive through runner cleanup."""
     from core.hitl_lock import hitl_workspace_run_lease
@@ -506,6 +517,7 @@ class ResearchRunner:
         workspace_mode: Optional[str] = None,
         _hitl_host_scope: Optional[ExitStack] = None,
         scorer_resources: Optional[Dict[str, Any]] = None,
+        acknowledge_legacy_outputs: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute research for a given idea.
@@ -670,6 +682,8 @@ class ResearchRunner:
                 )
         if hitl and not multi_agent:
             raise ValueError("Managed research requires the multi-agent pipeline.")
+        if acknowledge_legacy_outputs and not continue_recover:
+            raise ValueError("--acknowledge-legacy-outputs requires --continue-recover.")
         if continue_recover and not continue_autoresearch:
             raise ValueError(
                 "--continue-recover only applies with --continue-autoresearch."
@@ -757,6 +771,40 @@ class ResearchRunner:
 
         # Update status
         self.idea_manager.update_status(idea_id, "in_progress")
+
+        def check_workspace_before_setup(workspace: Optional[Path]) -> Optional[Dict[str, Any]]:
+            """Resolve legacy interruptions before a pull or any workspace writes."""
+            if hitl:
+                return None
+            from core.autoresearch import (
+                legacy_history_root, recover_autoresearch_workspace, require_no_unfinished_attempt,
+            )
+
+            if not continue_autoresearch:
+                if workspace is not None:
+                    require_no_unfinished_attempt(workspace)
+                return None
+            try:
+                if workspace is None or not (workspace / ".git").exists():
+                    raise ValueError(
+                        "AutoResearch continuation requires an existing workspace with Git history. "
+                        "Restore the original workspace before retrying."
+                    )
+                legacy_history_root(workspace, autoresearch_history_dir, continuing=True)
+                if continue_recover:
+                    recover_autoresearch_workspace(
+                        idea, workspace, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
+                    )
+                else:
+                    require_no_unfinished_attempt(workspace)
+            except Exception as exc:
+                # No setup, agent, or publication should run on a failed recovery.
+                print(f"\n❌ Continue AutoResearch error: {exc}")
+                return {
+                    "success": False, "work_dir": workspace, "github_url": None,
+                    "autoresearch": None, "error": str(exc),
+                }
+            return None
 
         # Setup working directory. HITL launchers select the authoritative local
         # workspace before the run; GitHub is only an optional publication target.
@@ -857,18 +905,27 @@ class ResearchRunner:
             # Check if workspace already exists from submission
             # Try to get repo_name from metadata (new method with short names)
             repo_name = idea_spec.get("metadata", {}).get("github_repo_name")
-            existing_workspace = self.github_manager.get_workspace_path(idea_id, repo_name)
+            # Recovery can reset tracked files. A recorded repository name must
+            # never redirect continuation to an older idea-ID workspace.
+            existing_workspace = self.github_manager.get_workspace_path(
+                idea_id, repo_name, allow_idea_id_fallback=not continue_autoresearch,
+            )
+
+            failure = check_workspace_before_setup(existing_workspace)
+            if failure is not None:
+                return failure
 
             if existing_workspace:
                 print(f"\n✅ Using existing workspace from submission")
                 print(f"   Local: {existing_workspace}")
 
-                # Pull latest changes (in case user added resources)
-                try:
-                    self.github_manager.pull_latest(existing_workspace)
-                except Exception as e:
-                    print(f"   ⚠️  Could not pull latest changes: {e}")
-                    print(f"   Continuing with local version...")
+                # A pull can overwrite ignored weights before continuation backs them up.
+                if not continue_autoresearch:
+                    try:
+                        self.github_manager.pull_latest(existing_workspace)
+                    except Exception as e:
+                        print(f"   ⚠️  Could not pull latest changes: {e}")
+                        print(f"   Continuing with local version...")
 
                 work_dir = existing_workspace
                 is_resuming = (work_dir / ".neurico" / "pipeline_state.json").exists()
@@ -892,6 +949,8 @@ class ResearchRunner:
                 print(f"\n⚠️  No existing workspace found. Creating new GitHub repository...")
                 print(f"   (Tip: Use submit.py to create workspace before running)\n")
 
+                from core.autoresearch import UnfinishedAttemptError, require_no_unfinished_attempt
+
                 try:
                     domain = idea_spec.get("domain", "research")
                     repo_info = self.github_manager.create_research_repo(
@@ -908,6 +967,8 @@ class ResearchRunner:
 
                     github_url = repo_info["repo_url"]
                     github_repo = repo_info["repo_object"]
+                    # Cloning replaces any existing destination.
+                    require_no_unfinished_attempt(repo_info["local_path"])
 
                     # Store repo_name in idea metadata
                     idea["idea"]["metadata"] = idea["idea"].get("metadata", {})
@@ -945,6 +1006,8 @@ class ResearchRunner:
                     print(f"   URL: {github_url}")
                     print(f"   Local: {work_dir}\n")
 
+                except UnfinishedAttemptError:
+                    raise
                 except Exception as e:
                     print(f"\n⚠️  GitHub setup failed: {e}")
                     print("   Falling back to local execution\n")
@@ -954,12 +1017,18 @@ class ResearchRunner:
         if hitl_work_dir is None and not self.use_github:
             existing_workspace = idea.get("idea", {}).get("metadata", {}).get("local_workspace")
 
-            if not force_fresh and existing_workspace and Path(existing_workspace).exists():
-                work_dir = Path(existing_workspace)
+            reuse_workspace = bool(existing_workspace) and (
+                continue_autoresearch or (not force_fresh and Path(existing_workspace).exists())
+            )
+            work_dir = Path(existing_workspace) if reuse_workspace else self.runs_dir / idea_id
+            failure = check_workspace_before_setup(work_dir)
+            if failure is not None:
+                return failure
+
+            if reuse_workspace:
                 is_resuming = (work_dir / ".neurico" / "pipeline_state.json").exists()
                 print(f"\n✅ Using existing workspace: {work_dir}\n")
             else:
-                work_dir = self.runs_dir / idea_id
                 work_dir.mkdir(parents=True, exist_ok=True)
                 is_resuming = False
 
@@ -977,6 +1046,11 @@ class ResearchRunner:
                     )
 
                 print(f"📁 Working directory: {work_dir}\n")
+
+        if not hitl and (autoresearch or bootstrap_autoresearch_baseline):
+            from core.autoresearch import legacy_history_root
+
+            legacy_history_root(work_dir, autoresearch_history_dir, continuing=False)
 
         active_workspace_mode = configure_workspace_mode(work_dir, workspace_mode)
         print(f"   Workspace mode: {active_workspace_mode.value}")
@@ -1061,7 +1135,9 @@ class ResearchRunner:
                 # Only create notebooks/ when using scribe
                 if use_scribe:
                     (work_dir / "notebooks").mkdir(parents=True, exist_ok=True)
-                self._copy_workspace_resources(work_dir, compute_backend=compute_backend)
+                self._copy_workspace_resources(
+                    work_dir, compute_backend=compute_backend, update_gitignore=not continue_recover,
+                )
 
             # Stage user-declared local resources (datasets, functions) into the
             # workspace and rewrite their paths workspace-relative, so no agent
@@ -1081,6 +1157,11 @@ class ResearchRunner:
                     idea,
                     preserve_existing=True,
                     write_workspace_contract=not (hitl and not hitl_research),
+                )
+            elif continue_recover:
+                # Use the recovered inputs without changing the scored checkpoint.
+                stage_local_resources(
+                    work_dir, idea, write_workspace_contract=False, recovered_checkpoint=True,
                 )
             else:
                 # Keep post-run publication metadata out of the scored idea.yaml
@@ -1240,7 +1321,6 @@ class ResearchRunner:
                         autoresearch_history_dir=autoresearch_history_dir,
                         proposer_timeout=proposer_timeout,
                         comment_timeout=timeout,
-                        continue_recover=continue_recover,
                     )
                 success = pipeline_result.get("success", False)
 
@@ -1261,6 +1341,7 @@ class ResearchRunner:
                 print(f"\n❌ Continue AutoResearch error: {e}")
                 success = False
             finally:
+                # Legacy validation can fail after recovery cleared the attempt marker.
                 github_publication = self._finalize_research(
                     idea_id,
                     work_dir,
@@ -1270,13 +1351,12 @@ class ResearchRunner:
                     success,
                     push_existing=hitl_work_dir is not None,
                     autoresearch=True,
-                    publish_github=not hitl_stop_requested,
+                    publish_github=not hitl_stop_requested and (bool(hitl) or success),
                 )
 
             result = self._research_result(work_dir, github_url, success)
             result["autoresearch"] = pipeline_result.get("autoresearch")
-            if hitl:
-                result["github_publication"] = github_publication
+            result["github_publication"] = github_publication
             return result
 
         if bootstrap_autoresearch_baseline or hitl_bootstrap_autoresearch_baseline:
@@ -1335,7 +1415,7 @@ class ResearchRunner:
 
             result = self._research_result(work_dir, github_url, success)
             result["bootstrap_autoresearch_baseline"] = baseline_result
-            if hitl:
+            if hitl or github_publication is not None:
                 result["github_publication"] = github_publication
             return result
 
@@ -1540,6 +1620,7 @@ class ResearchRunner:
                     success,
                     push_existing=hitl_work_dir is not None,
                     autoresearch=autoresearch,
+                    check_legacy_attempt=not hitl or autoresearch,
                     publish_github=not hitl_stop_requested,
                     publish_hf=not pause_after_resources or review.get("approved") is True,
                 )
@@ -1547,7 +1628,7 @@ class ResearchRunner:
             # Return result info
             result = self._research_result(work_dir, github_url, success)
             result["pipeline_result"] = pipeline_result
-            if hitl:
+            if hitl or (autoresearch and github_publication is not None):
                 result["github_publication"] = github_publication
             if "autoresearch_initial_node" in pipeline_result:
                 result["autoresearch_initial_node"] = pipeline_result["autoresearch_initial_node"]
@@ -1686,10 +1767,12 @@ class ResearchRunner:
             raise
 
         finally:
-            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+            publish = not _legacy_attempt_blocks_publication(work_dir)
+            if publish:
+                self._publish_hf_dataset(idea_id, work_dir, github_url, title)
 
             # Commit and push to GitHub if enabled
-            if self.use_github and self.github_manager:
+            if publish and self.use_github and self.github_manager:
                 try:
                     print()
                     print("📤 Pushing results to GitHub...")
@@ -1769,6 +1852,7 @@ https://github.com/ChicagoHAI/neurico
             Dictionary with work_dir, github_url, and success status
         """
         from agents.comment_handler import run_comment_handler, resolve_workspace
+        from core.autoresearch import require_no_unfinished_attempt
 
         print()
         print("=" * 80)
@@ -1816,6 +1900,7 @@ https://github.com/ChicagoHAI/neurico
                 "and the workspace exists or can be cloned."
             )
 
+        require_no_unfinished_attempt(work_dir)
         active_workspace_mode = configure_workspace_mode(work_dir, workspace_mode)
         print(f"   Work dir: {work_dir}")
         print(f"   Workspace mode: {active_workspace_mode.value}")
@@ -1849,7 +1934,10 @@ https://github.com/ChicagoHAI/neurico
         )
 
         # Commit changes to GitHub if enabled
-        if self.use_github and self.github_manager and result["success"]:
+        if (
+            self.use_github and self.github_manager and result["success"]
+            and not _legacy_attempt_blocks_publication(work_dir)
+        ):
             try:
                 print()
                 print("Pushing changes to GitHub...")
@@ -1963,7 +2051,9 @@ https://github.com/ChicagoHAI/neurico
         if scrubbed:
             print(f"   Removed stored credentials from Git remote(s): {', '.join(scrubbed)}")
 
-    def _copy_workspace_resources(self, work_dir: Path, compute_backend: str = "local"):
+    def _copy_workspace_resources(
+        self, work_dir: Path, compute_backend: str = "local", *, update_gitignore: bool = True
+    ):
         """
         Copy helper scripts and resources to workspace.
 
@@ -2025,7 +2115,8 @@ https://github.com/ChicagoHAI/neurico
                     )
 
         # Add/merge .gitignore for research workspace
-        self._setup_workspace_gitignore(work_dir)
+        if update_gitignore:
+            self._setup_workspace_gitignore(work_dir)
 
     def _setup_workspace_gitignore(self, work_dir: Path):
         """
@@ -2108,6 +2199,7 @@ https://github.com/ChicagoHAI/neurico
         *,
         publish_hf: bool = True,
         autoresearch: bool = False,
+        check_legacy_attempt: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Finalize research execution: commit to GitHub and update status.
@@ -2124,6 +2216,7 @@ https://github.com/ChicagoHAI/neurico
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
             publish_hf: Skip the dataset upload when a required review lacks approval.
+            check_legacy_attempt: Keep managed ordinary research on its own recovery path.
             autoresearch: Preserve the scored checkpoint during publication
                 and keep dataset links out of the workspace README.
         """
@@ -2131,6 +2224,9 @@ https://github.com/ChicagoHAI/neurico
 
         cleanup(work_dir)
         publication: Optional[Dict[str, Any]] = None
+
+        if publish_github and check_legacy_attempt and _legacy_attempt_blocks_publication(work_dir):
+            publish_github = False
 
         # Ordinary runs include the dataset link in their final GitHub commit.
         self.hf_dataset_upload = None
@@ -2520,6 +2616,12 @@ def main():
              "best checkpoint and continue, instead of refusing.",
     )
     parser.add_argument(
+        "--acknowledge-legacy-outputs",
+        action="store_true",
+        help="With --continue-recover, confirm you verified or regenerated the ignored "
+             "outputs of an interrupted legacy attempt that predates backups.",
+    )
+    parser.add_argument(
         "--autoresearch-iterations",
         type=int,
         default=1,
@@ -2726,6 +2828,7 @@ def main():
             autoresearch_history_dir=args.autoresearch_history_dir,
             continue_autoresearch=args.continue_autoresearch,
             continue_recover=args.continue_recover,
+            acknowledge_legacy_outputs=args.acknowledge_legacy_outputs,
             bootstrap_autoresearch_baseline=args.bootstrap_autoresearch_baseline,
             hitl_bootstrap_autoresearch_baseline=args.hitl_bootstrap_autoresearch_baseline,
             proposer_timeout=args.proposer_timeout,
@@ -2747,7 +2850,8 @@ def main():
             print("SUCCESS! Research execution completed.")
         else:
             print("Research execution did not complete successfully.")
-        print(f"Location: {result['work_dir']}")
+        if result.get("work_dir") is not None:
+            print(f"Location: {result['work_dir']}")
         if result.get("github_url"):
             print(f"GitHub: {result['github_url']}")
         hf_upload = result.get("hf_dataset") or {}
@@ -2763,6 +2867,8 @@ def main():
                 "files uploaded)"
             )
         print("=" * 80)
+        if args.continue_autoresearch and not result.get("success"):
+            sys.exit(1)
 
     except HitlRunStopRequested as stop:
         print(f"\nResearch stopped: {stop}")

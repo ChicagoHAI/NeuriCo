@@ -91,8 +91,11 @@ def test_publish_continue_republish(tmp_path, recover):
     runner.github_manager = _manager()
     checkpoints = CheckpointManager(work)
     (work / "scoring").mkdir()
-    for name in ("results.json", "interface.md", "eval.py"):
+    for name in ("targets.json", "interface.md", "eval.py"):
         (work / "scoring" / name).write_text("{}")
+    (work / "scoring/results.json").write_text(
+        '{"properties":{"acc":{"direction":"max","target":1,"value":0.8,"satisfied":false}}}'
+    )
     state = work / ".neurico" / "autoresearch_state.json"
     state.parent.mkdir()
     paper = work / "paper" / "main.tex"
@@ -215,3 +218,154 @@ def test_ordinary_paper_uses_normal_commit(tmp_path):
     assert _manager().commit_and_push(work, "publish")
     assert repo.head.commit.hexsha == remote.commit("main").hexsha
     assert not repo.is_dirty(untracked_files=True)
+
+
+@pytest.mark.parametrize("clean_logs", [False, True])
+@pytest.mark.parametrize("autoresearch", [False, True])
+def test_legacy_pending_attempt_blocks_publication_until_recovery(
+    tmp_path, capsys, clean_logs, autoresearch
+):
+    import shutil
+    from core.whiteboard import ATTEMPT_STATE_PATH
+    from core.runner import ResearchRunner
+    from core.whiteboard import clear_current_attempt_marker, write_current_attempt_marker
+
+    repo, work, remote = _workspace(tmp_path)
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.use_github = True
+    runner.github_manager = _manager()
+    runner._publish_hf_dataset = Mock(return_value=None)
+    checkpoints = CheckpointManager(work)
+    parent = remote.commit("main").hexsha
+    if clean_logs:
+        marker = work / ATTEMPT_STATE_PATH
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(json.dumps({
+            "attempt_id": f"{parent}/attempt_1", "transaction": "a" * 32,
+            "rollback_snapshot": parent,
+        }))
+        (work / "logs").mkdir(exist_ok=True)
+        shutil.rmtree(work / "logs")
+    else:
+        write_current_attempt_marker(work, "attempt_1")
+    (work / "train.py").write_text("candidate")
+    checkpoints.create_checkpoint("unfinished candidate")
+    (work / "rejected.weights").write_text("untracked after reset")
+    runner._finalize_research("study", work, None, "Study", "test", False, autoresearch=autoresearch)
+    assert "--continue-recover" in capsys.readouterr().out
+    runner._publish_hf_dataset.assert_not_called()
+    assert remote.commit("main").hexsha == parent
+
+    checkpoints.restore_checkpoint(parent)
+    (work / "rejected.weights").unlink()
+    clear_current_attempt_marker(work)
+    (work / "train.py").write_text("accepted")
+    best = checkpoints.create_checkpoint("accepted").sha
+    runner._finalize_research("study", work, None, "Study", "test", True, autoresearch=autoresearch)
+    runner._publish_hf_dataset.assert_called_once()
+    assert remote.commit("main").hexsha == best
+
+
+@pytest.mark.parametrize("github", [False, True])
+def test_comment_mode_refuses_unfinished_workspace_before_pull_or_setup(tmp_path, monkeypatch, github):
+    from core.runner import ResearchRunner
+    from core.whiteboard import ATTEMPT_STATE_PATH
+
+    _, work, remote = _workspace(tmp_path)
+    parent = remote.commit("main").hexsha
+    checkpoints = CheckpointManager(work)
+    (work / "train.py").write_text("candidate")
+    checkpoints.create_checkpoint("pending acceptance")
+    marker = work / ATTEMPT_STATE_PATH
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text(json.dumps({
+        "attempt_id": f"{parent}/attempt_1", "transaction": "a" * 32,
+        "rollback_snapshot": parent,
+    }))
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {
+        "idea": {"metadata": {"github_repo_name": work.name}, "comments": "Edit README"}
+    }
+    runner.runs_dir = tmp_path
+    runner.project_root = tmp_path
+    runner.use_github = github
+    runner.github_manager = _manager()
+    runner.github_manager.workspace_dir = tmp_path
+    runner.github_manager.pull_latest = Mock()
+    setup = Mock()
+    handler = Mock(return_value={"success": True})
+    monkeypatch.setattr("core.runner.configure_workspace_mode", setup)
+    monkeypatch.setattr("agents.comment_handler.run_comment_handler", handler)
+    with pytest.raises(ValueError, match="--continue-autoresearch --continue-recover"):
+        runner.run_comment_mode("study")
+    runner.github_manager.pull_latest.assert_not_called()
+    setup.assert_not_called()
+    handler.assert_not_called()
+    assert remote.commit("main").hexsha == parent
+    assert marker.is_file()
+
+
+@pytest.mark.parametrize("comment", [False, True])
+def test_unfinished_workspace_cannot_be_replaced_by_clone(tmp_path, comment):
+    from core.runner import ResearchRunner
+    from core.whiteboard import write_current_attempt_marker
+
+    work = tmp_path / "study"
+    write_current_attempt_marker(work, "attempt_1")
+    url = "https://github.com/example/study"
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {
+        "idea": {"metadata": {"github_repo_url": url}, "comments": "Edit README"}
+    }
+    runner.runs_dir = tmp_path
+    runner.use_github = True
+    runner.github_manager = Mock()
+    runner.github_manager.get_workspace_path.return_value = None
+    runner.github_manager.create_research_repo.return_value = {
+        "repo_url": url, "repo_object": Mock(), "local_path": work,
+    }
+    with pytest.raises(ValueError, match="--continue-autoresearch --continue-recover"):
+        if comment:
+            runner.run_comment_mode("study")
+        else:
+            runner.run_research("study", paper_style="test")
+    runner.github_manager.clone_repo.assert_not_called()
+    runner.github_manager.commit_and_push.assert_not_called()
+
+
+@pytest.mark.parametrize("success,pending", [(False, False), (True, True), (True, False)])
+def test_legacy_continuation_publication_requires_success_and_no_marker(
+    tmp_path, monkeypatch, success, pending
+):
+    from core.runner import ResearchRunner
+    from core.whiteboard import write_current_attempt_marker
+
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {"metadata": {}}}
+    runner.use_github = True
+    runner.github_manager = Mock()
+    Repo.init(tmp_path)
+    runner.github_manager.get_workspace_path.return_value = tmp_path
+    runner.github_manager.commit_and_push.return_value = False
+    runner._copy_workspace_resources = Mock()
+    runner._publish_hf_dataset = Mock(return_value=None)
+    runner.project_root = tmp_path
+
+    def continuation(**kwargs):
+        if pending:
+            write_current_attempt_marker(tmp_path, "attempt_1")
+        return {"success": success}
+
+    monkeypatch.setattr("core.autoresearch.continue_from_current_best", continuation)
+    runner.run_research("study", continue_autoresearch=True, paper_style="test", write_paper=False)
+    runner.github_manager.pull_latest.assert_not_called()
+    if success and not pending:
+        runner.github_manager.commit_and_push.assert_called_once()
+        runner._publish_hf_dataset.assert_called_once()
+    else:
+        runner.github_manager.commit_and_push.assert_not_called()
+        runner._publish_hf_dataset.assert_not_called()

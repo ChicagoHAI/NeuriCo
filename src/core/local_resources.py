@@ -415,7 +415,8 @@ def manager_task_copy(work_dir: Path, idea_spec: Dict[str, Any]) -> Dict[str, An
 
 def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
                           base_dir: Path = None, *, preserve_existing: bool = False,
-                          write_workspace_contract: bool = True) -> int:
+                          write_workspace_contract: bool = True,
+                          recovered_checkpoint: bool = False) -> int:
     """
     Copy declared local resources into the workspace and rewrite their paths.
 
@@ -444,6 +445,7 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
             resume; never refresh or supply missing files in that case.
         write_workspace_contract: Whether to refresh the workspace idea copy;
             false preserves the exact contract of a pending reviewed request.
+        recovered_checkpoint: Keep recovered functions and skip unrelated Git edits.
 
     Returns:
         Number of resources actually copied this pass (0 if none needed)
@@ -483,8 +485,10 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
             # recorded sha256 is computed from the bytes actually staged.
             if preserve_existing and not dst.exists():
                 raise FileNotFoundError(f"Reviewed local resource is missing: {dst}")
-            refresh_function = (not preserve_existing and kind == 'functions' and not already_staged
-                                and dst.exists() and src_available)
+            refresh_function = (
+                not preserve_existing and not recovered_checkpoint and kind == 'functions'
+                and not already_staged and dst.exists() and src_available
+            )
 
             if dst.exists() and not refresh_function:
                 # Idempotent re-stage: keep the existing staged copy. For
@@ -529,7 +533,8 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
     if processed:
         # Keep staged data out of the research repo (it may be private and
         # large); staged functions stay tracked so eval.py can rely on them.
-        _ignore_staged_datasets(work_dir)
+        if not recovered_checkpoint or resources.get("datasets"):
+            _ignore_staged_datasets(work_dir)
 
         # Keep the workspace copy of the idea in sync with rewritten paths.
         # Written even when GitHub setup did not create it: the staged idea
@@ -546,7 +551,7 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
 
 
 def staged_function_mismatches(work_dir: Path,
-                               idea: Dict[str, Any]) -> List[str]:
+                               idea: Dict[str, Any], *, repair_hint: bool = True) -> List[str]:
     """
     Check staged local functions against their expected fingerprints.
 
@@ -646,15 +651,14 @@ def staged_function_mismatches(work_dir: Path,
         # record. No reference at all means the function cannot be
         # verified — fail closed.
         source = _resolve(str(source_str)) if source_str else None
+        expected = trusted.get('sha256') or recorded_sha_by_name.get(staged.name)
         if source is not None and source.is_file():
             expected = hashlib.sha256(source.read_bytes()).hexdigest()
-            problem = f"differs from its source (restore it from {source} "
-        elif trusted.get('sha256'):
-            expected = trusted['sha256']
-            problem = "was modified after staging (restore it "
-        elif recorded_sha_by_name.get(staged.name):
-            expected = recorded_sha_by_name[staged.name]
-            problem = "was modified after staging (restore it "
+            problem = "differs from its source"
+            hint = f" (restore it from {source} before scoring)"
+        elif expected:
+            problem = "was modified after staging"
+            hint = " (restore it before scoring)"
         else:
             mismatches.append(
                 f"mandated function '{label}' cannot be verified: no "
@@ -662,9 +666,10 @@ def staged_function_mismatches(work_dir: Path,
             continue
 
         if staged_digest != expected:
+            if repair_hint:
+                problem += hint
             mismatches.append(
-                f"staged function {staged.relative_to(work_dir).as_posix()} "
-                f"{problem}before scoring)")
+                f"staged function {staged.relative_to(work_dir).as_posix()} {problem}")
 
     return mismatches
 

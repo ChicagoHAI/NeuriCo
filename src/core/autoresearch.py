@@ -14,9 +14,17 @@ import math
 import re
 import shutil
 import tempfile
+import uuid
 
 from core.scorer import load_scoring_results
-from core.scoring_seal import seal_scoring_files, unseal_scoring_files
+from core.scoring_seal import (
+    SEALED_REQUIRED_PATHS,
+    recover_sealed_evaluator,
+    seal_scoring_files,
+    sealed_dir_for,
+    unseal_scoring_files,
+    verify_sealed_scoring_manifest,
+)
 from core.dsi_slurm_artifacts import DSI_SLURM_ARTIFACTS_DIR, move_dsi_slurm_artifacts
 from core.autoresearch_common import (
     attempt_id_for,
@@ -26,15 +34,26 @@ from core.autoresearch_common import (
     invoke_proposal_generator,
     revert_whiteboard_attempt,
 )
-from core.hitl_util import atomic_write_json, utc_now
+from core.hitl_util import atomic_write_bytes, atomic_write_json, utc_now
 from core.hitl_paths import HITL_RELATIVE_ROOT
 from core.research_environment import WORKSPACE_MODE_STATE_RELATIVE_PATH
+from core.ignored_outputs import (
+    cleanup_abandoned_staging,
+    list_ignored_outputs,
+    public_untracked_paths,
+    ensure_ignored_outputs_snapshot,
+    new_snapshot_id,
+    restore_ignored_outputs_snapshot,
+    snapshot_root,
+)
 from core.workspace_skills import managed_skill_paths
 from core.whiteboard import (
+    ATTEMPT_STATE_PATH,
     Whiteboard,
     clear_current_attempt_marker,
+    current_attempt_marker_path,
+    read_current_attempt_details,
     whiteboard_path,
-    write_current_attempt_marker,
 )
 
 try:
@@ -61,7 +80,11 @@ AUTORESEARCH_LOG_PATTERNS = (
     "logs/experiment-autoresearch/",
     "logs/bootstrap_baseline/",
 )
-AUTORESEARCH_STATE_PATTERNS = (".neurico/autoresearch_state.json",)
+AUTORESEARCH_STATE_PATTERNS = (
+    ".neurico/autoresearch_state.json",
+    ATTEMPT_STATE_PATH,
+    ".neurico/.autoresearch_current_attempt.json.*.tmp",
+)
 BOOTSTRAP_BASELINE_STATE_PATTERNS = (".neurico/bootstrap_baseline_state.json",)
 # .gemini/ held the retired Gemini CLI provider's workspace files; existing
 # workspaces may still have it, so it stays excluded alongside .agents/.
@@ -216,6 +239,28 @@ def resolve_autoresearch_history_root(
     return Path(work_dir) / "logs" / "experiment-autoresearch", "default"
 
 
+def legacy_history_root(
+    work_dir: Path, requested: Optional[Path], *, continuing: bool
+) -> Path:
+    """Keep legacy history outside public checkpoints and fixed for a lineage."""
+    workspace = Path(work_dir).resolve()
+    default = workspace / "logs" / "experiment-autoresearch"
+    root = Path(requested or default).resolve()
+    if continuing:
+        saved = read_autoresearch_state(workspace).get("history_root")
+        expected = Path(saved or default).resolve()
+        if requested is not None and root != expected:
+            raise ValueError(f"Cannot change AutoResearch history during continuation. Use {expected}.")
+        if saved and not expected.is_dir():
+            raise ValueError(f"Saved AutoResearch history directory is missing: {expected}")
+        root = expected
+    if root != default and root.is_relative_to(workspace):
+        raise ValueError(
+            f"AutoResearch history must use {default} or a directory outside the workspace."
+        )
+    return root
+
+
 def write_autoresearch_state(
     *,
     work_dir: Path,
@@ -223,18 +268,30 @@ def write_autoresearch_state(
     lineage_source_sha: Optional[str],
     current_best_sha: Optional[str],
     last_iteration: int,
+    completed_attempt: Optional[str] = None,
 ) -> None:
     """Persist enough state for a later --continue-autoresearch run."""
+    if last_iteration == 0:
+        # Even a zero-iteration baseline must have a history directory to resume.
+        Path(history_root).mkdir(parents=True, exist_ok=True)
     state_path = autoresearch_state_path(work_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state = {
-        "history_root": str(Path(history_root)),
+        "history_root": str(Path(history_root).resolve()),
         "lineage_source_sha": lineage_source_sha,
         "current_best_sha": current_best_sha,
         "last_iteration": last_iteration,
+        "completed_attempt": completed_attempt,
         "updated_at": utc_now(),
     }
-    atomic_write_json(state_path, state)
+    if completed_attempt and re.fullmatch(r"[0-9a-f]{32}", completed_attempt):
+        # Identify even a zero-byte temporary file after a hard stop.
+        atomic_write_bytes(
+            state_path, (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode(),
+            temporary_id=uuid.UUID(completed_attempt),
+        )
+    else:
+        atomic_write_json(state_path, state)
 
 
 ProposalGeneratorHook = Callable[
@@ -1059,6 +1116,20 @@ class ScoringResultComparator:
         }
 
 
+class UnfinishedAttemptError(ValueError):
+    """An existing workspace must be recovered before it can be reused."""
+
+
+def require_no_unfinished_attempt(work_dir: Path) -> None:
+    """Protect an interrupted experiment before another run modifies its workspace."""
+    marker = current_attempt_marker_path(work_dir)
+    if marker.exists() or marker.is_symlink():
+        raise UnfinishedAttemptError(
+            "An unfinished AutoResearch attempt exists in this workspace. "
+            "Run --continue-autoresearch --continue-recover before starting another run."
+        )
+
+
 def construct_fresh_initial_node(
     *,
     idea: Dict[str, Any],
@@ -1080,6 +1151,8 @@ def construct_fresh_initial_node(
     """Run the fresh scored pipeline and mark its output as the initial best node."""
     from core.pipeline_orchestrator import ResearchPipelineOrchestrator
 
+    require_no_unfinished_attempt(work_dir)
+    history_root = legacy_history_root(work_dir, autoresearch_history_dir, continuing=False)
     orchestrator = ResearchPipelineOrchestrator(
         work_dir=work_dir,
         templates_dir=templates_dir,
@@ -1112,10 +1185,6 @@ def construct_fresh_initial_node(
 
     checkpoints = CheckpointManager(work_dir)
     initial = checkpoints.create_checkpoint("AutoResearch initial public scored state")
-    history_root, _history_source = resolve_autoresearch_history_root(
-        work_dir,
-        autoresearch_history_dir,
-    )
     write_autoresearch_state(
         work_dir=work_dir,
         history_root=history_root,
@@ -1181,6 +1250,7 @@ def construct_bootstrap_initial_node(
             "decision_path": None,
         }
 
+    history_root = legacy_history_root(work_dir, autoresearch_history_dir, continuing=False)
     bootstrap_history_root = work_dir / "logs" / "bootstrap_baseline"
     bootstrap_state = read_bootstrap_baseline_state(work_dir)
     saved_source_sha = bootstrap_state.get("bootstrap_source_sha")
@@ -1288,9 +1358,6 @@ def construct_bootstrap_initial_node(
             child_sha = baseline.sha
             accepted = True
             reason = "Bootstrap baseline scorer succeeded and checkpoint was created."
-            history_root, _history_source = resolve_autoresearch_history_root(
-                work_dir, autoresearch_history_dir
-            )
             write_autoresearch_state(
                 work_dir=work_dir,
                 history_root=history_root,
@@ -1359,6 +1426,28 @@ def construct_bootstrap_initial_node(
             )
 
 
+def recover_autoresearch_workspace(
+    idea: Dict[str, Any], work_dir: Path, *, acknowledge_legacy_outputs: bool = False
+) -> str:
+    """Stop stale writers before restoring the saved legacy checkpoint."""
+    from core.dsi_slurm_remote import cancel_stale_dsi_slurm_jobs
+    from core.local_resources import staged_function_mismatches
+
+    cancel_stale_dsi_slurm_jobs(idea, work_dir)
+    current_sha = validate_continue_autoresearch_workspace(
+        work_dir, auto_restore=True, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
+    )
+    # Check the accepted files before staging can add files or record new hashes.
+    issues = staged_function_mismatches(work_dir, idea, repair_hint=False)
+    if issues:
+        raise ValueError(
+            "Cannot continue with different or unverifiable evaluation functions. "
+            "Restore the original functions or start a new run to change the evaluation. "
+            + "; ".join(issues)
+        )
+    return current_sha
+
+
 def continue_from_current_best(
     *,
     idea: Dict[str, Any],
@@ -1373,6 +1462,7 @@ def continue_from_current_best(
     proposer_timeout: int,
     comment_timeout: int,
     continue_recover: bool = False,
+    acknowledge_legacy_outputs: bool = False,
 ) -> Dict[str, Any]:
     """Validate the current scored node and run Phase 2 AutoResearch search."""
     print()
@@ -1381,30 +1471,21 @@ def continue_from_current_best(
     print("=" * 80)
     print()
 
+    history_root = legacy_history_root(work_dir, autoresearch_history_dir, continuing=True)
     if continue_recover:
-        # An interrupted attempt (e.g. NeuriCo killed at a Slurm wall clock)
-        # may have left cluster jobs running that would otherwise keep writing
-        # into the workspace while the next attempt starts.
-        from core.dsi_slurm_remote import cancel_stale_dsi_slurm_jobs
-
-        cancel_stale_dsi_slurm_jobs(idea, work_dir)
-
-    current_sha = validate_continue_autoresearch_workspace(
-        work_dir, auto_restore=continue_recover
-    )
+        current_sha = recover_autoresearch_workspace(
+            idea, work_dir, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
+        )
+    else:
+        current_sha = validate_continue_autoresearch_workspace(work_dir)
     state = read_autoresearch_state(work_dir)
     lineage_source_sha = autoresearch_state_lineage_source_sha(state) or current_sha
     previous_last_iteration = autoresearch_state_last_iteration(state)
-    history_root, history_source = resolve_autoresearch_history_root(
-        work_dir,
-        autoresearch_history_dir,
-    )
 
     if iterations == 0:
         print(f"   Work dir: {work_dir}")
         print(f"   Current parent node: {current_sha}")
         print(f"   History root: {history_root}")
-        print(f"   History source: {history_source}")
         print("   Iterations: 0")
         print("   No AutoResearch attempts created.")
         print()
@@ -1426,7 +1507,6 @@ def continue_from_current_best(
     print(f"   Work dir: {work_dir}")
     print(f"   Current parent node: {current_sha}")
     print(f"   History root: {history_root}")
-    print(f"   History source: {history_source}")
     print(f"   Existing attempts for this node: {len(existing_attempts)}")
     print(f"   Next attempt: attempt_{len(existing_attempts) + 1}")
     print(f"   Iterations: {iterations}")
@@ -1450,18 +1530,11 @@ def continue_from_current_best(
             lineage_source_sha=lineage_source_sha,
             current_best_sha=best_sha,
             last_iteration=previous_last_iteration + iteration,
+            completed_attempt=read_current_attempt_details(work_dir)["transaction"],
         ),
     )
     payload = autoresearch_result_payload(autoresearch_result)
     payload["initial_sha"] = lineage_source_sha
-    write_autoresearch_state(
-        work_dir=work_dir,
-        history_root=history_root,
-        lineage_source_sha=lineage_source_sha,
-        current_best_sha=payload.get("current_best_sha"),
-        last_iteration=previous_last_iteration + len(payload.get("iterations", [])),
-    )
-
     return {
         "success": payload["success"],
         "mode": "continue_autoresearch",
@@ -1470,8 +1543,91 @@ def continue_from_current_best(
     }
 
 
+def _output_exclusions(work_dir: Path, history_root: Optional[Path]) -> tuple[str, ...]:
+    """Keep in-workspace attempt history out of ignored-output generations."""
+    if history_root is None:
+        return CHECKPOINT_EXCLUDE_PATTERNS
+    workspace = work_dir.resolve()
+    history = history_root.resolve()
+    if history == workspace:
+        # At the workspace root only the per-checkpoint history belongs to us.
+        return CHECKPOINT_EXCLUDE_PATTERNS + tuple(
+            "[0-9a-f]" * length + "/attempt_[0-9]*/*" for length in (40, 64)
+        )
+    if history.is_relative_to(workspace):
+        return (*CHECKPOINT_EXCLUDE_PATTERNS, history.relative_to(workspace).as_posix() + "/")
+    return CHECKPOINT_EXCLUDE_PATTERNS
+
+
+def _revert_attempt_tips(work_dir: Path, attempt_id: str) -> None:
+    """Keep new tips and undo clears and prunes belonging to the rolled-back attempt."""
+    wb = Whiteboard(work_dir).load()
+    if revert_whiteboard_attempt(wb, attempt_id):
+        wb.save()
+
+
+def _cleanup_interrupted_state_write(work_dir: Path, transaction: str) -> None:
+    """Only reclaim an unpublished state write for this exact attempt."""
+    state = autoresearch_state_path(work_dir)
+    if state.parent.is_symlink():
+        raise ValueError(f"Unsafe state directory: {state.parent}")
+    pattern = rf"\.{re.escape(state.name)}\.[1-9][0-9]*\.[0-9a-f]{{32}}\.tmp"
+    for path in state.parent.glob(f".{state.name}.*.tmp"):
+        if not re.fullmatch(pattern, path.name) or path.is_symlink() or not path.is_file():
+            continue
+        if path.name.endswith(f".{transaction}.tmp"):
+            path.unlink()
+            continue
+        # Older writers used random names. Require a matching complete payload.
+        try:
+            payload = json.loads(path.read_bytes())
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("completed_attempt") == transaction:
+            path.unlink()
+
+
+def _record_ignored_before_reset(work_dir: Path, marker: dict, exclusions: tuple[str, ...]) -> None:
+    """Keep the candidate's ignored paths across Git reset and interrupted retries."""
+    if "protected_untracked" not in marker or "ignored_before_reset" in marker:
+        return  # Older markers lack a baseline, or reset may already have run.
+    marker["ignored_before_reset"] = list_ignored_outputs(work_dir, exclusions)
+    atomic_write_json(current_attempt_marker_path(work_dir), marker)
+
+
+def _restore_attempt_outputs(
+    work_dir: Path, snapshot: str, label: str, marker: dict, exclusions: tuple[str, ...]
+) -> None:
+    restore_ignored_outputs_snapshot(
+        work_dir, snapshot, rejected_label=label,
+        extra_skip_patterns=exclusions,
+        ignored_before_reset=marker.get("ignored_before_reset", ()),
+        protected_untracked=marker.get("protected_untracked", ()),
+    )
+
+
+def _finish_acceptance(attempt_dir: Path, transaction: str, committed: bool) -> None:
+    """Reconcile pending history with the durable state before removing the marker."""
+    path = attempt_dir / "decision.json"
+    if not path.is_file():
+        return
+    try:
+        decision = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        if committed:
+            raise
+        return  # Interrupted while writing the initial, uncommitted decision.
+    if not isinstance(decision, dict) or decision.get("pending_acceptance") != transaction:
+        return
+    del decision["pending_acceptance"]
+    decision["accepted"] = committed
+    if not committed:
+        decision["reason"] = "Interrupted before acceptance was saved"
+    atomic_write_json(path, decision)
+
+
 def validate_continue_autoresearch_workspace(
-    work_dir: Path, auto_restore: bool = False
+    work_dir: Path, auto_restore: bool = False, *, acknowledge_legacy_outputs: bool = False
 ) -> str:
     """Validate the workspace is positioned at its saved AutoResearch current best.
 
@@ -1506,11 +1662,11 @@ def validate_continue_autoresearch_workspace(
     required_paths = [
         work_dir / "scoring" / "results.json",
         work_dir / "scoring" / "interface.md",
-        work_dir / "scoring" / "eval.py",
+        *(work_dir / name for name in SEALED_REQUIRED_PATHS),
     ]
 
     def _missing_required():
-        return [str(path.relative_to(work_dir)) for path in required_paths if not path.exists()]
+        return [str(path.relative_to(work_dir)) for path in required_paths if not path.is_file()]
 
     def _disallowed_dirty():
         return [
@@ -1519,12 +1675,39 @@ def validate_continue_autoresearch_workspace(
             if line.strip() and not _is_allowed_continue_dirty_status(line)
         ]
 
+    interrupted = read_current_attempt_details(work_dir)
+    if auto_restore:
+        cleanup_abandoned_staging(work_dir)
+        if interrupted:
+            recover_sealed_evaluator(work_dir)
+            if interrupted.get("transaction"):
+                _cleanup_interrupted_state_write(work_dir, interrupted["transaction"])
+    if interrupted and not auto_restore:
+        raise ValueError(
+            f"AutoResearch attempt {interrupted['attempt_id']} was interrupted. "
+            "Use --continue-recover before starting another attempt."
+        )
+
+    transaction = interrupted.get("transaction")
+    history_root = Path(state["history_root"]) if state.get("history_root") else None
+    # The user can override the saved history location for this run. Until
+    # the first state commit only the attempt knows its actual directory.
+    if interrupted.get("workspace_history"):
+        history_root = (work_dir / interrupted["workspace_history"]).resolve()
+        if not history_root.is_relative_to(work_dir.resolve()):
+            raise ValueError("Invalid workspace history directory in the attempt marker.")
+    rollback = None
+    if transaction and transaction != state.get("completed_attempt"):
+        rollback = interrupted["rollback_snapshot"]
+        if rollback.partition(".")[0] != current_best_sha:
+            raise ValueError("Recovery snapshot does not match the saved best checkpoint.")
+        exclusions = _output_exclusions(work_dir, history_root)
+        _record_ignored_before_reset(work_dir, interrupted, exclusions)
+
     status_lines = _disallowed_dirty()
     if auto_restore and (
         status_lines
         or checkpoints.current_sha() != current_best_sha
-        # e.g. the scorer was interrupted while scoring files were sealed away;
-        # the saved best commit still tracks them.
         or _missing_required()
     ):
         # An interrupted attempt can leave the working tree dirty or HEAD ahead
@@ -1536,14 +1719,12 @@ def validate_continue_autoresearch_workspace(
             f"current best checkpoint {current_best_sha[:12]} before continuing."
         )
         checkpoints.restore_checkpoint(current_best_sha)
+    if rollback:
+        # Reset can turn ignored candidate outputs into ordinary untracked
+        # files. Archive those before checking for unrelated dirty paths.
+        _restore_attempt_outputs(work_dir, rollback, "interrupted", interrupted, exclusions)
+    if auto_restore:
         status_lines = _disallowed_dirty()
-
-    missing = _missing_required()
-    if missing:
-        raise ValueError(
-            "Cannot continue AutoResearch because required scoring files are missing: "
-            + ", ".join(missing)
-        )
 
     if status_lines:
         raise ValueError(
@@ -1564,6 +1745,47 @@ def validate_continue_autoresearch_workspace(
             "current_best_sha. "
             f"HEAD={current_sha}; current_best_sha={current_best_sha}"
         )
+    # The state write is the commit point. An already committed attempt can
+    # leave a marker behind if the process stopped just before unlinking it.
+    if transaction:
+        attempt_id = interrupted["attempt_id"]
+        if history_root and re.fullmatch(r"[0-9a-f]{40,64}/attempt_[0-9]+", attempt_id):
+            _finish_acceptance(history_root / attempt_id, transaction, rollback is None)
+    elif interrupted:
+        # Earlier PR builds saved a SHA-only snapshot with a text marker.
+        if (snapshot_root(work_dir) / current_best_sha).exists():
+            restore_ignored_outputs_snapshot(
+                work_dir, current_best_sha, rejected_label="interrupted",
+                extra_skip_patterns=_output_exclusions(work_dir, history_root),
+            )
+        else:
+            warning = (
+                "This legacy attempt has no recorded backup. Git was restored, but "
+                "ignored outputs could not be verified. Verify or regenerate the weights "
+                "before continuing."
+            )
+            if not acknowledge_legacy_outputs:
+                raise ValueError(warning + " Then retry with --continue-recover "
+                                 "--acknowledge-legacy-outputs.")
+            print(f"Warning: {warning}")
+
+    missing = _missing_required()
+    if missing:
+        raise ValueError(
+            "Cannot continue AutoResearch because required scoring files are missing: "
+            + ", ".join(missing)
+        )
+
+    baseline = ScoringResultComparator().load_summary(
+        work_dir / "scoring" / "results.json", source="parent"
+    )
+    if not baseline.valid:
+        raise ValueError(f"Invalid AutoResearch baseline: {baseline.error}")
+
+    if interrupted:
+        if not transaction or rollback:
+            _revert_attempt_tips(work_dir, interrupted["attempt_id"])
+        clear_current_attempt_marker(work_dir)
     return current_best_sha
 
 
@@ -1694,6 +1916,8 @@ class AutoResearchController:
         on_iteration_complete: Optional[Callable[[int, str], None]] = None,
     ):
         self.on_iteration_complete = on_iteration_complete
+        self._parent_snapshot: Optional[str] = None
+        self._saved_snapshot: Optional[str] = None
         self.idea = idea
         self.idea_id = idea_id
         self.work_dir = Path(work_dir)
@@ -1710,6 +1934,9 @@ class AutoResearchController:
         """Execute ordinary AutoResearch from the current scored workspace state."""
         if iterations < 0:
             raise ValueError("iterations must be non-negative")
+        require_no_unfinished_attempt(self.work_dir)
+        # A new session may have different ignored weights at the same Git SHA.
+        self._parent_snapshot = self._saved_snapshot = None
         self._ensure_results_json("initial")
         initial = self.checkpoints.create_checkpoint("AutoResearch initial public scored state")
         current_best_sha = initial.sha
@@ -1724,6 +1951,11 @@ class AutoResearchController:
                 # (e.g. a quota error or Slurm wall clock) cannot make
                 # --continue-recover roll back to a pre-accept checkpoint.
                 self.on_iteration_complete(iteration, current_best_sha)
+                marker = read_current_attempt_details(self.work_dir)
+                if result.accepted and marker.get("transaction"):
+                    _finish_acceptance(result.attempt_dir, marker["transaction"], True)
+                self._saved_snapshot = self._parent_snapshot
+                clear_current_attempt_marker(self.work_dir)
         return AutoResearchRunResult(
             success=True,
             initial_sha=initial.sha,
@@ -1740,20 +1972,62 @@ class AutoResearchController:
         parent_summary = self.comparator.load_summary(
             self.work_dir / "scoring" / "results.json", source="parent"
         )
+        require_no_unfinished_attempt(self.work_dir)
+        if not parent_summary.valid:
+            raise ValueError(f"Invalid AutoResearch baseline: {parent_summary.error}")
+        exclusions = _output_exclusions(self.work_dir, self.history.history_root)
         attempt_history = self.history.load_attempt_summaries(parent_sha)
+        # Only consecutive attempts from this same baseline may share a backup.
+        if not self._parent_snapshot or self._parent_snapshot.partition(".")[0] != parent_sha:
+            self._parent_snapshot = new_snapshot_id(parent_sha)
+        parent_snapshot = self._parent_snapshot
+        if not self._saved_snapshot:
+            self._saved_snapshot = parent_snapshot
+        ensure_ignored_outputs_snapshot(
+            self.work_dir, parent_snapshot, exclusions,
+            keep_ids=(self._saved_snapshot,),
+        )
+        # Failed backup preparation must not appear in the next proposal's history.
+        protected_untracked = sorted(public_untracked_paths(self.work_dir))
         attempt_dir = self.history.next_attempt_dir(parent_sha)
         attempt_marker = self._attempt_id(attempt_dir)
         self._ensure_whiteboard_before(attempt_dir)
-        write_current_attempt_marker(self.work_dir, attempt_marker)
+        marker = {
+            "attempt_id": attempt_marker,
+            "transaction": uuid.uuid4().hex,
+            "rollback_snapshot": self._saved_snapshot,
+            "protected_untracked": protected_untracked,
+        }
+        history = self.history.history_root.resolve()
+        workspace = self.work_dir.resolve()
+        if history.is_relative_to(workspace):
+            marker["workspace_history"] = history.relative_to(workspace).as_posix()
+        atomic_write_json(self.work_dir / ATTEMPT_STATE_PATH, marker)
+
+        def restore_parent() -> None:
+            _record_ignored_before_reset(self.work_dir, marker, exclusions)
+            self.checkpoints.restore_checkpoint(parent_sha)
+            _restore_attempt_outputs(
+                self.work_dir, parent_snapshot, attempt_dir.name, marker, exclusions
+            )
+            self._revert_whiteboard_for(attempt_marker)
 
         proposal = ""
         comment_result: Dict[str, Any] = {}
         pre_scoring_error: Optional[str] = None
-        sealed_dir: Optional[Path] = None
-        failure_stage = "scoring seal"
+        # A failed seal is an infrastructure error. Leave the marker and backup
+        # intact for recovery, even if no active sealed directory was published.
         try:
             sealed_dir = seal_scoring_files(self.work_dir)
-            failure_stage = "proposal/comment stage"
+        except Exception as exc:
+            raise RuntimeError(
+                f"AutoResearch scoring seal failed: {exc}. Fix it and retry with --continue-recover."
+            ) from exc
+        if sealed_dir is None:
+            raise RuntimeError("No evaluator to seal. Restore it and retry with --continue-recover.")
+
+        unseal_error: Optional[Exception] = None
+        try:
             proposal_result = self._call_proposal_generator(
                 parent_sha=parent_sha,
                 attempt_dir=attempt_dir,
@@ -1763,13 +2037,28 @@ class AutoResearchController:
             self.history.write_proposal(attempt_dir, proposal)
             comment_result = self.comment_mode(self._idea_with_comments(proposal), self.work_dir)
         except Exception as exc:
-            pre_scoring_error = f"AutoResearch {failure_stage} failed: {exc}"
+            pre_scoring_error = f"AutoResearch proposal/comment stage failed: {exc}"
             comment_result = {
                 "success": False,
                 "error": pre_scoring_error,
             }
         finally:
-            unseal_scoring_files(self.work_dir, sealed_dir)
+            # Shared unsealing is best-effort. Legacy scoring must wait until
+            # the active evaluator has been restored and retired completely.
+            try:
+                verify_sealed_scoring_manifest(sealed_dir)
+                unseal_scoring_files(self.work_dir, sealed_dir)
+            except (OSError, RuntimeError) as exc:
+                unseal_error = exc
+
+        # Check after finally so a worker interrupt still propagates.
+        active = sealed_dir_for(self.work_dir)
+        if unseal_error or active.exists():
+            detail = f": {unseal_error}" if unseal_error else ""
+            raise RuntimeError(
+                f"Evaluator restoration incomplete at {active}{detail}. "
+                "Fix the problem and retry with --continue-recover."
+            ) from unseal_error
 
         if pre_scoring_error is not None:
             self._move_dsi_slurm_artifacts_to_attempt(attempt_dir)
@@ -1831,9 +2120,9 @@ class AutoResearchController:
                     results_path=results_path,
                     decision=decision,
                 )
-            self.checkpoints.restore_checkpoint(parent_sha)
-            self._revert_whiteboard_for(attempt_marker)
-            clear_current_attempt_marker(self.work_dir)
+            restore_parent()
+            if self.on_iteration_complete is None:
+                clear_current_attempt_marker(self.work_dir)
             return AutoResearchIterationResult(
                 iteration=iteration,
                 parent_sha=parent_sha,
@@ -1866,10 +2155,16 @@ class AutoResearchController:
             ).sha
         except Exception as exc:
             checkpoint_error = str(exc)
-        candidate_summary = self.comparator.load_summary(results_path, source="candidate")
-        comparison = self.comparator.compare(parent_summary, candidate_summary)
-        accepted = comparison.accepted and child_sha is not None
-        reason = comparison.reason
+        # An evaluator can write plausible results before failing its final checks.
+        if scorer_result.get("success", False):
+            candidate_summary = self.comparator.load_summary(results_path, source="candidate")
+            comparison = self.comparator.compare(parent_summary, candidate_summary)
+            accepted = comparison.accepted and child_sha is not None
+            reason = comparison.reason
+        else:
+            accepted = False
+            reason = scorer_result.get("error") or "Candidate scorer did not report success"
+            candidate_summary = ScoreSummary(valid=False, source="candidate", error=reason)
         if checkpoint_error:
             accepted = False
             reason = f"Candidate could not be checkpointed: {checkpoint_error}"
@@ -1878,13 +2173,15 @@ class AutoResearchController:
             "parent_sha": parent_sha,
             "child_node_id": child_sha,
             "child_sha": child_sha,
-            "accepted": accepted,
+            "accepted": False,
             "reason": reason,
             "parent_score_summary": parent_summary.as_dict(),
             "child_score_summary": candidate_summary.as_dict(),
             "comment_result": comment_result,
             "scorer_result": scorer_result,
         }
+        if accepted:
+            decision["pending_acceptance"] = marker["transaction"]
         if child_sha:
             self.history.complete_attempt(
                 attempt_dir=attempt_dir,
@@ -1901,9 +2198,21 @@ class AutoResearchController:
                 decision=decision,
             )
         if not accepted:
-            self.checkpoints.restore_checkpoint(parent_sha)
-            self._revert_whiteboard_for(attempt_marker)
-        clear_current_attempt_marker(self.work_dir)
+            restore_parent()
+        else:
+            # Publish the accepted generation before committing the decision.
+            # Until then recovery still owns the previously saved baseline.
+            assert child_sha is not None
+            accepted_snapshot = new_snapshot_id(child_sha)
+            ensure_ignored_outputs_snapshot(
+                self.work_dir, accepted_snapshot, exclusions,
+                keep_ids=(self._saved_snapshot, parent_snapshot),
+            )
+            self._parent_snapshot = accepted_snapshot
+            if self.on_iteration_complete is None:
+                _finish_acceptance(attempt_dir, marker["transaction"], True)
+        if self.on_iteration_complete is None:
+            clear_current_attempt_marker(self.work_dir)
         return AutoResearchIterationResult(
             iteration=iteration,
             parent_sha=parent_sha,
@@ -2011,10 +2320,7 @@ class AutoResearchController:
         if not attempt_id:
             return
         try:
-            wb = Whiteboard(self.work_dir).load()
-            reverted = revert_whiteboard_attempt(wb, attempt_id)
-            if reverted:
-                wb.save()
+            _revert_attempt_tips(self.work_dir, attempt_id)
         except Exception:
             # Whiteboard is best-effort; never fail an iteration over it.
             pass
