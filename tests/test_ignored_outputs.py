@@ -148,6 +148,7 @@ def test_size_limit_stops_before_agent_and_allows_retry(tmp_path, monkeypatch):
         controller.run_iteration(1, parent)
     assert not calls and not read_current_attempt_marker(work)
     assert not (snapshot_root(work) / parent).exists()
+    assert controller.history.list_attempts(parent) == []
     monkeypatch.setenv("NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB", "1")
     assert ensure_ignored_outputs_snapshot(work, parent)["contents_saved"]
 
@@ -1229,7 +1230,8 @@ def test_recovery_retries_partial_unseal(tmp_path, monkeypatch, damage):
 
 
 @pytest.mark.parametrize("github", [False, True])
-def test_fresh_run_refuses_unfinished_workspace_before_setup(tmp_path, github):
+@pytest.mark.parametrize("autoresearch", [False, True])
+def test_fresh_run_refuses_unfinished_workspace_before_setup(tmp_path, github, autoresearch):
     from unittest.mock import Mock, patch
     from core.runner import ResearchRunner
     from core.whiteboard import write_current_attempt_marker
@@ -1245,7 +1247,7 @@ def test_fresh_run_refuses_unfinished_workspace_before_setup(tmp_path, github):
     runner.github_manager.get_workspace_path.return_value = tmp_path
     with patch("core.runner.configure_workspace_mode") as setup:
         with pytest.raises(ValueError, match="--continue-autoresearch --continue-recover"):
-            runner.run_research("demo", autoresearch=True, paper_style="test")
+            runner.run_research("demo", autoresearch=autoresearch, paper_style="test")
     runner.github_manager.pull_latest.assert_not_called()
     setup.assert_not_called()
 
@@ -1448,3 +1450,23 @@ def test_failed_worker_unseal_stops_before_scoring_and_recovers(
     assert (work / WEIGHTS).read_text() == "0.8"
     assert not read_current_attempt_details(work)
     assert not sealed_dir_for(work).exists()
+
+
+def test_backup_retry_starts_with_first_proposal_and_empty_history(tmp_path, monkeypatch):
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.4])
+    seen = []
+
+    def proposal(idea, workspace, sha, attempt, history):
+        seen.append((attempt.name, history))
+        return "first proposal"
+
+    controller.proposal_generator = proposal
+    with monkeypatch.context() as patch:
+        patch.setenv("NEURICO_IGNORED_OUTPUT_SNAPSHOT_MAX_GB", "0.000000001")
+        with pytest.raises(SnapshotError, match="exceeding"):
+            controller.run(1)
+    assert not seen
+    assert controller.history.list_attempts(parent) == []
+    assert controller.run(1).success
+    assert seen == [("attempt_1", [])]

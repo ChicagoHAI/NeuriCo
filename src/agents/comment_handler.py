@@ -50,6 +50,8 @@ def resolve_workspace(
     Returns:
         Path to workspace directory, or None if not found/resolvable
     """
+    from core.autoresearch import require_no_unfinished_attempt
+
     idea_spec = idea.get('idea', idea)
     metadata = idea_spec.get('metadata', {})
 
@@ -61,6 +63,7 @@ def resolve_workspace(
         workspace_path = github_manager.get_workspace_path(idea_id, repo_name)
         if workspace_path:
             print(f"   Found existing workspace: {workspace_path}")
+            require_no_unfinished_attempt(workspace_path)
             # Pull latest changes
             try:
                 github_manager.pull_latest(workspace_path)
@@ -88,6 +91,8 @@ def resolve_workspace(
             repo_name = repo_url.rstrip('/').split('/')[-1].replace('.git', '')
             local_path = workspace_dir / repo_name
 
+        # GitHubManager replaces an existing clone destination.
+        require_no_unfinished_attempt(local_path)
         # Clone using GitHubManager if available
         if github_manager is not None:
             try:

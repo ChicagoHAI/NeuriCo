@@ -142,6 +142,17 @@ def _record_github_repository(
     metadata["github_repo_private"] = _github_repository_private(repo_info)
 
 
+def _legacy_attempt_blocks_publication(work_dir: Path) -> bool:
+    from core.autoresearch import UnfinishedAttemptError, require_no_unfinished_attempt
+
+    try:
+        require_no_unfinished_attempt(work_dir)
+    except UnfinishedAttemptError as exc:
+        print(f"Skipping publication. {exc}")
+        return True
+    return False
+
+
 def _enter_workspace_run_context(stack, work_dir, *, owner, install_control=True):
     """Keep the existing lease and stop control alive through runner cleanup."""
     from core.hitl_lock import hitl_workspace_run_lease
@@ -866,7 +877,7 @@ class ResearchRunner:
                 print(f"\n✅ Using existing workspace from submission")
                 print(f"   Local: {existing_workspace}")
 
-                if autoresearch and not hitl:
+                if not hitl and not continue_autoresearch:
                     from core.autoresearch import require_no_unfinished_attempt
 
                     require_no_unfinished_attempt(existing_workspace)
@@ -900,6 +911,8 @@ class ResearchRunner:
                 print(f"\n⚠️  No existing workspace found. Creating new GitHub repository...")
                 print(f"   (Tip: Use submit.py to create workspace before running)\n")
 
+                from core.autoresearch import UnfinishedAttemptError, require_no_unfinished_attempt
+
                 try:
                     domain = idea_spec.get("domain", "research")
                     repo_info = self.github_manager.create_research_repo(
@@ -916,6 +929,8 @@ class ResearchRunner:
 
                     github_url = repo_info["repo_url"]
                     github_repo = repo_info["repo_object"]
+                    # Cloning replaces any existing destination.
+                    require_no_unfinished_attempt(repo_info["local_path"])
 
                     # Store repo_name in idea metadata
                     idea["idea"]["metadata"] = idea["idea"].get("metadata", {})
@@ -953,6 +968,8 @@ class ResearchRunner:
                     print(f"   URL: {github_url}")
                     print(f"   Local: {work_dir}\n")
 
+                except UnfinishedAttemptError:
+                    raise
                 except Exception as e:
                     print(f"\n⚠️  GitHub setup failed: {e}")
                     print("   Falling back to local execution\n")
@@ -966,7 +983,7 @@ class ResearchRunner:
                 not force_fresh and existing_workspace and Path(existing_workspace).exists()
             )
             work_dir = Path(existing_workspace) if reuse_workspace else self.runs_dir / idea_id
-            if autoresearch and not hitl:
+            if not hitl and not continue_autoresearch:
                 from core.autoresearch import require_no_unfinished_attempt
 
                 require_no_unfinished_attempt(work_dir)
@@ -1556,6 +1573,7 @@ class ResearchRunner:
                     success,
                     push_existing=hitl_work_dir is not None,
                     autoresearch=autoresearch,
+                    check_legacy_attempt=not hitl or autoresearch,
                     publish_github=not hitl_stop_requested,
                     publish_hf=not pause_after_resources or review.get("approved") is True,
                 )
@@ -1702,10 +1720,12 @@ class ResearchRunner:
             raise
 
         finally:
-            self._publish_hf_dataset(idea_id, work_dir, github_url, title)
+            publish = not _legacy_attempt_blocks_publication(work_dir)
+            if publish:
+                self._publish_hf_dataset(idea_id, work_dir, github_url, title)
 
             # Commit and push to GitHub if enabled
-            if self.use_github and self.github_manager:
+            if publish and self.use_github and self.github_manager:
                 try:
                     print()
                     print("📤 Pushing results to GitHub...")
@@ -1785,6 +1805,7 @@ https://github.com/ChicagoHAI/neurico
             Dictionary with work_dir, github_url, and success status
         """
         from agents.comment_handler import run_comment_handler, resolve_workspace
+        from core.autoresearch import require_no_unfinished_attempt
 
         print()
         print("=" * 80)
@@ -1832,6 +1853,7 @@ https://github.com/ChicagoHAI/neurico
                 "and the workspace exists or can be cloned."
             )
 
+        require_no_unfinished_attempt(work_dir)
         active_workspace_mode = configure_workspace_mode(work_dir, workspace_mode)
         print(f"   Work dir: {work_dir}")
         print(f"   Workspace mode: {active_workspace_mode.value}")
@@ -1865,7 +1887,10 @@ https://github.com/ChicagoHAI/neurico
         )
 
         # Commit changes to GitHub if enabled
-        if self.use_github and self.github_manager and result["success"]:
+        if (
+            self.use_github and self.github_manager and result["success"]
+            and not _legacy_attempt_blocks_publication(work_dir)
+        ):
             try:
                 print()
                 print("Pushing changes to GitHub...")
@@ -2124,6 +2149,7 @@ https://github.com/ChicagoHAI/neurico
         *,
         publish_hf: bool = True,
         autoresearch: bool = False,
+        check_legacy_attempt: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Finalize research execution: commit to GitHub and update status.
@@ -2140,6 +2166,7 @@ https://github.com/ChicagoHAI/neurico
             publish_github: Whether this finalization may publish the workspace.
                 Disabled while a HITL stop is awaiting rollback.
             publish_hf: Skip the dataset upload when a required review lacks approval.
+            check_legacy_attempt: Keep managed ordinary research on its own recovery path.
             autoresearch: Preserve the scored checkpoint during publication
                 and keep dataset links out of the workspace README.
         """
@@ -2148,18 +2175,8 @@ https://github.com/ChicagoHAI/neurico
         cleanup(work_dir)
         publication: Optional[Dict[str, Any]] = None
 
-        if autoresearch and publish_github:
-            from core.whiteboard import current_attempt_marker_path
-
-            # The legacy marker survives a failed acceptance or rollback. HEAD
-            # and even the public file list can still belong to the candidate.
-            marker = current_attempt_marker_path(work_dir)
-            if marker.exists() or marker.is_symlink():
-                publish_github = False
-                print(
-                    "Skipping publication because a legacy AutoResearch attempt is "
-                    "unfinished. Run --continue-recover before publishing."
-                )
+        if publish_github and check_legacy_attempt and _legacy_attempt_blocks_publication(work_dir):
+            publish_github = False
 
         # Ordinary runs include the dataset link in their final GitHub commit.
         self.hf_dataset_upload = None

@@ -33,7 +33,8 @@ The existing workspace must have complete scoring files, a valid Git `HEAD`,
 and no uncommitted changes. After an interruption, add `--continue-recover`
 even when Git reports a clean workspace. An unfinished attempt can change
 ignored model weights without changing Git status. While an attempt is
-unfinished, a fresh `--autoresearch` run in that workspace is blocked.
+unfinished, standalone ordinary research, comment mode, and fresh
+`--autoresearch` runs are blocked in that workspace.
 Use `--continue-autoresearch --continue-recover` to resume. The command restores the
 saved Git checkpoint when needed. Each attempt records which backup to use
 in `.neurico/autoresearch_current_attempt.json`. Clearing training logs leaves
@@ -111,7 +112,8 @@ it inside the workspace can leave it at a Git-ignored path. Rollback may
 archive those files as rejected outputs and later delete them. An empty
 directory can be replaced automatically.
 
-If the initial backup fails, the agent does not start. If saving an accepted
+If the initial backup fails, the agent does not start and no attempt number
+is used. Retrying keeps the proposal history intact. If saving an accepted
 result or restoring the parent fails, keep the backup and attempt marker,
 correct the storage or backup problem, then retry with `--continue-recover`.
 

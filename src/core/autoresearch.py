@@ -1090,11 +1090,15 @@ class ScoringResultComparator:
         }
 
 
+class UnfinishedAttemptError(ValueError):
+    """An existing workspace must be recovered before it can be reused."""
+
+
 def require_no_unfinished_attempt(work_dir: Path) -> None:
-    """Protect the saved rollback target before any fresh legacy run."""
+    """Protect an interrupted experiment before another run modifies its workspace."""
     marker = current_attempt_marker_path(work_dir)
     if marker.exists() or marker.is_symlink():
-        raise ValueError(
+        raise UnfinishedAttemptError(
             "An unfinished AutoResearch attempt exists in this workspace. "
             "Run --continue-autoresearch --continue-recover before starting another run."
         )
@@ -1935,9 +1939,6 @@ class AutoResearchController:
             raise ValueError(f"Invalid AutoResearch baseline: {parent_summary.error}")
         exclusions = _output_exclusions(self.work_dir, self.history.history_root)
         attempt_history = self.history.load_attempt_summaries(parent_sha)
-        attempt_dir = self.history.next_attempt_dir(parent_sha)
-        attempt_marker = self._attempt_id(attempt_dir)
-        self._ensure_whiteboard_before(attempt_dir)
         # Only consecutive attempts from this same baseline may share a backup.
         if not self._parent_snapshot or self._parent_snapshot.partition(".")[0] != parent_sha:
             self._parent_snapshot = new_snapshot_id(parent_sha)
@@ -1948,11 +1949,16 @@ class AutoResearchController:
             self.work_dir, parent_snapshot, exclusions,
             keep_ids=(self._saved_snapshot,),
         )
+        # Failed backup preparation must not appear in the next proposal's history.
+        protected_untracked = sorted(public_untracked_paths(self.work_dir))
+        attempt_dir = self.history.next_attempt_dir(parent_sha)
+        attempt_marker = self._attempt_id(attempt_dir)
+        self._ensure_whiteboard_before(attempt_dir)
         marker = {
             "attempt_id": attempt_marker,
             "transaction": uuid.uuid4().hex,
             "rollback_snapshot": self._saved_snapshot,
-            "protected_untracked": sorted(public_untracked_paths(self.work_dir)),
+            "protected_untracked": protected_untracked,
         }
         history = self.history.history_root.resolve()
         workspace = self.work_dir.resolve()
