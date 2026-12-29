@@ -1473,7 +1473,7 @@ def test_backup_retry_starts_with_first_proposal_and_empty_history(tmp_path, mon
 
 
 @pytest.mark.parametrize("github", [False, True])
-@pytest.mark.parametrize("mode", ["recover", "refuse", "cancel_failed"])
+@pytest.mark.parametrize("mode", ["recover", "refuse", "cancel_failed", "changed_function"])
 def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypatch, github, mode):
     from unittest.mock import Mock
     from core import autoresearch as ar
@@ -1485,6 +1485,7 @@ def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypat
     staged.parent.mkdir(parents=True)
     staged.write_text("accepted")
     source = tmp_path / "metric.py"
+    source.write_text("accepted")
     parent = checkpoints.create_checkpoint("scored function").sha
     controller = _scores_controller(work, checkpoints, [])
     ar.write_autoresearch_state(
@@ -1506,6 +1507,10 @@ def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypat
     with pytest.raises(KeyboardInterrupt):
         controller.run(1)
 
+    if mode == "changed_function":
+        source.write_text("host update")
+        loop = Mock()
+        monkeypatch.setattr(ar, "run_autoresearch_loop", loop)
     events = []
 
     def cancel(idea, workspace):
@@ -1528,9 +1533,22 @@ def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypat
     runner._publish_hf_dataset = Mock(return_value=None)
     result = runner.run_research(
         "demo", continue_autoresearch=True, continue_recover=mode != "refuse",
-        autoresearch_iterations=0, paper_style="test", write_paper=False,
+        autoresearch_iterations=2 if mode == "changed_function" else 0,
+        paper_style="test", write_paper=False,
     )
-    if mode == "recover":
+    if mode == "changed_function":
+        assert not result["success"]
+        assert "start a new run" in result["error"]
+        assert "code/local/metric.py" in result["error"]
+        assert staged.read_text() == "accepted"
+        assert source.read_text() == "host update"
+        assert (work / WEIGHTS).read_text() == "0.8"
+        assert not read_current_attempt_details(work)
+        assert ar.validate_continue_autoresearch_workspace(work) == parent
+        loop.assert_not_called()
+        runner.github_manager.commit_and_push.assert_not_called()
+        runner._publish_hf_dataset.assert_not_called()
+    elif mode == "recover":
         assert result["success"]
         assert events == [("cancel", "candidate")]
         runner.github_manager.pull_latest.assert_not_called()
@@ -1586,10 +1604,11 @@ def test_modern_marker_corruption_never_uses_legacy_recovery(tmp_path, monkeypat
     assert (work / WEIGHTS).read_text() == "0.8"
 
 
-@pytest.mark.parametrize("change", ["README.md", WEIGHTS, "new_function"])
-def test_recovery_keeps_local_checkpoint_and_skips_failed_publication(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("change", ["README.md", WEIGHTS, "new_function", "push", "rejected"])
+def test_recovery_preserves_checkpoint_and_reports_publication(tmp_path, monkeypatch, change):
     from unittest.mock import Mock
     from git import Repo
+    from core import autoresearch as ar
     from core.github_manager import GitHubManager
     from core.runner import ResearchRunner
     from core.whiteboard import read_current_attempt_details
@@ -1613,7 +1632,7 @@ def test_recovery_keeps_local_checkpoint_and_skips_failed_publication(tmp_path, 
         source = tmp_path / "new_metric.py"
         source.write_text("new local function")
         idea["idea"]["local_resources"] = {"functions": [{"path": str(source)}]}
-    else:
+    elif change != "push":
         other = Repo.clone_from(str(remote.git_dir), tmp_path / "other", branch="main")
         path = Path(other.working_tree_dir) / change
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1634,16 +1653,42 @@ def test_recovery_keeps_local_checkpoint_and_skips_failed_publication(tmp_path, 
     runner.github_manager.token = "unused"
     runner._publish_hf_dataset = Mock(return_value=None)
 
+    run_iteration = change in {"push", "rejected"}
+    if run_iteration:
+        def loop(**kwargs):
+            controller = _scores_controller(work, checkpoints, [0.9])
+            controller.on_iteration_complete = kwargs["on_iteration_complete"]
+            return controller.run(kwargs["iterations"])
+
+        monkeypatch.setattr(ar, "run_autoresearch_loop", loop)
+
     result = runner.run_research(
         "demo", continue_autoresearch=True, continue_recover=True,
-        autoresearch_iterations=0, paper_style="test", write_paper=False,
+        autoresearch_iterations=int(run_iteration), paper_style="test", write_paper=False,
     )
     assert not read_current_attempt_details(work)
+    if run_iteration:
+        best = ar.validate_continue_autoresearch_workspace(work)
+        assert best != parent
+        assert (work / WEIGHTS).read_text() == "0.9"
+        assert result["success"]
+        runner.idea_manager.update_status.assert_called_with("demo", "completed")
+        publication = result["github_publication"]
+        if change == "rejected":
+            assert publication["status"] == "failed"
+            assert publication["message"]
+            assert remote.commit("main").hexsha == remote_sha
+        else:
+            assert publication["status"] == "succeeded"
+            assert publication["commit_sha"] == remote.commit("main").hexsha
+            assert repo.is_ancestor(repo.commit(best), remote.commit("main"))
+        return
     assert repo.head.commit.hexsha == parent
     assert (work / WEIGHTS).read_text() == "0.8"
     assert remote.commit("main").hexsha == remote_sha
     if change == "new_function":
-        assert (work / "code/local/new_metric.py").is_file()
+        assert not (work / "code/local/new_metric.py").exists()
+        assert "staged function missing" in result["error"]
         assert not result["success"]
         runner._publish_hf_dataset.assert_not_called()
     else:

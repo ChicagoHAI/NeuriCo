@@ -1340,8 +1340,7 @@ class ResearchRunner:
 
             result = self._research_result(work_dir, github_url, success)
             result["autoresearch"] = pipeline_result.get("autoresearch")
-            if hitl:
-                result["github_publication"] = github_publication
+            result["github_publication"] = github_publication
             return result
 
         if bootstrap_autoresearch_baseline or hitl_bootstrap_autoresearch_baseline:
@@ -1400,7 +1399,7 @@ class ResearchRunner:
 
             result = self._research_result(work_dir, github_url, success)
             result["bootstrap_autoresearch_baseline"] = baseline_result
-            if hitl:
+            if hitl or github_publication is not None:
                 result["github_publication"] = github_publication
             return result
 
@@ -1613,7 +1612,7 @@ class ResearchRunner:
             # Return result info
             result = self._research_result(work_dir, github_url, success)
             result["pipeline_result"] = pipeline_result
-            if hitl:
+            if hitl or (autoresearch and github_publication is not None):
                 result["github_publication"] = github_publication
             if "autoresearch_initial_node" in pipeline_result:
                 result["autoresearch_initial_node"] = pipeline_result["autoresearch_initial_node"]

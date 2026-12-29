@@ -1410,11 +1410,21 @@ def recover_autoresearch_workspace(
 ) -> str:
     """Stop stale writers before restoring the saved legacy checkpoint."""
     from core.dsi_slurm_remote import cancel_stale_dsi_slurm_jobs
+    from core.local_resources import staged_function_mismatches
 
     cancel_stale_dsi_slurm_jobs(idea, work_dir)
-    return validate_continue_autoresearch_workspace(
+    current_sha = validate_continue_autoresearch_workspace(
         work_dir, auto_restore=True, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
     )
+    # Check the accepted files before staging can add files or record new hashes.
+    issues = staged_function_mismatches(work_dir, idea, repair_hint=False)
+    if issues:
+        raise ValueError(
+            "Cannot continue with different or unverifiable evaluation functions. "
+            "Restore the original functions or start a new run to change the evaluation. "
+            + "; ".join(issues)
+        )
+    return current_sha
 
 
 def continue_from_current_best(

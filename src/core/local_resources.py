@@ -551,7 +551,7 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
 
 
 def staged_function_mismatches(work_dir: Path,
-                               idea: Dict[str, Any]) -> List[str]:
+                               idea: Dict[str, Any], *, repair_hint: bool = True) -> List[str]:
     """
     Check staged local functions against their expected fingerprints.
 
@@ -651,15 +651,14 @@ def staged_function_mismatches(work_dir: Path,
         # record. No reference at all means the function cannot be
         # verified — fail closed.
         source = _resolve(str(source_str)) if source_str else None
+        expected = trusted.get('sha256') or recorded_sha_by_name.get(staged.name)
         if source is not None and source.is_file():
             expected = hashlib.sha256(source.read_bytes()).hexdigest()
-            problem = f"differs from its source (restore it from {source} "
-        elif trusted.get('sha256'):
-            expected = trusted['sha256']
-            problem = "was modified after staging (restore it "
-        elif recorded_sha_by_name.get(staged.name):
-            expected = recorded_sha_by_name[staged.name]
-            problem = "was modified after staging (restore it "
+            problem = "differs from its source"
+            hint = f" (restore it from {source} before scoring)"
+        elif expected:
+            problem = "was modified after staging"
+            hint = " (restore it before scoring)"
         else:
             mismatches.append(
                 f"mandated function '{label}' cannot be verified: no "
@@ -667,9 +666,10 @@ def staged_function_mismatches(work_dir: Path,
             continue
 
         if staged_digest != expected:
+            if repair_hint:
+                problem += hint
             mismatches.append(
-                f"staged function {staged.relative_to(work_dir).as_posix()} "
-                f"{problem}before scoring)")
+                f"staged function {staged.relative_to(work_dir).as_posix()} {problem}")
 
     return mismatches
 
