@@ -71,18 +71,18 @@ def _rejected_keep() -> int:
         return DEFAULT_REJECTED_KEEP
 
 
-def _skipped(rel: str, extra_patterns: Iterable[str]) -> bool:
+def _skipped(rel: str, extra_patterns: Iterable[str], *, is_dir: bool = False) -> bool:
     parts = rel.split("/")
     if parts[0] in SKIP_TOP_LEVEL or any(part in SKIP_DIR_NAMES for part in parts):
         return True
     name = parts[-1]
-    if any(fnmatch.fnmatch(name, pattern) for pattern in SKIP_FILE_PATTERNS):
+    if not is_dir and any(fnmatch.fnmatch(name, pattern) for pattern in SKIP_FILE_PATTERNS):
         return True
     for pattern in extra_patterns:
         if pattern.endswith("/"):
             if rel == pattern.rstrip("/") or rel.startswith(pattern):
                 return True
-        elif fnmatch.fnmatch(rel, pattern):
+        elif not is_dir and fnmatch.fnmatch(rel, pattern):
             return True
     return False
 
@@ -115,10 +115,10 @@ def list_ignored_outputs(work_dir: Path, extra_skip_patterns: Iterable[str] = ()
     files = set()
 
     def collect(rel: str) -> None:
-        if _skipped(rel, extra):
-            return
         path = work_dir / rel
         mode = path.lstat().st_mode
+        if _skipped(rel, extra, is_dir=stat.S_ISDIR(mode)):
+            return
         if stat.S_ISDIR(mode):
             # Unlike os.walk's default, iterdir propagates directory read errors.
             for child in path.iterdir():

@@ -310,6 +310,56 @@ def seal_scoring_files(work_dir: Path, *, immutable: bool = False) -> Optional[P
     return sealed_dir
 
 
+def recover_sealed_evaluator(work_dir: Path) -> None:
+    """Resume an interrupted legacy unseal without overwriting workspace files."""
+    sealed = sealed_dir_for(work_dir)
+    manifest = sealed / SEALED_MANIFEST_NAME
+    if sealed.is_symlink() or sealed.parent.is_symlink() or manifest.is_symlink():
+        raise ValueError(f"Unsafe sealed evaluator location: {sealed}")
+    if not sealed.exists():
+        return
+    _, entries = _read_manifest(sealed)
+    supported = {rel.rstrip("/") for rel in SEALED_PATHS}
+    if set(entries) - supported:
+        raise ValueError("Unexpected path in sealed evaluator manifest.")
+
+    # Validate the entire generation before moving anything. A previous retry
+    # may already have moved some entries to their final destinations.
+    pending = []
+    for rel in SEALED_PATHS:
+        name = rel.rstrip("/")
+        source, target = sealed / name, work_dir / name
+        if source.is_symlink() or source.parent.is_symlink() or target.parent.is_symlink():
+            raise ValueError(f"Unsafe evaluator path: {rel}")
+        if name not in entries:
+            if source.exists():
+                raise ValueError(f"Unverified evaluator file: {source}")
+            continue
+        if target.is_symlink() or (source.exists() and target.exists()):
+            raise ValueError(f"Conflicting evaluator files: {source} and {target}")
+        if source.exists():
+            pending.append((source, target, entries[name]))
+            current = source
+        elif target.exists():
+            current = target
+        else:
+            raise ValueError(f"Missing evaluator file in both locations: {name}")
+        if _manifest_entry(current) != entries[name]:
+            raise ValueError(f"Sealed evaluator payload changed: {name}")
+
+    for source, target, expected in pending:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+        except OSError as exc:
+            raise ValueError(f"Could not restore {target}. Retry with --continue-recover.") from exc
+        if _manifest_entry(target) != expected:
+            raise ValueError(f"Restored evaluator payload changed: {target}")
+    _cleanup_unsealed_directory(sealed)
+    if sealed.exists():
+        raise ValueError(f"Could not fully restore the sealed evaluator from {sealed}")
+
+
 def unseal_scoring_files(
     work_dir: Path,
     sealed_dir: Optional[Path],
@@ -355,6 +405,10 @@ def unseal_scoring_files(
             print(f"     - {error}")
         return
 
+    _cleanup_unsealed_directory(sealed_dir)
+
+
+def _cleanup_unsealed_directory(sealed_dir: Path) -> None:
     try:
         (sealed_dir / SEALED_MANIFEST_NAME).unlink(missing_ok=True)
         has_files = (

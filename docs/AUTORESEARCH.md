@@ -37,12 +37,18 @@ saved Git checkpoint when needed. Each attempt records which backup to use.
 If its outcome was already saved before the interruption, recovery keeps
 that result and finalizes the acceptance in experiment history. Otherwise it
 restores the saved best, including ignored outputs, and marks any pending
-acceptance as interrupted.
+acceptance as interrupted. Recovery also reactivates tips cleared or pruned
+by a rolled-back attempt and keeps newly added tips. While an attempt marker
+remains, the runner skips GitHub and dataset publication. Run
+`--continue-recover` to finish recovery before publishing.
 
 If the worker stopped with the evaluator sealed, recovery verifies the sealed
-files before restoring them. If both copies exist, resolve the reported
-conflict manually and retry. Recovery also removes temporary state writes
-that it can identify as belonging to the interrupted attempt.
+files before restoring them. If recovery itself stops partway through,
+retry the same command. It verifies files already restored to the workspace
+and resumes moving the remaining files. If both copies of a file exist,
+resolve the reported conflict manually and retry. Recovery also removes
+temporary state writes that it can identify as belonging to the interrupted
+attempt.
 
 | Docker | Local `uv` |
 | --- | --- |
@@ -59,9 +65,10 @@ cannot bypass a missing or corrupt backup required by a newer attempt.
 Before an attempt, legacy AutoResearch backs up Git-ignored experiment outputs
 such as model checkpoints. Shared directories such as top-level `models/`,
 `datasets/`, `data/`, environments, caches and logs are excluded. Keep scored
-checkpoints under an output directory such as `results/`. For symlinks, the
-backup preserves the link itself. Its target needs its own backup if it falls
-outside the captured files.
+checkpoints under an output directory such as `results/`. A custom
+`--autoresearch-history-dir` inside the workspace is excluded from output
+backups and rollback. The backup preserves symlinks themselves. A link target
+needs its own backup if it falls outside the captured files.
 
 Backups live in `.neurico_ignored_outputs/` beside the workspace, grouped by
 workspace name and path hash. Each session starts with a fresh backup. Every

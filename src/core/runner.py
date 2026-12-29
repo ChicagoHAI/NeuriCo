@@ -2136,6 +2136,19 @@ https://github.com/ChicagoHAI/neurico
         cleanup(work_dir)
         publication: Optional[Dict[str, Any]] = None
 
+        if autoresearch and publish_github:
+            from core.whiteboard import current_attempt_marker_path
+
+            # The legacy marker survives a failed acceptance or rollback. HEAD
+            # and even the public file list can still belong to the candidate.
+            marker = current_attempt_marker_path(work_dir)
+            if marker.exists() or marker.is_symlink():
+                publish_github = False
+                print(
+                    "Skipping publication because a legacy AutoResearch attempt is "
+                    "unfinished. Run --continue-recover before publishing."
+                )
+
         # Ordinary runs include the dataset link in their final GitHub commit.
         self.hf_dataset_upload = None
         if publish_github and publish_hf:

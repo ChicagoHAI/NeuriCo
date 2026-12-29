@@ -17,14 +17,7 @@ import tempfile
 import uuid
 
 from core.scorer import load_scoring_results
-from core.scoring_seal import (
-    SEALED_MANIFEST_NAME,
-    SEALED_PATHS,
-    seal_scoring_files,
-    sealed_dir_for,
-    unseal_scoring_files,
-    verify_sealed_scoring_manifest,
-)
+from core.scoring_seal import recover_sealed_evaluator, seal_scoring_files, unseal_scoring_files
 from core.dsi_slurm_artifacts import DSI_SLURM_ARTIFACTS_DIR, move_dsi_slurm_artifacts
 from core.autoresearch_common import (
     attempt_id_for,
@@ -1492,31 +1485,27 @@ def continue_from_current_best(
     }
 
 
-def _recover_sealed_evaluator(work_dir: Path) -> None:
-    """A hard stop can bypass the worker's finally block."""
-    sealed = sealed_dir_for(work_dir)
-    if sealed.is_symlink() or sealed.parent.is_symlink():
-        raise ValueError(f"Unsafe sealed evaluator location: {sealed}")
-    if not sealed.exists():
-        return
-    manifest = sealed / SEALED_MANIFEST_NAME
-    if manifest.is_symlink():
-        raise ValueError(f"Unsafe sealed evaluator manifest: {manifest}")
-    verify_sealed_scoring_manifest(sealed)
-    entries = json.loads(manifest.read_bytes())["entries"]
-    # unseal_scoring_files normally overwrites worker replacements. During
-    # recovery preserve both sides of a conflict for manual resolution.
-    for rel in SEALED_PATHS:
-        source, target = sealed / rel, work_dir / rel
-        if source.is_symlink() or source.parent.is_symlink() or target.parent.is_symlink():
-            raise ValueError(f"Unsafe evaluator path: {rel}")
-        if source.exists() and rel.rstrip("/") not in entries:
-            raise ValueError(f"Unverified evaluator file: {source}")
-        if source.exists() and (target.exists() or target.is_symlink()):
-            raise ValueError(f"Conflicting evaluator files: {source} and {target}")
-    unseal_scoring_files(work_dir, sealed)
-    if sealed.exists():
-        raise ValueError(f"Could not fully restore the sealed evaluator from {sealed}")
+def _output_exclusions(work_dir: Path, history_root: Optional[Path]) -> tuple[str, ...]:
+    """Keep in-workspace attempt history out of ignored-output generations."""
+    if history_root is None:
+        return CHECKPOINT_EXCLUDE_PATTERNS
+    workspace = work_dir.resolve()
+    history = history_root.resolve()
+    if history == workspace:
+        # At the workspace root only the per-checkpoint history belongs to us.
+        return CHECKPOINT_EXCLUDE_PATTERNS + tuple(
+            "[0-9a-f]" * length + "/attempt_[0-9]*/*" for length in (40, 64)
+        )
+    if history.is_relative_to(workspace):
+        return (*CHECKPOINT_EXCLUDE_PATTERNS, history.relative_to(workspace).as_posix() + "/")
+    return CHECKPOINT_EXCLUDE_PATTERNS
+
+
+def _revert_attempt_tips(work_dir: Path, attempt_id: str) -> None:
+    """Keep new tips and undo clears and prunes belonging to the rolled-back attempt."""
+    wb = Whiteboard(work_dir).load()
+    if revert_whiteboard_attempt(wb, attempt_id):
+        wb.save()
 
 
 def _cleanup_interrupted_state_write(work_dir: Path, transaction: str) -> None:
@@ -1540,18 +1529,20 @@ def _cleanup_interrupted_state_write(work_dir: Path, transaction: str) -> None:
             path.unlink()
 
 
-def _record_ignored_before_reset(work_dir: Path, marker: dict) -> None:
+def _record_ignored_before_reset(work_dir: Path, marker: dict, exclusions: tuple[str, ...]) -> None:
     """Keep the candidate's ignored paths across Git reset and interrupted retries."""
     if "protected_untracked" not in marker or "ignored_before_reset" in marker:
         return  # Older markers lack a baseline, or reset may already have run.
-    marker["ignored_before_reset"] = list_ignored_outputs(work_dir, CHECKPOINT_EXCLUDE_PATTERNS)
+    marker["ignored_before_reset"] = list_ignored_outputs(work_dir, exclusions)
     atomic_write_json(current_attempt_marker_path(work_dir), marker)
 
 
-def _restore_attempt_outputs(work_dir: Path, snapshot: str, label: str, marker: dict) -> None:
+def _restore_attempt_outputs(
+    work_dir: Path, snapshot: str, label: str, marker: dict, exclusions: tuple[str, ...]
+) -> None:
     restore_ignored_outputs_snapshot(
         work_dir, snapshot, rejected_label=label,
-        extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+        extra_skip_patterns=exclusions,
         ignored_before_reset=marker.get("ignored_before_reset", ()),
         protected_untracked=marker.get("protected_untracked", ()),
     )
@@ -1630,7 +1621,7 @@ def validate_continue_autoresearch_workspace(
     if auto_restore:
         cleanup_abandoned_staging(work_dir)
         if interrupted:
-            _recover_sealed_evaluator(work_dir)
+            recover_sealed_evaluator(work_dir)
             if interrupted.get("transaction"):
                 _cleanup_interrupted_state_write(work_dir, interrupted["transaction"])
     if interrupted and not auto_restore:
@@ -1640,12 +1631,20 @@ def validate_continue_autoresearch_workspace(
         )
 
     transaction = interrupted.get("transaction")
+    history_root = Path(state["history_root"]) if state.get("history_root") else None
+    # The user can override the saved history location for this run. Until
+    # the first state commit only the attempt knows its actual directory.
+    if interrupted.get("workspace_history"):
+        history_root = (work_dir / interrupted["workspace_history"]).resolve()
+        if not history_root.is_relative_to(work_dir.resolve()):
+            raise ValueError("Invalid workspace history directory in the attempt marker.")
     rollback = None
     if transaction and transaction != state.get("completed_attempt"):
         rollback = interrupted["rollback_snapshot"]
         if rollback.partition(".")[0] != current_best_sha:
             raise ValueError("Recovery snapshot does not match the saved best checkpoint.")
-        _record_ignored_before_reset(work_dir, interrupted)
+        exclusions = _output_exclusions(work_dir, history_root)
+        _record_ignored_before_reset(work_dir, interrupted, exclusions)
 
     status_lines = _disallowed_dirty()
     if auto_restore and (
@@ -1665,7 +1664,7 @@ def validate_continue_autoresearch_workspace(
     if rollback:
         # Reset can turn ignored candidate outputs into ordinary untracked
         # files. Archive those before checking for unrelated dirty paths.
-        _restore_attempt_outputs(work_dir, rollback, "interrupted", interrupted)
+        _restore_attempt_outputs(work_dir, rollback, "interrupted", interrupted, exclusions)
     if auto_restore:
         status_lines = _disallowed_dirty()
 
@@ -1692,14 +1691,14 @@ def validate_continue_autoresearch_workspace(
     # leave a marker behind if the process stopped just before unlinking it.
     if transaction:
         attempt_id = interrupted["attempt_id"]
-        if state.get("history_root") and re.fullmatch(r"[0-9a-f]{40,64}/attempt_[0-9]+", attempt_id):
-            _finish_acceptance(Path(state["history_root"]) / attempt_id, transaction, rollback is None)
+        if history_root and re.fullmatch(r"[0-9a-f]{40,64}/attempt_[0-9]+", attempt_id):
+            _finish_acceptance(history_root / attempt_id, transaction, rollback is None)
     elif interrupted:
         # Earlier PR builds saved a SHA-only snapshot with a text marker.
         if (snapshot_root(work_dir) / current_best_sha).exists():
             restore_ignored_outputs_snapshot(
                 work_dir, current_best_sha, rejected_label="interrupted",
-                extra_skip_patterns=CHECKPOINT_EXCLUDE_PATTERNS,
+                extra_skip_patterns=_output_exclusions(work_dir, history_root),
             )
         else:
             warning = (
@@ -1720,6 +1719,8 @@ def validate_continue_autoresearch_workspace(
         )
 
     if interrupted:
+        if not transaction or rollback:
+            _revert_attempt_tips(work_dir, interrupted["attempt_id"])
         clear_current_attempt_marker(work_dir)
     return current_best_sha
 
@@ -1912,6 +1913,7 @@ class AutoResearchController:
             raise ValueError("An attempt is unfinished. Use --continue-recover first.")
         if not parent_summary.valid:
             raise ValueError(f"Invalid AutoResearch baseline: {parent_summary.error}")
+        exclusions = _output_exclusions(self.work_dir, self.history.history_root)
         attempt_history = self.history.load_attempt_summaries(parent_sha)
         attempt_dir = self.history.next_attempt_dir(parent_sha)
         attempt_marker = self._attempt_id(attempt_dir)
@@ -1923,7 +1925,7 @@ class AutoResearchController:
         if not self._saved_snapshot:
             self._saved_snapshot = parent_snapshot
         ensure_ignored_outputs_snapshot(
-            self.work_dir, parent_snapshot, CHECKPOINT_EXCLUDE_PATTERNS,
+            self.work_dir, parent_snapshot, exclusions,
             keep_ids=(self._saved_snapshot,),
         )
         marker = {
@@ -1932,7 +1934,19 @@ class AutoResearchController:
             "rollback_snapshot": self._saved_snapshot,
             "protected_untracked": sorted(public_untracked_paths(self.work_dir)),
         }
+        history = self.history.history_root.resolve()
+        workspace = self.work_dir.resolve()
+        if history.is_relative_to(workspace):
+            marker["workspace_history"] = history.relative_to(workspace).as_posix()
         atomic_write_json(current_attempt_marker_path(self.work_dir), marker)
+
+        def restore_parent() -> None:
+            _record_ignored_before_reset(self.work_dir, marker, exclusions)
+            self.checkpoints.restore_checkpoint(parent_sha)
+            _restore_attempt_outputs(
+                self.work_dir, parent_snapshot, attempt_dir.name, marker, exclusions
+            )
+            self._revert_whiteboard_for(attempt_marker)
 
         proposal = ""
         comment_result: Dict[str, Any] = {}
@@ -2019,10 +2033,7 @@ class AutoResearchController:
                     results_path=results_path,
                     decision=decision,
                 )
-            _record_ignored_before_reset(self.work_dir, marker)
-            self.checkpoints.restore_checkpoint(parent_sha)
-            _restore_attempt_outputs(self.work_dir, parent_snapshot, attempt_dir.name, marker)
-            self._revert_whiteboard_for(attempt_marker)
+            restore_parent()
             if self.on_iteration_complete is None:
                 clear_current_attempt_marker(self.work_dir)
             return AutoResearchIterationResult(
@@ -2094,17 +2105,14 @@ class AutoResearchController:
                 decision=decision,
             )
         if not accepted:
-            _record_ignored_before_reset(self.work_dir, marker)
-            self.checkpoints.restore_checkpoint(parent_sha)
-            _restore_attempt_outputs(self.work_dir, parent_snapshot, attempt_dir.name, marker)
-            self._revert_whiteboard_for(attempt_marker)
+            restore_parent()
         else:
             # Publish the accepted generation before committing the decision.
             # Until then recovery still owns the previously saved baseline.
             assert child_sha is not None
             accepted_snapshot = new_snapshot_id(child_sha)
             ensure_ignored_outputs_snapshot(
-                self.work_dir, accepted_snapshot, CHECKPOINT_EXCLUDE_PATTERNS,
+                self.work_dir, accepted_snapshot, exclusions,
                 keep_ids=(self._saved_snapshot, parent_snapshot),
             )
             self._parent_snapshot = accepted_snapshot
@@ -2219,10 +2227,7 @@ class AutoResearchController:
         if not attempt_id:
             return
         try:
-            wb = Whiteboard(self.work_dir).load()
-            reverted = revert_whiteboard_attempt(wb, attempt_id)
-            if reverted:
-                wb.save()
+            _revert_attempt_tips(self.work_dir, attempt_id)
         except Exception:
             # Whiteboard is best-effort; never fail an iteration over it.
             pass

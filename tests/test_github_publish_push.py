@@ -215,3 +215,34 @@ def test_ordinary_paper_uses_normal_commit(tmp_path):
     assert _manager().commit_and_push(work, "publish")
     assert repo.head.commit.hexsha == remote.commit("main").hexsha
     assert not repo.is_dirty(untracked_files=True)
+
+
+def test_legacy_pending_attempt_blocks_publication_until_recovery(tmp_path, capsys):
+    from core.runner import ResearchRunner
+    from core.whiteboard import clear_current_attempt_marker, write_current_attempt_marker
+
+    repo, work, remote = _workspace(tmp_path)
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.use_github = True
+    runner.github_manager = _manager()
+    runner._publish_hf_dataset = Mock(return_value=None)
+    checkpoints = CheckpointManager(work)
+    parent = remote.commit("main").hexsha
+    write_current_attempt_marker(work, "attempt_1")
+    (work / "train.py").write_text("candidate")
+    checkpoints.create_checkpoint("unfinished candidate")
+    (work / "rejected.weights").write_text("untracked after reset")
+    runner._finalize_research("study", work, None, "Study", "test", False, autoresearch=True)
+    assert "--continue-recover" in capsys.readouterr().out
+    runner._publish_hf_dataset.assert_not_called()
+    assert remote.commit("main").hexsha == parent
+
+    checkpoints.restore_checkpoint(parent)
+    (work / "rejected.weights").unlink()
+    clear_current_attempt_marker(work)
+    (work / "train.py").write_text("accepted")
+    best = checkpoints.create_checkpoint("accepted").sha
+    runner._finalize_research("study", work, None, "Study", "test", True, autoresearch=True)
+    runner._publish_hf_dataset.assert_called_once()
+    assert remote.commit("main").hexsha == best

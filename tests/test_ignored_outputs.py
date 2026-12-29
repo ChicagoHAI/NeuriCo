@@ -771,6 +771,11 @@ def test_recovery_at_state_commit_boundary(tmp_path, monkeypatch, after_save, sa
 
     work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch, ignore_score=same_sha)
 
+    board = ar.Whiteboard(work).load()
+    cleared = board.add_tip("try a new optimizer", "design")
+    pruned = board.add_tip("check the schedule", "insight")
+    board.save()
+
     def run_loop(**kwargs):
         controller = _scores_controller(work, checkpoints, [0.9])
         controller.on_iteration_complete = kwargs["on_iteration_complete"]
@@ -779,7 +784,12 @@ def test_recovery_at_state_commit_boundary(tmp_path, monkeypatch, after_save, sa
     persist = ar.write_autoresearch_state
 
     def interrupted_save(**kwargs):
-        assert read_current_attempt_marker(work).endswith("attempt_1")
+        attempt = read_current_attempt_marker(work)
+        assert attempt.endswith("attempt_1")
+        board.clear_tip(cleared.id, attempt=attempt)
+        board.prune_tip(pruned.id, attempt=attempt, reason="obsolete")
+        board.add_tip("new lesson", "insight")
+        board.save()
         if after_save:
             persist(**kwargs)
         raise KeyboardInterrupt
@@ -798,6 +808,10 @@ def test_recovery_at_state_commit_boundary(tmp_path, monkeypatch, after_save, sa
     ar.validate_continue_autoresearch_workspace(work, auto_restore=True)
     assert (work / WEIGHTS).read_text() == expected
     assert not read_current_attempt_marker(work)
+    recovered = ar.Whiteboard(work).load()
+    assert recovered.find(cleared.id).status == ("cleared" if after_save else "active")
+    assert recovered.find(pruned.id).status == ("pruned" if after_save else "active")
+    assert recovered.tips[-1].content == "new lesson"
     history = work / "logs/experiment-autoresearch" / parent / "attempt_1"
     decision = json.loads((history / "decision.json").read_text())
     assert decision["accepted"] is after_save
@@ -1103,3 +1117,98 @@ def test_recovery_leaves_unrelated_state_temps(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="dirty workspace"):
         resume(work, True)
     assert foreign.is_file() and unrelated.is_file() and link.is_symlink()
+
+
+def test_ignored_directory_matching_log_pattern_keeps_checkpoint(tmp_path):
+    work = _workspace(tmp_path)
+    folder = work / "results/train.log"
+    folder.mkdir()
+    model = folder / "best.pt"
+    model.write_text("accepted")
+    (folder / "metrics.log").write_text("log")
+    manifest = ensure_ignored_outputs_snapshot(work, SHA)
+    assert "results/train.log/best.pt" in manifest["files"]
+    assert "results/train.log/metrics.log" not in manifest["files"]
+    model.write_text("rejected")
+    (folder / "new.pt").touch()
+    restore_ignored_outputs_snapshot(work, SHA)
+    assert model.read_text() == "accepted"
+    assert not (folder / "new.pt").exists()
+
+
+@pytest.mark.parametrize("stop_at", [1, 3])
+def test_ignored_custom_history_survives_accept_reject_and_recovery(tmp_path, monkeypatch, stop_at):
+    from core import autoresearch as ar
+    from core.whiteboard import read_current_attempt_details
+
+    work, checkpoints, _ = _scored_workspace(tmp_path, monkeypatch)
+    with (work / ".git/info/exclude").open("a") as stream:
+        stream.write("history/\n")
+    parent = checkpoints.current_sha()
+    history = work / "history"
+    controller = _scores_controller(work, checkpoints, [0.9, 0.5, 0.95])
+    controller.history = ar.AttemptHistoryManager(history, "demo", work_dir=work)
+
+    def persist(n, best):
+        if n == stop_at:
+            raise KeyboardInterrupt
+        ar.write_autoresearch_state(
+            work_dir=work, history_root=history, current_best_sha=best,
+            lineage_source_sha=parent, last_iteration=n,
+            completed_attempt=read_current_attempt_details(work)["transaction"],
+        )
+
+    controller.on_iteration_complete = persist
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(3)
+    best = ar.validate_continue_autoresearch_workspace(work, auto_restore=True)
+    if stop_at == 1:
+        assert best == parent
+        interrupted, = controller.history.load_attempt_summaries(parent)
+        assert "Interrupted" in interrupted["decision"]["reason"]
+        return
+    assert (work / WEIGHTS).read_text() == "0.9"
+    accepted, = controller.history.load_attempt_summaries(parent)
+    rejected, interrupted = controller.history.load_attempt_summaries(best)
+    assert accepted["decision"]["accepted"] is True
+    assert rejected["decision"]["accepted"] is False
+    assert "Interrupted" in interrupted["decision"]["reason"]
+    assert all(item["proposal"] == "proposal" for item in [accepted, rejected, interrupted])
+
+
+@pytest.mark.parametrize("damage", [None, "changed", "missing"])
+def test_recovery_retries_partial_unseal(tmp_path, monkeypatch, damage):
+    import shutil
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.scoring_seal import SEALED_MANIFEST_NAME, seal_scoring_files
+    from core.whiteboard import write_current_attempt_marker
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    write_current_attempt_marker(work, "attempt_1")
+    sealed = seal_scoring_files(work)
+    move = shutil.move
+
+    def fail_second_move(src, dst, *args, **kwargs):
+        if Path(dst).name == "targets.json":
+            raise OSError("temporary failure")
+        return move(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "move", fail_second_move)
+        with pytest.raises(ValueError, match="targets.json"):
+            resume(work, True, acknowledge_legacy_outputs=True)
+    evaluator = work / "scoring/eval.py"
+    assert evaluator.read_text() == "# eval"
+    assert (sealed / SEALED_MANIFEST_NAME).exists()
+    if damage:
+        if damage == "changed":
+            evaluator.write_text("different")
+        else:
+            evaluator.unlink()
+        with pytest.raises(ValueError, match="payload changed|Missing evaluator"):
+            resume(work, True, acknowledge_legacy_outputs=True)
+        assert (sealed / "scoring/targets.json").exists()
+        evaluator.write_text("# eval")
+    assert resume(work, True, acknowledge_legacy_outputs=True) == parent
+    assert (work / "scoring/targets.json").read_text() == "{}"
+    assert not sealed.exists()
