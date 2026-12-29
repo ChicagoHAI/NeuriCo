@@ -49,9 +49,10 @@ unfinished, standalone ordinary research, comment mode, and fresh
 `--autoresearch` runs are blocked in that workspace.
 Use `--continue-autoresearch --continue-recover` to resume. The runner cancels
 stale Slurm jobs and recovers the saved checkpoint before creating directories
-or staging resources. Recovery skips the automatic Git pull so remote changes
-cannot replace the restored checkpoint or its weights. It reuses the restored
-functions and leaves the scored workspace contract intact.
+or staging resources. Both ordinary continuation and recovery skip the automatic
+Git pull so remote changes cannot overwrite local weights before backup.
+Recovery reuses the restored functions and leaves the scored workspace contract
+intact.
 If an evaluation function differs from the recovered copy, restore the
 original function or start a new run with the changed evaluation criteria.
 The runner checks the workspace again before starting the next experiment.
@@ -243,8 +244,9 @@ One iteration performs these steps:
 2. Write one proposed change to the attempt's `proposal.md`.
 3. Apply the proposal and run the candidate experiment.
 4. Execute the sealed evaluator and write candidate results.
-5. Compare the candidate against the current best.
-6. Accept the candidate as the new best or restore the previous best.
+5. Compare the candidate against the current best only if evaluation succeeds.
+6. Accept an improvement or restore the previous best before the next iteration.
+   A failed evaluation always rejects the candidate, even if it wrote a higher score.
 
 The workspace Git `HEAD` always represents the current best accepted result.
 Rejected attempts remain available in the history directory for review.

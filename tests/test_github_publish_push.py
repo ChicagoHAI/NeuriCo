@@ -362,7 +362,7 @@ def test_legacy_continuation_publication_requires_success_and_no_marker(
 
     monkeypatch.setattr("core.autoresearch.continue_from_current_best", continuation)
     runner.run_research("study", continue_autoresearch=True, paper_style="test", write_paper=False)
-    runner.github_manager.pull_latest.assert_called_once_with(tmp_path)
+    runner.github_manager.pull_latest.assert_not_called()
     if success and not pending:
         runner.github_manager.commit_and_push.assert_called_once()
         runner._publish_hf_dataset.assert_called_once()

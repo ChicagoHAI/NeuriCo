@@ -2155,10 +2155,16 @@ class AutoResearchController:
             ).sha
         except Exception as exc:
             checkpoint_error = str(exc)
-        candidate_summary = self.comparator.load_summary(results_path, source="candidate")
-        comparison = self.comparator.compare(parent_summary, candidate_summary)
-        accepted = comparison.accepted and child_sha is not None
-        reason = comparison.reason
+        # An evaluator can write plausible results before failing its final checks.
+        if scorer_result.get("success", False):
+            candidate_summary = self.comparator.load_summary(results_path, source="candidate")
+            comparison = self.comparator.compare(parent_summary, candidate_summary)
+            accepted = comparison.accepted and child_sha is not None
+            reason = comparison.reason
+        else:
+            accepted = False
+            reason = scorer_result.get("error") or "Candidate scorer did not report success"
+            candidate_summary = ScoreSummary(valid=False, source="candidate", error=reason)
         if checkpoint_error:
             accepted = False
             reason = f"Candidate could not be checkpointed: {checkpoint_error}"

@@ -919,8 +919,8 @@ class ResearchRunner:
                 print(f"\n✅ Using existing workspace from submission")
                 print(f"   Local: {existing_workspace}")
 
-                # A pull can advance HEAD or overwrite just-restored ignored weights.
-                if not continue_recover:
+                # A pull can overwrite ignored weights before continuation backs them up.
+                if not continue_autoresearch:
                     try:
                         self.github_manager.pull_latest(existing_workspace)
                     except Exception as e:

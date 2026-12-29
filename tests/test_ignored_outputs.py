@@ -1883,3 +1883,68 @@ def test_recorded_repository_prevents_legacy_workspace_fallback(tmp_path, monkey
     runner._copy_workspace_resources = Mock()
     result = resume()
     assert result["success"] and result["autoresearch"]["current_best_sha"] == parent
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "exception", "missing_status"])
+def test_failed_scorer_cannot_promote_partial_results(tmp_path, monkeypatch, failure):
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.95, 0.9])
+    candidate = controller.comment_mode
+    seen = []
+
+    def worker(idea, workspace):
+        seen.append((workspace / WEIGHTS).read_text())
+        return candidate(idea, workspace)
+
+    def scorer(workspace):
+        _write_results(workspace, float((workspace / WEIGHTS).read_text()))
+        if len(seen) == 2:
+            return {"success": True}
+        if failure == "exception":
+            raise RuntimeError("evaluation interrupted")
+        if failure == "missing_status":
+            return {}
+        return {"success": False, "return_code": 1, "error": "evaluation failed"}
+
+    controller.comment_mode = worker
+    controller.scorer = scorer
+    first, second = controller.run(2).iterations
+    assert not first.accepted
+    assert not first.candidate_summary.valid
+    assert seen == ["0.8", "0.8"]
+    assert second.parent_sha == parent and second.accepted
+    assert (work / WEIGHTS).read_text() == "0.9"
+    decision = json.loads((first.attempt_dir / "decision.json").read_text())
+    assert not decision["accepted"]
+    assert decision["reason"] == first.candidate_summary.error
+
+
+def test_ordinary_continuation_preserves_ignored_weights_before_recovery(tmp_path, monkeypatch):
+    from git import Repo
+    from core.github_manager import GitHubManager
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    remote = Repo.init(tmp_path / "origin.git", bare=True)
+    checkpoints.repo.create_remote("origin", str(remote.git_dir))
+    checkpoints.repo.git.push("origin", "HEAD:main")
+    other = Repo.clone_from(str(remote.git_dir), tmp_path / "other", branch="main")
+    model = tmp_path / "other" / WEIGHTS
+    model.parent.mkdir(parents=True, exist_ok=True)
+    model.write_text("remote model")
+    other.git.add("-f", WEIGHTS)
+    other.index.commit("Publish a model at the local checkpoint path")
+    other.git.push("origin", "main")
+
+    runner = _legacy_runner(work)
+    runner.idea_manager.get_idea.return_value["idea"]["metadata"]["github_repo_name"] = work.name
+    runner.github_manager = GitHubManager.__new__(GitHubManager)
+    runner.github_manager.workspace_dir = tmp_path
+    runner.github_manager.token = "unused"
+    # Keep the fixture's minimal .gitignore unchanged during workspace setup.
+    runner._copy_workspace_resources = lambda *args, **kwargs: None
+    for recover in (False, True):
+        result = _continue(runner, recover=recover)
+        assert (work / WEIGHTS).read_text() == "0.8"
+        assert result["success"]
+        assert checkpoints.current_sha() == parent
+        assert remote.commit("main").hexsha == other.head.commit.hexsha
