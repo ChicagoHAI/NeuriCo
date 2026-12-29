@@ -905,7 +905,11 @@ class ResearchRunner:
             # Check if workspace already exists from submission
             # Try to get repo_name from metadata (new method with short names)
             repo_name = idea_spec.get("metadata", {}).get("github_repo_name")
-            existing_workspace = self.github_manager.get_workspace_path(idea_id, repo_name)
+            # Recovery can reset tracked files. A recorded repository name must
+            # never redirect continuation to an older idea-ID workspace.
+            existing_workspace = self.github_manager.get_workspace_path(
+                idea_id, repo_name, allow_idea_id_fallback=not continue_autoresearch,
+            )
 
             failure = check_workspace_before_setup(existing_workspace)
             if failure is not None:

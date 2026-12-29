@@ -1844,3 +1844,42 @@ def test_legacy_seal_failure_is_terminal_and_recoverable(tmp_path, monkeypatch):
     assert ar.validate_continue_autoresearch_workspace(work, auto_restore=True) == parent
     assert not read_current_attempt_details(work)
     assert (work / WEIGHTS).read_text() == "0.8"
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_recorded_repository_prevents_legacy_workspace_fallback(tmp_path, monkeypatch, recover):
+    from unittest.mock import Mock
+    from core.github_manager import GitHubManager
+
+    # The old idea-ID folder is a valid scored workspace with unsaved edits.
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    edited = work / "src/train.py"
+    edited.write_text("local edits")
+    runner = _legacy_runner(work)
+    manager = runner.github_manager = GitHubManager.__new__(GitHubManager)
+    manager.workspace_dir = tmp_path
+    manager.pull_latest = Mock()
+    manager.commit_and_push = Mock(return_value=False)
+    metadata = runner.idea_manager.get_idea.return_value["idea"]["metadata"]
+    metadata.pop("local_workspace")
+    assert manager.get_workspace_path(work.name, metadata["github_repo_name"]) == work
+
+    def resume():
+        return runner.run_research(
+            work.name, continue_autoresearch=True, continue_recover=recover,
+            autoresearch_iterations=0, paper_style="test", write_paper=False,
+        )
+
+    result = resume()
+    assert not result["success"] and result["work_dir"] is None
+    assert edited.read_text() == "local edits"
+    manager.pull_latest.assert_not_called()
+    manager.commit_and_push.assert_not_called()
+    runner._publish_hf_dataset.assert_not_called()
+
+    # Older ideas without a recorded repository name still resolve by idea ID.
+    metadata.pop("github_repo_name")
+    edited.write_text("v = 1\n")
+    runner._copy_workspace_resources = Mock()
+    result = resume()
+    assert result["success"] and result["autoresearch"]["current_best_sha"] == parent

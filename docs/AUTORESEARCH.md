@@ -29,9 +29,11 @@ Continue from a workspace that already contains a scored best result:
 | --- | --- |
 | `./neurico run <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --autoresearch-iterations 3` |
 
-Continuation requires the original workspace and its Git history. If the
-workspace is missing, the runner stops without creating a GitHub repository
-or changing the recorded repository. Restore or remount the workspace and retry.
+Continuation requires the original workspace and its Git history. With GitHub
+enabled, continuation looks up the recorded repository name. It uses the idea
+ID only when no repository name was recorded. If the workspace is missing,
+the runner stops without creating a GitHub repository or changing the recorded
+repository. Restore or remount the workspace and retry.
 
 The workspace must have a valid Git `HEAD` and no uncommitted changes.
 Even with `--autoresearch-iterations 0`, continuation checks for
