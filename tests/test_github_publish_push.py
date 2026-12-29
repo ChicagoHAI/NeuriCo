@@ -91,8 +91,11 @@ def test_publish_continue_republish(tmp_path, recover):
     runner.github_manager = _manager()
     checkpoints = CheckpointManager(work)
     (work / "scoring").mkdir()
-    for name in ("results.json", "interface.md", "eval.py"):
+    for name in ("targets.json", "interface.md", "eval.py"):
         (work / "scoring" / name).write_text("{}")
+    (work / "scoring/results.json").write_text(
+        '{"properties":{"acc":{"direction":"max","target":1,"value":0.8,"satisfied":false}}}'
+    )
     state = work / ".neurico" / "autoresearch_state.json"
     state.parent.mkdir()
     paper = work / "paper" / "main.tex"
@@ -345,6 +348,7 @@ def test_legacy_continuation_publication_requires_success_and_no_marker(
     runner.idea_manager.get_idea.return_value = {"idea": {"metadata": {}}}
     runner.use_github = True
     runner.github_manager = Mock()
+    Repo.init(tmp_path)
     runner.github_manager.get_workspace_path.return_value = tmp_path
     runner.github_manager.commit_and_push.return_value = False
     runner._copy_workspace_resources = Mock()

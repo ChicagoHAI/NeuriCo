@@ -772,8 +772,12 @@ def test_autoresearch_upload_preserves_checkpoint_and_continuation(
     ws = init_repo(tmp_path / "study", str(remote.git_dir))
     readme = write(ws / "README.md", "# My Study\n")
     write(ws / "results/metrics.json", '{"score": 1}')
-    for name in ("results.json", "interface.md", "eval.py"):
+    for name in ("targets.json", "interface.md", "eval.py"):
         write(ws / "scoring" / name, "{}")
+    write(
+        ws / "scoring/results.json",
+        '{"properties":{"acc":{"direction":"max","target":1,"value":0.8,"satisfied":false}}}'
+    )
 
     api = FakeHfApi()
     runner = make_runner(tmp_path, api=api, use_github=True)
@@ -1124,6 +1128,7 @@ def test_bootstrap_returns_upload_only_when_enabled(tmp_path, monkeypatch, statu
 
 def test_continuation_cli_summarizes_partial_upload(tmp_path, monkeypatch, capsys):
     ws = tmp_path / "study"
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
     _five_result_files(ws)
     monkeypatch.setattr(hf, "UPLOAD_BATCH_SIZE", 2)
     runner = make_runner(

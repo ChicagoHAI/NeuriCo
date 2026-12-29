@@ -90,3 +90,15 @@ def test_legacy_recovery_acknowledgment(research_cli):
     invoke, _, research = research_cli
     invoke("--continue-autoresearch", "--continue-recover", "--acknowledge-legacy-outputs")
     assert research.run_research.call_args.kwargs["acknowledge_legacy_outputs"] is True
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_failed_legacy_continuation_exits_nonzero(research_cli, recover):
+    invoke, _, research = research_cli
+    research.run_research.return_value = {"success": False, "work_dir": None}
+    flags = ["--continue-autoresearch"]
+    if recover:
+        flags.append("--continue-recover")
+    with pytest.raises(SystemExit) as exc:
+        invoke(*flags)
+    assert exc.value.code == 1

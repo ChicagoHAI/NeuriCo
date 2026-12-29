@@ -386,7 +386,10 @@ def _git_workspace(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     scoring = tmp_path / "scoring"
     scoring.mkdir()
-    (scoring / "results.json").write_text('{"overall_satisfied": false}')
+    (scoring / "targets.json").write_text("{}")
+    (scoring / "results.json").write_text(
+        '{"properties":{"acc":{"direction":"max","target":1,"value":0.8,"satisfied":false}}}'
+    )
     (scoring / "interface.md").write_text("interface\n")
     (scoring / "eval.py").write_text("# eval\n")
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
@@ -406,7 +409,9 @@ def test_continue_recover_restores_scoring_files_before_checking_them(tmp_path, 
     (tmp_path / "scoring" / "results.json").unlink()
 
     assert validate_continue_autoresearch_workspace(tmp_path, auto_restore=True) == best
-    assert (tmp_path / "scoring" / "results.json").read_text() == '{"overall_satisfied": false}'
+    assert (tmp_path / "scoring/results.json").read_text() == (
+        '{"properties":{"acc":{"direction":"max","target":1,"value":0.8,"satisfied":false}}}'
+    )
 
 
 def test_continue_without_recover_still_reports_missing_scoring_files(tmp_path, monkeypatch):

@@ -772,18 +772,25 @@ class ResearchRunner:
         # Update status
         self.idea_manager.update_status(idea_id, "in_progress")
 
-        def check_workspace_before_setup(workspace: Path) -> Optional[Dict[str, Any]]:
+        def check_workspace_before_setup(workspace: Optional[Path]) -> Optional[Dict[str, Any]]:
             """Resolve legacy interruptions before a pull or any workspace writes."""
             if hitl:
                 return None
             from core.autoresearch import (
-                recover_autoresearch_workspace, require_no_unfinished_attempt,
+                legacy_history_root, recover_autoresearch_workspace, require_no_unfinished_attempt,
             )
 
             if not continue_autoresearch:
-                require_no_unfinished_attempt(workspace)
+                if workspace is not None:
+                    require_no_unfinished_attempt(workspace)
                 return None
             try:
+                if workspace is None or not (workspace / ".git").exists():
+                    raise ValueError(
+                        "AutoResearch continuation requires an existing workspace with Git history. "
+                        "Restore the original workspace before retrying."
+                    )
+                legacy_history_root(workspace, autoresearch_history_dir, continuing=True)
                 if continue_recover:
                     recover_autoresearch_workspace(
                         idea, workspace, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
@@ -900,13 +907,13 @@ class ResearchRunner:
             repo_name = idea_spec.get("metadata", {}).get("github_repo_name")
             existing_workspace = self.github_manager.get_workspace_path(idea_id, repo_name)
 
+            failure = check_workspace_before_setup(existing_workspace)
+            if failure is not None:
+                return failure
+
             if existing_workspace:
                 print(f"\n✅ Using existing workspace from submission")
                 print(f"   Local: {existing_workspace}")
-
-                failure = check_workspace_before_setup(existing_workspace)
-                if failure is not None:
-                    return failure
 
                 # A pull can advance HEAD or overwrite just-restored ignored weights.
                 if not continue_recover:
@@ -1006,8 +1013,8 @@ class ResearchRunner:
         if hitl_work_dir is None and not self.use_github:
             existing_workspace = idea.get("idea", {}).get("metadata", {}).get("local_workspace")
 
-            reuse_workspace = (
-                not force_fresh and existing_workspace and Path(existing_workspace).exists()
+            reuse_workspace = bool(existing_workspace) and (
+                continue_autoresearch or (not force_fresh and Path(existing_workspace).exists())
             )
             work_dir = Path(existing_workspace) if reuse_workspace else self.runs_dir / idea_id
             failure = check_workspace_before_setup(work_dir)
@@ -1035,6 +1042,11 @@ class ResearchRunner:
                     )
 
                 print(f"📁 Working directory: {work_dir}\n")
+
+        if not hitl and (autoresearch or bootstrap_autoresearch_baseline):
+            from core.autoresearch import legacy_history_root
+
+            legacy_history_root(work_dir, autoresearch_history_dir, continuing=False)
 
         active_workspace_mode = configure_workspace_mode(work_dir, workspace_mode)
         print(f"   Workspace mode: {active_workspace_mode.value}")
@@ -2834,7 +2846,8 @@ def main():
             print("SUCCESS! Research execution completed.")
         else:
             print("Research execution did not complete successfully.")
-        print(f"Location: {result['work_dir']}")
+        if result.get("work_dir") is not None:
+            print(f"Location: {result['work_dir']}")
         if result.get("github_url"):
             print(f"GitHub: {result['github_url']}")
         hf_upload = result.get("hf_dataset") or {}
@@ -2850,6 +2863,8 @@ def main():
                 "files uploaded)"
             )
         print("=" * 80)
+        if args.continue_autoresearch and not result.get("success"):
+            sys.exit(1)
 
     except HitlRunStopRequested as stop:
         print(f"\nResearch stopped: {stop}")

@@ -220,6 +220,8 @@ def test_rejected_attempt_does_not_leave_ignored_checkpoints_for_next_attempt(tm
         monkeypatch.setenv(key, value)
     work = _workspace(tmp_path)
     _write_results(work, 0.8)
+    (work / "scoring/eval.py").write_text("# eval")
+    (work / "scoring/targets.json").write_text("{}")
     checkpoints = CheckpointManager(work)
     parent = checkpoints.create_checkpoint("parent").sha
 
@@ -331,6 +333,8 @@ def test_recursive_checkpoint_evaluator_does_not_score_the_backup(tmp_path, monk
     _write_ckpt_score(work / "results" / "ckpt" / "agent_s0.pt", 0.8)
     (work / "results" / "nested" / "models" / "m.pt").unlink()
     _write_results(work, 0.8)
+    (work / "scoring/eval.py").write_text("# eval")
+    (work / "scoring/targets.json").write_text("{}")
     checkpoints = CheckpointManager(work)
     parent = checkpoints.create_checkpoint("parent").sha
 
@@ -420,6 +424,8 @@ def test_new_checkpoint_from_rejected_attempt_is_not_scored_next_time(tmp_path, 
         (work / rel).unlink()
     _write_ckpt_score(work / "results" / "ckpt" / "epoch-1.pt", 0.8)
     _write_results(work, 0.8)
+    (work / "scoring/eval.py").write_text("# eval")
+    (work / "scoring/targets.json").write_text("{}")
     checkpoints = CheckpointManager(work)
     parent = checkpoints.create_checkpoint("parent").sha
 
@@ -1694,3 +1700,147 @@ def test_recovery_preserves_checkpoint_and_reports_publication(tmp_path, monkeyp
     else:
         assert result["success"]
         runner._publish_hf_dataset.assert_called_once()
+
+
+def _legacy_runner(work):
+    from unittest.mock import Mock
+    from core.runner import ResearchRunner
+
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {"metadata": {
+        "local_workspace": str(work), "github_repo_name": "original",
+    }}}
+    runner.project_root = Path(__file__).resolve().parents[1]
+    runner.runs_dir = work.parent
+    runner.use_github = True
+    runner.github_manager = Mock()
+    runner.github_manager.get_workspace_path.return_value = work
+    runner._publish_hf_dataset = Mock(return_value=None)
+    return runner
+
+
+def _continue(runner, *, iterations=0, recover=True, history=None):
+    return runner.run_research(
+        "demo", continue_autoresearch=True, continue_recover=recover,
+        autoresearch_iterations=iterations, autoresearch_history_dir=history,
+        paper_style="test", write_paper=False,
+    )
+
+
+@pytest.mark.parametrize("github", [True, False])
+@pytest.mark.parametrize("recover", [True, False])
+def test_missing_workspace_never_initializes_a_project(tmp_path, github, recover):
+    missing = tmp_path / "missing"
+    runner = _legacy_runner(missing)
+    runner.use_github = github
+    runner.github_manager.get_workspace_path.return_value = None
+    result = _continue(runner, recover=recover)
+    assert not result["success"] and "existing workspace" in result["error"]
+    assert not missing.exists() and not (tmp_path / "demo").exists()
+    runner.idea_manager.get_idea_path.assert_not_called()
+    runner.github_manager.create_research_repo.assert_not_called()
+    runner.github_manager.clone_repo.assert_not_called()
+    runner.github_manager.commit_and_push.assert_not_called()
+    runner._publish_hf_dataset.assert_not_called()
+
+
+def test_empty_workspace_does_not_create_git_repository(tmp_path):
+    runner = _legacy_runner(tmp_path)
+    runner.use_github = False
+    assert not _continue(runner)["success"]
+    assert not (tmp_path / ".git").exists()
+
+
+def test_legacy_history_locations(tmp_path):
+    from core.autoresearch import legacy_history_root
+
+    work = tmp_path / "ws"
+    work.mkdir()
+    external = tmp_path / "history"
+    default = work / "logs/experiment-autoresearch"
+    assert legacy_history_root(work, None, continuing=False) == default
+    assert legacy_history_root(work, default, continuing=False) == default
+    assert legacy_history_root(work, external, continuing=False) == external
+    alias = tmp_path / "link"
+    alias.symlink_to(work, target_is_directory=True)
+    for invalid in (work, work / "history", alias / "history"):
+        with pytest.raises(ValueError, match="outside the workspace"):
+            legacy_history_root(work, invalid, continuing=False)
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_continuation_keeps_saved_external_history(tmp_path, monkeypatch, recover):
+    from core import autoresearch as ar
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    history = tmp_path / "external"
+    monkeypatch.chdir(tmp_path)
+    ar.write_autoresearch_state(
+        work_dir=work, history_root=Path("external"), lineage_source_sha=parent,
+        current_best_sha=parent, last_iteration=0,
+    )
+    assert ar.read_autoresearch_state(work)["history_root"] == str(history)
+    runner = _legacy_runner(work)
+    result = _continue(runner, recover=recover, history=tmp_path / "other")
+    assert not result["success"] and "Cannot change" in result["error"]
+    runner.github_manager.pull_latest.assert_not_called()
+    runner.github_manager.commit_and_push.assert_not_called()
+    runner._publish_hf_dataset.assert_not_called()
+    assert not (tmp_path / "other").exists()
+    runner.use_github = False
+    assert _continue(runner, history=Path("external"))["success"]
+    assert _continue(runner)["success"]
+    history.rename(tmp_path / "moved")
+    result = _continue(runner, recover=recover)
+    assert not result["success"] and "missing" in result["error"]
+    assert not history.exists()
+
+
+@pytest.mark.parametrize("iterations", [0, 2])
+@pytest.mark.parametrize("damage", ["targets", "malformed", "invalid"])
+def test_continuation_requires_complete_scoring_baseline(tmp_path, monkeypatch, damage, iterations):
+    from unittest.mock import Mock
+
+    work, _, _ = _scored_workspace(tmp_path, monkeypatch, ignore_score=True)
+    if damage == "targets":
+        (work / "scoring/targets.json").unlink()
+    else:
+        (work / "scoring/results.json").write_text("{" if damage == "malformed" else "{}")
+    runner = _legacy_runner(work)
+    loop = Mock()
+    monkeypatch.setattr("core.autoresearch.run_autoresearch_loop", loop)
+    result = _continue(runner, iterations=iterations)
+    assert not result["success"]
+    assert ("targets.json" if damage == "targets" else "Invalid AutoResearch baseline") in result["error"]
+    loop.assert_not_called()
+    runner.github_manager.commit_and_push.assert_not_called()
+    runner._publish_hf_dataset.assert_not_called()
+    runner.idea_manager.update_status.assert_called_with("demo", "in_progress")
+
+
+def test_legacy_seal_failure_is_terminal_and_recoverable(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from core import autoresearch as ar
+    from core.whiteboard import read_current_attempt_details
+
+    work, _, parent = _scored_workspace(tmp_path, monkeypatch)
+    runner = _legacy_runner(work)
+    failure = Mock(side_effect=OSError("no space"))
+    proposer = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr("core.scoring_seal._write_manifest", failure)
+        patch.setattr("agents.autoresearch_proposer.run_autoresearch_proposer", proposer)
+        result = _continue(runner, iterations=2)
+    assert not result["success"]
+    failure.assert_called_once()
+    proposer.assert_not_called()
+    runner.github_manager.commit_and_push.assert_not_called()
+    runner._publish_hf_dataset.assert_not_called()
+    runner.idea_manager.update_status.assert_called_with("demo", "in_progress")
+    marker = read_current_attempt_details(work)
+    assert (snapshot_root(work) / marker["rollback_snapshot"]).is_dir()
+    assert ar.read_autoresearch_state(work)["last_iteration"] == 0
+    assert ar.validate_continue_autoresearch_workspace(work, auto_restore=True) == parent
+    assert not read_current_attempt_details(work)
+    assert (work / WEIGHTS).read_text() == "0.8"

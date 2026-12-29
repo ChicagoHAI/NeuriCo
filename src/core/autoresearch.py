@@ -18,6 +18,7 @@ import uuid
 
 from core.scorer import load_scoring_results
 from core.scoring_seal import (
+    SEALED_REQUIRED_PATHS,
     recover_sealed_evaluator,
     seal_scoring_files,
     sealed_dir_for,
@@ -238,6 +239,28 @@ def resolve_autoresearch_history_root(
     return Path(work_dir) / "logs" / "experiment-autoresearch", "default"
 
 
+def legacy_history_root(
+    work_dir: Path, requested: Optional[Path], *, continuing: bool
+) -> Path:
+    """Keep legacy history outside public checkpoints and fixed for a lineage."""
+    workspace = Path(work_dir).resolve()
+    default = workspace / "logs" / "experiment-autoresearch"
+    root = Path(requested or default).resolve()
+    if continuing:
+        saved = read_autoresearch_state(workspace).get("history_root")
+        expected = Path(saved or default).resolve()
+        if requested is not None and root != expected:
+            raise ValueError(f"Cannot change AutoResearch history during continuation. Use {expected}.")
+        if saved and not expected.is_dir():
+            raise ValueError(f"Saved AutoResearch history directory is missing: {expected}")
+        root = expected
+    if root != default and root.is_relative_to(workspace):
+        raise ValueError(
+            f"AutoResearch history must use {default} or a directory outside the workspace."
+        )
+    return root
+
+
 def write_autoresearch_state(
     *,
     work_dir: Path,
@@ -248,10 +271,13 @@ def write_autoresearch_state(
     completed_attempt: Optional[str] = None,
 ) -> None:
     """Persist enough state for a later --continue-autoresearch run."""
+    if last_iteration == 0:
+        # Even a zero-iteration baseline must have a history directory to resume.
+        Path(history_root).mkdir(parents=True, exist_ok=True)
     state_path = autoresearch_state_path(work_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state = {
-        "history_root": str(Path(history_root)),
+        "history_root": str(Path(history_root).resolve()),
         "lineage_source_sha": lineage_source_sha,
         "current_best_sha": current_best_sha,
         "last_iteration": last_iteration,
@@ -1126,6 +1152,7 @@ def construct_fresh_initial_node(
     from core.pipeline_orchestrator import ResearchPipelineOrchestrator
 
     require_no_unfinished_attempt(work_dir)
+    history_root = legacy_history_root(work_dir, autoresearch_history_dir, continuing=False)
     orchestrator = ResearchPipelineOrchestrator(
         work_dir=work_dir,
         templates_dir=templates_dir,
@@ -1158,10 +1185,6 @@ def construct_fresh_initial_node(
 
     checkpoints = CheckpointManager(work_dir)
     initial = checkpoints.create_checkpoint("AutoResearch initial public scored state")
-    history_root, _history_source = resolve_autoresearch_history_root(
-        work_dir,
-        autoresearch_history_dir,
-    )
     write_autoresearch_state(
         work_dir=work_dir,
         history_root=history_root,
@@ -1227,6 +1250,7 @@ def construct_bootstrap_initial_node(
             "decision_path": None,
         }
 
+    history_root = legacy_history_root(work_dir, autoresearch_history_dir, continuing=False)
     bootstrap_history_root = work_dir / "logs" / "bootstrap_baseline"
     bootstrap_state = read_bootstrap_baseline_state(work_dir)
     saved_source_sha = bootstrap_state.get("bootstrap_source_sha")
@@ -1334,9 +1358,6 @@ def construct_bootstrap_initial_node(
             child_sha = baseline.sha
             accepted = True
             reason = "Bootstrap baseline scorer succeeded and checkpoint was created."
-            history_root, _history_source = resolve_autoresearch_history_root(
-                work_dir, autoresearch_history_dir
-            )
             write_autoresearch_state(
                 work_dir=work_dir,
                 history_root=history_root,
@@ -1450,6 +1471,7 @@ def continue_from_current_best(
     print("=" * 80)
     print()
 
+    history_root = legacy_history_root(work_dir, autoresearch_history_dir, continuing=True)
     if continue_recover:
         current_sha = recover_autoresearch_workspace(
             idea, work_dir, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
@@ -1459,16 +1481,11 @@ def continue_from_current_best(
     state = read_autoresearch_state(work_dir)
     lineage_source_sha = autoresearch_state_lineage_source_sha(state) or current_sha
     previous_last_iteration = autoresearch_state_last_iteration(state)
-    history_root, history_source = resolve_autoresearch_history_root(
-        work_dir,
-        autoresearch_history_dir,
-    )
 
     if iterations == 0:
         print(f"   Work dir: {work_dir}")
         print(f"   Current parent node: {current_sha}")
         print(f"   History root: {history_root}")
-        print(f"   History source: {history_source}")
         print("   Iterations: 0")
         print("   No AutoResearch attempts created.")
         print()
@@ -1490,7 +1507,6 @@ def continue_from_current_best(
     print(f"   Work dir: {work_dir}")
     print(f"   Current parent node: {current_sha}")
     print(f"   History root: {history_root}")
-    print(f"   History source: {history_source}")
     print(f"   Existing attempts for this node: {len(existing_attempts)}")
     print(f"   Next attempt: attempt_{len(existing_attempts) + 1}")
     print(f"   Iterations: {iterations}")
@@ -1646,11 +1662,11 @@ def validate_continue_autoresearch_workspace(
     required_paths = [
         work_dir / "scoring" / "results.json",
         work_dir / "scoring" / "interface.md",
-        work_dir / "scoring" / "eval.py",
+        *(work_dir / name for name in SEALED_REQUIRED_PATHS),
     ]
 
     def _missing_required():
-        return [str(path.relative_to(work_dir)) for path in required_paths if not path.exists()]
+        return [str(path.relative_to(work_dir)) for path in required_paths if not path.is_file()]
 
     def _disallowed_dirty():
         return [
@@ -1759,6 +1775,12 @@ def validate_continue_autoresearch_workspace(
             "Cannot continue AutoResearch because required scoring files are missing: "
             + ", ".join(missing)
         )
+
+    baseline = ScoringResultComparator().load_summary(
+        work_dir / "scoring" / "results.json", source="parent"
+    )
+    if not baseline.valid:
+        raise ValueError(f"Invalid AutoResearch baseline: {baseline.error}")
 
     if interrupted:
         if not transaction or rollback:
@@ -1993,12 +2015,19 @@ class AutoResearchController:
         proposal = ""
         comment_result: Dict[str, Any] = {}
         pre_scoring_error: Optional[str] = None
-        sealed_dir: Optional[Path] = None
-        unseal_error: Optional[Exception] = None
-        failure_stage = "scoring seal"
+        # A failed seal is an infrastructure error. Leave the marker and backup
+        # intact for recovery, even if no active sealed directory was published.
         try:
             sealed_dir = seal_scoring_files(self.work_dir)
-            failure_stage = "proposal/comment stage"
+        except Exception as exc:
+            raise RuntimeError(
+                f"AutoResearch scoring seal failed: {exc}. Fix it and retry with --continue-recover."
+            ) from exc
+        if sealed_dir is None:
+            raise RuntimeError("No evaluator to seal. Restore it and retry with --continue-recover.")
+
+        unseal_error: Optional[Exception] = None
+        try:
             proposal_result = self._call_proposal_generator(
                 parent_sha=parent_sha,
                 attempt_dir=attempt_dir,
@@ -2008,7 +2037,7 @@ class AutoResearchController:
             self.history.write_proposal(attempt_dir, proposal)
             comment_result = self.comment_mode(self._idea_with_comments(proposal), self.work_dir)
         except Exception as exc:
-            pre_scoring_error = f"AutoResearch {failure_stage} failed: {exc}"
+            pre_scoring_error = f"AutoResearch proposal/comment stage failed: {exc}"
             comment_result = {
                 "success": False,
                 "error": pre_scoring_error,
@@ -2016,15 +2045,13 @@ class AutoResearchController:
         finally:
             # Shared unsealing is best-effort. Legacy scoring must wait until
             # the active evaluator has been restored and retired completely.
-            if sealed_dir is not None:
-                try:
-                    verify_sealed_scoring_manifest(sealed_dir)
-                    unseal_scoring_files(self.work_dir, sealed_dir)
-                except (OSError, RuntimeError) as exc:
-                    unseal_error = exc
+            try:
+                verify_sealed_scoring_manifest(sealed_dir)
+                unseal_scoring_files(self.work_dir, sealed_dir)
+            except (OSError, RuntimeError) as exc:
+                unseal_error = exc
 
-        # Check after finally so a worker interrupt still propagates. A failed
-        # seal can also leave an active generation before returning its path.
+        # Check after finally so a worker interrupt still propagates.
         active = sealed_dir_for(self.work_dir)
         if unseal_error or active.exists():
             detail = f": {unseal_error}" if unseal_error else ""

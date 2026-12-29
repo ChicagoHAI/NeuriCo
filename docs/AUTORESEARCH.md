@@ -29,8 +29,18 @@ Continue from a workspace that already contains a scored best result:
 | --- | --- |
 | `./neurico run <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --autoresearch-iterations 3` | `uv run python src/core/runner.py <idea_id> --provider claude --no-github --full-permissions --continue-autoresearch --autoresearch-iterations 3` |
 
-The existing workspace must have complete scoring files, a valid Git `HEAD`,
-and no uncommitted changes. After an interruption, add `--continue-recover`
+Continuation requires the original workspace and its Git history. If the
+workspace is missing, the runner stops without creating a GitHub repository
+or changing the recorded repository. Restore or remount the workspace and retry.
+
+The workspace must have a valid Git `HEAD` and no uncommitted changes.
+Even with `--autoresearch-iterations 0`, continuation checks for
+`scoring/eval.py`, `scoring/targets.json`, `scoring/interface.md` and
+`scoring/results.json`. It checks that the saved score can be compared without
+running the evaluator again. The legacy continuation CLI exits with code 1
+on failure. Normal experiment rejections still count as completed iterations.
+
+After an interruption, add `--continue-recover`
 even when Git reports a clean workspace. An unfinished attempt can change
 ignored model weights without changing Git status. While an attempt is
 unfinished, standalone ordinary research, comment mode, and fresh
@@ -40,6 +50,8 @@ stale Slurm jobs and recovers the saved checkpoint before creating directories
 or staging resources. Recovery skips the automatic Git pull so remote changes
 cannot replace the restored checkpoint or its weights. It reuses the restored
 functions and leaves the scored workspace contract intact.
+If an evaluation function differs from the recovered copy, restore the
+original function or start a new run with the changed evaluation criteria.
 The runner checks the workspace again before starting the next experiment.
 
 Each attempt records which backup to use
@@ -59,9 +71,9 @@ GitHub and uploads datasets only if continuation succeeds and no unfinished
 attempt marker remains. If validation fails after recovery, the runner skips
 both publication steps.
 
-If restoring the evaluator fails after the worker finishes, AutoResearch stops
-before scoring and keeps the attempt marker and sealed backup. Fix the reported
-problem and run `--continue-recover`.
+If sealing or restoring the evaluator fails, AutoResearch stops immediately,
+keeps the attempt marker and available backups, and skips publication.
+Fix the reported problem and run `--continue-recover`.
 
 If the worker stopped with the evaluator sealed, recovery verifies the sealed
 files before restoring them. If recovery itself stops partway through,
@@ -84,14 +96,24 @@ the weights and confirm that the recorded score still matches them. Then
 rerun the recovery command with `--acknowledge-legacy-outputs`. This flag
 cannot bypass a missing or corrupt backup required by a newer attempt.
 
+### Choosing the history directory
+
+For a fresh or bootstrapped legacy baseline, use the default
+`logs/experiment-autoresearch/` or pass `--autoresearch-history-dir PATH`
+with a directory outside the workspace. Other in-workspace paths can enter
+Git checkpoints and are rejected, even when Git ignores them.
+
+Continuation reuses the saved directory. Omit the flag or provide a path
+that resolves to the same location. If the directory is missing, restore it
+at its saved location before continuing.
+
 ### Backups of ignored outputs
 
 Before an attempt, legacy AutoResearch backs up Git-ignored experiment outputs
 such as model checkpoints. Shared directories such as top-level `models/`,
 `datasets/`, `data/`, environments, caches and logs are excluded. Keep scored
-checkpoints under an output directory such as `results/`. A custom
-`--autoresearch-history-dir` inside the workspace is excluded from output
-backups and rollback. The backup preserves symlinks themselves. A link target
+checkpoints under an output directory such as `results/`. The backup
+preserves symlinks themselves. A link target
 needs its own backup if it falls outside the captured files.
 
 Backups live in `.neurico_ignored_outputs/` beside the workspace, grouped by
@@ -249,7 +271,7 @@ Rejected attempts remain available in the history directory for review.
 - Current best score: `scoring/results.json`.
 - Current best implementation: the workspace Git `HEAD`.
 - Attempt history:
-  `logs/experiment-autoresearch/<parent_sha>/attempt-<n>/`.
+  `logs/experiment-autoresearch/<parent_sha>/attempt_<n>/` by default.
 - Per-attempt artifacts: proposal, results, and accept/reject decision.
 - Optional paper: `paper_draft/` when `--write-paper` is enabled.
 
