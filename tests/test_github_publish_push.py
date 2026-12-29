@@ -331,3 +331,37 @@ def test_unfinished_workspace_cannot_be_replaced_by_clone(tmp_path, comment):
             runner.run_research("study", paper_style="test")
     runner.github_manager.clone_repo.assert_not_called()
     runner.github_manager.commit_and_push.assert_not_called()
+
+
+@pytest.mark.parametrize("success,pending", [(False, False), (True, True), (True, False)])
+def test_legacy_continuation_publication_requires_success_and_no_marker(
+    tmp_path, monkeypatch, success, pending
+):
+    from core.runner import ResearchRunner
+    from core.whiteboard import write_current_attempt_marker
+
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {"metadata": {}}}
+    runner.use_github = True
+    runner.github_manager = Mock()
+    runner.github_manager.get_workspace_path.return_value = tmp_path
+    runner.github_manager.commit_and_push.return_value = False
+    runner._copy_workspace_resources = Mock()
+    runner._publish_hf_dataset = Mock(return_value=None)
+    runner.project_root = tmp_path
+
+    def continuation(**kwargs):
+        if pending:
+            write_current_attempt_marker(tmp_path, "attempt_1")
+        return {"success": success}
+
+    monkeypatch.setattr("core.autoresearch.continue_from_current_best", continuation)
+    runner.run_research("study", continue_autoresearch=True, paper_style="test", write_paper=False)
+    runner.github_manager.pull_latest.assert_called_once_with(tmp_path)
+    if success and not pending:
+        runner.github_manager.commit_and_push.assert_called_once()
+        runner._publish_hf_dataset.assert_called_once()
+    else:
+        runner.github_manager.commit_and_push.assert_not_called()
+        runner._publish_hf_dataset.assert_not_called()

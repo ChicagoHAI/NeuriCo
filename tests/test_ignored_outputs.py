@@ -1513,9 +1513,6 @@ def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypat
         if mode == "cancel_failed":
             raise RuntimeError("job still active")
 
-    def pull(workspace):
-        events.append(("pull", (workspace / WEIGHTS).read_text()))
-
     monkeypatch.setattr("core.dsi_slurm_remote.cancel_stale_dsi_slurm_jobs", cancel)
     runner = ResearchRunner.__new__(ResearchRunner)
     runner.idea_manager = Mock()
@@ -1528,7 +1525,6 @@ def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypat
     runner.use_github = github
     runner.github_manager = Mock()
     runner.github_manager.get_workspace_path.return_value = work
-    runner.github_manager.pull_latest.side_effect = pull
     runner._publish_hf_dataset = Mock(return_value=None)
     result = runner.run_research(
         "demo", continue_autoresearch=True, continue_recover=mode != "refuse",
@@ -1536,7 +1532,8 @@ def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypat
     )
     if mode == "recover":
         assert result["success"]
-        assert events == [("cancel", "candidate")] + ([("pull", "0.8")] if github else [])
+        assert events == [("cancel", "candidate")]
+        runner.github_manager.pull_latest.assert_not_called()
         assert (work / "artifacts").is_dir()
         assert staged.read_text() == "accepted"
         assert (work / WEIGHTS).read_text() == "0.8"
@@ -1587,3 +1584,68 @@ def test_modern_marker_corruption_never_uses_legacy_recovery(tmp_path, monkeypat
     marker.write_text(original)
     assert resume(work, True) == parent
     assert (work / WEIGHTS).read_text() == "0.8"
+
+
+@pytest.mark.parametrize("change", ["README.md", WEIGHTS, "new_function"])
+def test_recovery_keeps_local_checkpoint_and_skips_failed_publication(tmp_path, monkeypatch, change):
+    from unittest.mock import Mock
+    from git import Repo
+    from core.github_manager import GitHubManager
+    from core.runner import ResearchRunner
+    from core.whiteboard import read_current_attempt_details
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    remote = Repo.init(tmp_path / "origin.git", bare=True)
+    repo = checkpoints.repo
+    repo.create_remote("origin", str(remote.git_dir))
+    repo.git.push("origin", "HEAD:main")
+
+    def interrupt(_, workspace):
+        (workspace / WEIGHTS).write_text("candidate")
+        raise KeyboardInterrupt
+
+    controller = _controller(work, interrupt, None, checkpoints)
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+
+    idea = {"idea": {"metadata": {"github_repo_name": work.name}}}
+    if change == "new_function":
+        source = tmp_path / "new_metric.py"
+        source.write_text("new local function")
+        idea["idea"]["local_resources"] = {"functions": [{"path": str(source)}]}
+    else:
+        other = Repo.clone_from(str(remote.git_dir), tmp_path / "other", branch="main")
+        path = Path(other.working_tree_dir) / change
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("remote update")
+        other.git.add("-f", change)
+        other.index.commit("remote update")
+        other.git.push("origin", "main")
+    remote_sha = remote.commit("main").hexsha
+
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = idea
+    runner.project_root = Path(__file__).resolve().parents[1]
+    runner.runs_dir = tmp_path
+    runner.use_github = True
+    runner.github_manager = GitHubManager.__new__(GitHubManager)
+    runner.github_manager.workspace_dir = tmp_path
+    runner.github_manager.token = "unused"
+    runner._publish_hf_dataset = Mock(return_value=None)
+
+    result = runner.run_research(
+        "demo", continue_autoresearch=True, continue_recover=True,
+        autoresearch_iterations=0, paper_style="test", write_paper=False,
+    )
+    assert not read_current_attempt_details(work)
+    assert repo.head.commit.hexsha == parent
+    assert (work / WEIGHTS).read_text() == "0.8"
+    assert remote.commit("main").hexsha == remote_sha
+    if change == "new_function":
+        assert (work / "code/local/new_metric.py").is_file()
+        assert not result["success"]
+        runner._publish_hf_dataset.assert_not_called()
+    else:
+        assert result["success"]
+        runner._publish_hf_dataset.assert_called_once()

@@ -36,8 +36,9 @@ ignored model weights without changing Git status. While an attempt is
 unfinished, standalone ordinary research, comment mode, and fresh
 `--autoresearch` runs are blocked in that workspace.
 Use `--continue-autoresearch --continue-recover` to resume. The runner cancels
-stale Slurm jobs and recovers the saved checkpoint before pulling from GitHub,
-creating directories, or staging resources. Recovery reuses the restored
+stale Slurm jobs and recovers the saved checkpoint before creating directories
+or staging resources. Recovery skips the automatic Git pull so remote changes
+cannot replace the restored checkpoint or its weights. It reuses the restored
 functions and leaves the scored workspace contract intact.
 The runner checks the workspace again before starting the next experiment.
 
@@ -53,9 +54,10 @@ If the attempt outcome was already saved before the interruption, recovery keeps
 that result and finalizes the acceptance in experiment history. Otherwise it
 restores the saved best, including ignored outputs, and marks any pending
 acceptance as interrupted. Recovery also reactivates tips cleared or pruned
-by a rolled-back attempt and keeps newly added tips. While an attempt marker
-remains, the runner skips GitHub and dataset publication. Run
-`--continue-recover` to finish recovery before publishing.
+by a rolled-back attempt and keeps newly added tips. The runner publishes to
+GitHub and uploads datasets only if continuation succeeds and no unfinished
+attempt marker remains. If validation fails after recovery, the runner skips
+both publication steps.
 
 If restoring the evaluator fails after the worker finishes, AutoResearch stops
 before scoring and keeps the attempt marker and sealed backup. Fix the reported

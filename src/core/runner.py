@@ -908,12 +908,13 @@ class ResearchRunner:
                 if failure is not None:
                     return failure
 
-                # Pull latest changes (in case user added resources)
-                try:
-                    self.github_manager.pull_latest(existing_workspace)
-                except Exception as e:
-                    print(f"   ⚠️  Could not pull latest changes: {e}")
-                    print(f"   Continuing with local version...")
+                # A pull can advance HEAD or overwrite just-restored ignored weights.
+                if not continue_recover:
+                    try:
+                        self.github_manager.pull_latest(existing_workspace)
+                    except Exception as e:
+                        print(f"   ⚠️  Could not pull latest changes: {e}")
+                        print(f"   Continuing with local version...")
 
                 work_dir = existing_workspace
                 is_resuming = (work_dir / ".neurico" / "pipeline_state.json").exists()
@@ -1324,6 +1325,7 @@ class ResearchRunner:
                 print(f"\n❌ Continue AutoResearch error: {e}")
                 success = False
             finally:
+                # Legacy validation can fail after recovery cleared the attempt marker.
                 github_publication = self._finalize_research(
                     idea_id,
                     work_dir,
@@ -1333,7 +1335,7 @@ class ResearchRunner:
                     success,
                     push_existing=hitl_work_dir is not None,
                     autoresearch=True,
-                    publish_github=not hitl_stop_requested,
+                    publish_github=not hitl_stop_requested and (bool(hitl) or success),
                 )
 
             result = self._research_result(work_dir, github_url, success)
