@@ -415,7 +415,8 @@ def manager_task_copy(work_dir: Path, idea_spec: Dict[str, Any]) -> Dict[str, An
 
 def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
                           base_dir: Path = None, *, preserve_existing: bool = False,
-                          write_workspace_contract: bool = True) -> int:
+                          write_workspace_contract: bool = True,
+                          recovered_checkpoint: bool = False) -> int:
     """
     Copy declared local resources into the workspace and rewrite their paths.
 
@@ -444,6 +445,7 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
             resume; never refresh or supply missing files in that case.
         write_workspace_contract: Whether to refresh the workspace idea copy;
             false preserves the exact contract of a pending reviewed request.
+        recovered_checkpoint: Keep recovered functions and skip unrelated Git edits.
 
     Returns:
         Number of resources actually copied this pass (0 if none needed)
@@ -483,8 +485,10 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
             # recorded sha256 is computed from the bytes actually staged.
             if preserve_existing and not dst.exists():
                 raise FileNotFoundError(f"Reviewed local resource is missing: {dst}")
-            refresh_function = (not preserve_existing and kind == 'functions' and not already_staged
-                                and dst.exists() and src_available)
+            refresh_function = (
+                not preserve_existing and not recovered_checkpoint and kind == 'functions'
+                and not already_staged and dst.exists() and src_available
+            )
 
             if dst.exists() and not refresh_function:
                 # Idempotent re-stage: keep the existing staged copy. For
@@ -529,7 +533,8 @@ def stage_local_resources(work_dir: Path, idea_spec: Dict[str, Any],
     if processed:
         # Keep staged data out of the research repo (it may be private and
         # large); staged functions stay tracked so eval.py can rely on them.
-        _ignore_staged_datasets(work_dir)
+        if not recovered_checkpoint or resources.get("datasets"):
+            _ignore_staged_datasets(work_dir)
 
         # Keep the workspace copy of the idea in sync with rewritten paths.
         # Written even when GitHub setup did not create it: the staged idea

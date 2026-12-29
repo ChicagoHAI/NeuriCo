@@ -35,12 +35,21 @@ even when Git reports a clean workspace. An unfinished attempt can change
 ignored model weights without changing Git status. While an attempt is
 unfinished, standalone ordinary research, comment mode, and fresh
 `--autoresearch` runs are blocked in that workspace.
-Use `--continue-autoresearch --continue-recover` to resume. The command restores the
-saved Git checkpoint when needed. Each attempt records which backup to use
+Use `--continue-autoresearch --continue-recover` to resume. The runner cancels
+stale Slurm jobs and recovers the saved checkpoint before pulling from GitHub,
+creating directories, or staging resources. Recovery reuses the restored
+functions and leaves the scored workspace contract intact.
+The runner checks the workspace again before starting the next experiment.
+
+Each attempt records which backup to use
 in `.neurico/autoresearch_current_attempt.json`. Clearing training logs leaves
 this recovery state intact. Older runs can still recover using the marker in
-`logs/experiment-autoresearch/.current_attempt`.
-If its outcome was already saved before the interruption, recovery keeps
+`logs/experiment-autoresearch/.current_attempt`. Only this older location
+accepts a plain-text attempt ID. If the marker in `.neurico/` is empty or
+invalid, recovery stops and preserves the backup. Restore a valid copy of the
+marker before retrying. `--acknowledge-legacy-outputs` cannot bypass this check.
+
+If the attempt outcome was already saved before the interruption, recovery keeps
 that result and finalizes the acceptance in experiment history. Otherwise it
 restores the saved best, including ignored outputs, and marks any pending
 acceptance as interrupted. Recovery also reactivates tips cleared or pruned

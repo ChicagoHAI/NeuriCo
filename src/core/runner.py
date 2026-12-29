@@ -772,6 +772,33 @@ class ResearchRunner:
         # Update status
         self.idea_manager.update_status(idea_id, "in_progress")
 
+        def check_workspace_before_setup(workspace: Path) -> Optional[Dict[str, Any]]:
+            """Resolve legacy interruptions before a pull or any workspace writes."""
+            if hitl:
+                return None
+            from core.autoresearch import (
+                recover_autoresearch_workspace, require_no_unfinished_attempt,
+            )
+
+            if not continue_autoresearch:
+                require_no_unfinished_attempt(workspace)
+                return None
+            try:
+                if continue_recover:
+                    recover_autoresearch_workspace(
+                        idea, workspace, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
+                    )
+                else:
+                    require_no_unfinished_attempt(workspace)
+            except Exception as exc:
+                # No setup, agent, or publication should run on a failed recovery.
+                print(f"\n❌ Continue AutoResearch error: {exc}")
+                return {
+                    "success": False, "work_dir": workspace, "github_url": None,
+                    "autoresearch": None, "error": str(exc),
+                }
+            return None
+
         # Setup working directory. HITL launchers select the authoritative local
         # workspace before the run; GitHub is only an optional publication target.
         github_url = None
@@ -877,10 +904,9 @@ class ResearchRunner:
                 print(f"\n✅ Using existing workspace from submission")
                 print(f"   Local: {existing_workspace}")
 
-                if not hitl and not continue_autoresearch:
-                    from core.autoresearch import require_no_unfinished_attempt
-
-                    require_no_unfinished_attempt(existing_workspace)
+                failure = check_workspace_before_setup(existing_workspace)
+                if failure is not None:
+                    return failure
 
                 # Pull latest changes (in case user added resources)
                 try:
@@ -983,10 +1009,9 @@ class ResearchRunner:
                 not force_fresh and existing_workspace and Path(existing_workspace).exists()
             )
             work_dir = Path(existing_workspace) if reuse_workspace else self.runs_dir / idea_id
-            if not hitl and not continue_autoresearch:
-                from core.autoresearch import require_no_unfinished_attempt
-
-                require_no_unfinished_attempt(work_dir)
+            failure = check_workspace_before_setup(work_dir)
+            if failure is not None:
+                return failure
 
             if reuse_workspace:
                 is_resuming = (work_dir / ".neurico" / "pipeline_state.json").exists()
@@ -1093,7 +1118,9 @@ class ResearchRunner:
                 # Only create notebooks/ when using scribe
                 if use_scribe:
                     (work_dir / "notebooks").mkdir(parents=True, exist_ok=True)
-                self._copy_workspace_resources(work_dir, compute_backend=compute_backend)
+                self._copy_workspace_resources(
+                    work_dir, compute_backend=compute_backend, update_gitignore=not continue_recover,
+                )
 
             # Stage user-declared local resources (datasets, functions) into the
             # workspace and rewrite their paths workspace-relative, so no agent
@@ -1113,6 +1140,11 @@ class ResearchRunner:
                     idea,
                     preserve_existing=True,
                     write_workspace_contract=not (hitl and not hitl_research),
+                )
+            elif continue_recover:
+                # Use the recovered inputs without changing the scored checkpoint.
+                stage_local_resources(
+                    work_dir, idea, write_workspace_contract=False, recovered_checkpoint=True,
                 )
             else:
                 # Keep post-run publication metadata out of the scored idea.yaml
@@ -1272,8 +1304,6 @@ class ResearchRunner:
                         autoresearch_history_dir=autoresearch_history_dir,
                         proposer_timeout=proposer_timeout,
                         comment_timeout=timeout,
-                        continue_recover=continue_recover,
-                        acknowledge_legacy_outputs=acknowledge_legacy_outputs,
                     )
                 success = pipeline_result.get("success", False)
 
@@ -2004,7 +2034,9 @@ https://github.com/ChicagoHAI/neurico
         if scrubbed:
             print(f"   Removed stored credentials from Git remote(s): {', '.join(scrubbed)}")
 
-    def _copy_workspace_resources(self, work_dir: Path, compute_backend: str = "local"):
+    def _copy_workspace_resources(
+        self, work_dir: Path, compute_backend: str = "local", *, update_gitignore: bool = True
+    ):
         """
         Copy helper scripts and resources to workspace.
 
@@ -2066,7 +2098,8 @@ https://github.com/ChicagoHAI/neurico
                     )
 
         # Add/merge .gitignore for research workspace
-        self._setup_workspace_gitignore(work_dir)
+        if update_gitignore:
+            self._setup_workspace_gitignore(work_dir)
 
     def _setup_workspace_gitignore(self, work_dir: Path):
         """

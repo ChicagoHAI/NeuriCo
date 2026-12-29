@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -126,16 +127,39 @@ def clear_current_attempt_marker(work_dir: Path) -> None:
 
 
 def read_current_attempt_details(work_dir: Path) -> dict:
-    """Legacy text markers predate backups. New markers identify a specific attempt."""
-    raw = read_attempt_marker_file(current_attempt_marker_path(work_dir))
-    if not raw:
+    """Only the original logs location can contain a plain-text attempt ID."""
+    path = current_attempt_marker_path(work_dir)
+    if not path.exists() and not path.is_symlink():
         return {}
-    if not raw.startswith("{"):
-        return {"attempt_id": raw}
-    record = json.loads(raw)
+    invalid = ValueError(
+        f"Invalid AutoResearch attempt marker at {path}. "
+        "Restore the marker from a valid copy before retrying recovery."
+    )
+    if path.is_symlink() or not path.is_file():
+        raise invalid
+    try:
+        raw = read_attempt_marker_file(path)
+        if path == Path(work_dir) / LEGACY_ATTEMPT_PATH and raw and not raw.startswith("{"):
+            return {"attempt_id": raw}
+        record = json.loads(raw)
+    except ValueError as exc:
+        raise invalid from exc
+    if not isinstance(record, dict):
+        raise invalid
     for key in ("attempt_id", "transaction", "rollback_snapshot"):
-        if not isinstance(record.get(key), str) or not record[key]:
-            raise ValueError("Invalid AutoResearch attempt marker")
+        if not isinstance(record.get(key), str) or not record[key].strip():
+            raise invalid
+    if not re.fullmatch(r"[0-9a-f]{32}", record["transaction"]):
+        raise invalid
+    snapshot_pattern = r"[0-9a-f]{40}(?:[0-9a-f]{24})?(?:\.[0-9a-f]{32})?"
+    if not re.fullmatch(snapshot_pattern, record["rollback_snapshot"]):
+        raise invalid
+    for key in ("protected_untracked", "ignored_before_reset"):
+        paths = record.get(key, [])
+        if not isinstance(paths, list) or not all(isinstance(item, str) for item in paths):
+            raise invalid
+    if "workspace_history" in record and not isinstance(record["workspace_history"], str):
+        raise invalid
     return record
 
 

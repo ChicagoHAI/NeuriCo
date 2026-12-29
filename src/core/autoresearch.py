@@ -1405,6 +1405,18 @@ def construct_bootstrap_initial_node(
             )
 
 
+def recover_autoresearch_workspace(
+    idea: Dict[str, Any], work_dir: Path, *, acknowledge_legacy_outputs: bool = False
+) -> str:
+    """Stop stale writers before restoring the saved legacy checkpoint."""
+    from core.dsi_slurm_remote import cancel_stale_dsi_slurm_jobs
+
+    cancel_stale_dsi_slurm_jobs(idea, work_dir)
+    return validate_continue_autoresearch_workspace(
+        work_dir, auto_restore=True, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
+    )
+
+
 def continue_from_current_best(
     *,
     idea: Dict[str, Any],
@@ -1429,17 +1441,11 @@ def continue_from_current_best(
     print()
 
     if continue_recover:
-        # An interrupted attempt (e.g. NeuriCo killed at a Slurm wall clock)
-        # may have left cluster jobs running that would otherwise keep writing
-        # into the workspace while the next attempt starts.
-        from core.dsi_slurm_remote import cancel_stale_dsi_slurm_jobs
-
-        cancel_stale_dsi_slurm_jobs(idea, work_dir)
-
-    current_sha = validate_continue_autoresearch_workspace(
-        work_dir, auto_restore=continue_recover,
-        acknowledge_legacy_outputs=acknowledge_legacy_outputs,
-    )
+        current_sha = recover_autoresearch_workspace(
+            idea, work_dir, acknowledge_legacy_outputs=acknowledge_legacy_outputs,
+        )
+    else:
+        current_sha = validate_continue_autoresearch_workspace(work_dir)
     state = read_autoresearch_state(work_dir)
     lineage_source_sha = autoresearch_state_lineage_source_sha(state) or current_sha
     previous_last_iteration = autoresearch_state_last_iteration(state)

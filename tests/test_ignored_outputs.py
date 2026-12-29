@@ -1470,3 +1470,120 @@ def test_backup_retry_starts_with_first_proposal_and_empty_history(tmp_path, mon
     assert controller.history.list_attempts(parent) == []
     assert controller.run(1).success
     assert seen == [("attempt_1", [])]
+
+
+@pytest.mark.parametrize("github", [False, True])
+@pytest.mark.parametrize("mode", ["recover", "refuse", "cancel_failed"])
+def test_legacy_runner_checks_attempt_before_workspace_setup(tmp_path, monkeypatch, github, mode):
+    from unittest.mock import Mock
+    from core import autoresearch as ar
+    from core.runner import ResearchRunner
+    from core.whiteboard import read_current_attempt_details
+
+    work, checkpoints, _ = _scored_workspace(tmp_path, monkeypatch)
+    staged = work / "code/local/metric.py"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("accepted")
+    source = tmp_path / "metric.py"
+    parent = checkpoints.create_checkpoint("scored function").sha
+    controller = _scores_controller(work, checkpoints, [])
+    ar.write_autoresearch_state(
+        work_dir=work, history_root=controller.history.history_root,
+        current_best_sha=parent, lineage_source_sha=parent, last_iteration=0,
+    )
+
+    def interrupt(_, workspace):
+        (workspace / WEIGHTS).write_text("candidate")
+        if mode == "refuse":
+            source.write_text("host update")
+        else:
+            staged.unlink()
+            (workspace / "artifacts").write_text("candidate file")
+            checkpoints.create_checkpoint("interrupted candidate")
+        raise KeyboardInterrupt
+
+    controller.comment_mode = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+
+    events = []
+
+    def cancel(idea, workspace):
+        events.append(("cancel", (workspace / WEIGHTS).read_text()))
+        if mode == "cancel_failed":
+            raise RuntimeError("job still active")
+
+    def pull(workspace):
+        events.append(("pull", (workspace / WEIGHTS).read_text()))
+
+    monkeypatch.setattr("core.dsi_slurm_remote.cancel_stale_dsi_slurm_jobs", cancel)
+    runner = ResearchRunner.__new__(ResearchRunner)
+    runner.idea_manager = Mock()
+    runner.idea_manager.get_idea.return_value = {"idea": {
+        "metadata": {"local_workspace": str(work)},
+        "local_resources": {"functions": [{"path": str(source)}]},
+    }}
+    runner.project_root = Path(__file__).resolve().parents[1]
+    runner.runs_dir = tmp_path
+    runner.use_github = github
+    runner.github_manager = Mock()
+    runner.github_manager.get_workspace_path.return_value = work
+    runner.github_manager.pull_latest.side_effect = pull
+    runner._publish_hf_dataset = Mock(return_value=None)
+    result = runner.run_research(
+        "demo", continue_autoresearch=True, continue_recover=mode != "refuse",
+        autoresearch_iterations=0, paper_style="test", write_paper=False,
+    )
+    if mode == "recover":
+        assert result["success"]
+        assert events == [("cancel", "candidate")] + ([("pull", "0.8")] if github else [])
+        assert (work / "artifacts").is_dir()
+        assert staged.read_text() == "accepted"
+        assert (work / WEIGHTS).read_text() == "0.8"
+        assert not read_current_attempt_details(work)
+        assert ar.validate_continue_autoresearch_workspace(work) == parent
+    else:
+        assert not result["success"]
+        if mode == "refuse":
+            assert "--continue-recover" in result["error"]
+            assert staged.read_text() == "accepted"
+            assert events == []
+        else:
+            assert "job still active" in result["error"]
+            assert events == [("cancel", "candidate")]
+        assert read_current_attempt_details(work)
+        assert (work / WEIGHTS).read_text() == "candidate"
+        runner.github_manager.pull_latest.assert_not_called()
+        runner.github_manager.commit_and_push.assert_not_called()
+        runner._publish_hf_dataset.assert_not_called()
+
+
+@pytest.mark.parametrize("damage", ["", "attempt_1", "null", "[]", "{", "{}", "invalid_id"])
+def test_modern_marker_corruption_never_uses_legacy_recovery(tmp_path, monkeypatch, damage):
+    from core.autoresearch import validate_continue_autoresearch_workspace as resume
+    from core.whiteboard import ATTEMPT_STATE_PATH
+
+    work, checkpoints, parent = _scored_workspace(tmp_path, monkeypatch)
+    controller = _scores_controller(work, checkpoints, [0.4])
+
+    def interrupt(_):
+        raise KeyboardInterrupt
+
+    controller.scorer = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        controller.run(1)
+    marker = work / ATTEMPT_STATE_PATH
+    original = marker.read_text()
+    backup = snapshot_root(work) / json.loads(original)["rollback_snapshot"] / "files" / WEIGHTS
+    if damage == "invalid_id":
+        damage = json.dumps({**json.loads(original), "transaction": "invalid"})
+    marker.write_text(damage)
+    for acknowledge in (False, True):
+        with pytest.raises(ValueError, match="Invalid AutoResearch attempt marker"):
+            resume(work, True, acknowledge_legacy_outputs=acknowledge)
+        assert marker.read_text() == damage
+        assert backup.read_text() == "0.8"
+        assert (work / WEIGHTS).read_text() == "0.4"
+    marker.write_text(original)
+    assert resume(work, True) == parent
+    assert (work / WEIGHTS).read_text() == "0.8"
