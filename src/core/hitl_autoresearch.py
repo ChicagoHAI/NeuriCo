@@ -8643,6 +8643,7 @@ def run_hitl_autoresearch_loop(
     from agents.planning_discussion import run_planning_discussion_task
     from agents.proposal_assessment import run_proposal_reviewer, run_proposal_verifier
     from agents.comment_handler import build_comment_handler_launch
+    from core.agent_cli import managed_experiment_prompt
     from core.agent_runner import run_prebuilt_cli_agent
     from core.scorer import run_scorer
 
@@ -8746,7 +8747,9 @@ def run_hitl_autoresearch_loop(
                 templates_dir=templates_dir,
                 full_permissions=full_permissions,
                 dsi_remote_info=dsi_remote_info,
-                prompt_override=prompt_override,
+                prompt_override=managed_experiment_prompt(
+                    prompt_override, provider=provider, full_permissions=full_permissions
+                ),
                 prompt_override_only=True,
                 logs_dir=Path(logs_dir),
                 log_prefix=log_prefix,

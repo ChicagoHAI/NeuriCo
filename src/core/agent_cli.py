@@ -149,6 +149,18 @@ def encode_agent_prompt(provider: Optional[str], prompt: str) -> str:
     return json.dumps(message, ensure_ascii=False) + "\n"
 
 
+class AgyPermissionDeniedError(ValueError):
+    """Raised when headless agy terminates with empty SUCCESS after auto-denying a tool."""
+
+
+_AGY_HEADLESS_PERMISSION_DENIAL_RE = re.compile(
+    r"^agy:\s+no output produced\s+(?:—|--|-)\s+"
+    r"a tool required the\s+\"([A-Za-z0-9_.:/-]+)\"\s+permission\s+"
+    r"that headless mode cannot prompt for,\s+so it was auto-denied(?:\.(?:\s+.*)?|$)",
+    re.IGNORECASE,
+)
+
+
 class AgyTurn:
     """Parse one headless turn incrementally, retaining only the terminal event."""
 
@@ -156,13 +168,19 @@ class AgyTurn:
         self.count = 0
         self.result = None
         self.permission_denied = False
+        self.terminal_permission_denial: Optional[str] = None
 
     def feed(self, line: str) -> None:
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
-            # Worker logs may also contain stderr messages.
-            if "permission denied" in line.lower() or "requires approval" in line.lower():
+            # Worker logs may also contain stderr diagnostics from the agy CLI.
+            stripped = line.strip()
+            match = _AGY_HEADLESS_PERMISSION_DENIAL_RE.match(stripped)
+            if match:
+                self.permission_denied = True
+                self.terminal_permission_denial = match.group(1)
+            elif "permission denied" in stripped.lower() or "requires approval" in stripped.lower():
                 self.permission_denied = True
             return
         if not isinstance(event, dict):
@@ -179,8 +197,17 @@ class AgyTurn:
         if self.result.get("status") != "SUCCESS":
             raise ValueError("agy result status was missing or unsuccessful")
         text = self.result.get("response", "")
-        if not isinstance(text, str) or (require_text and not text.strip()):
+        if not isinstance(text, str):
             raise ValueError("agy result event has an invalid or empty response")
+        if not text.strip():
+            if self.terminal_permission_denial is not None:
+                raise AgyPermissionDeniedError(
+                    "agy headless turn produced no output: a tool required the "
+                    f'"{self.terminal_permission_denial}" permission that headless '
+                    "mode cannot prompt for, so it was auto-denied"
+                )
+            if require_text:
+                raise ValueError("agy result event has an invalid or empty response")
         return text
 
 
@@ -196,3 +223,16 @@ def append_prompt_block(prompt: str, block: str) -> str:
     if not block.strip():
         return prompt
     return f"{prompt.rstrip()}\n\n{block.strip()}\n"
+
+
+def managed_experiment_prompt(prompt: str, *, provider: str, full_permissions: bool) -> str:
+    """Add launch-time guidance without changing the stored continuation."""
+    if provider != "agy" or full_permissions or not prompt.strip():
+        return prompt
+    return append_prompt_block(
+        prompt,
+        "Headless agy cannot request interactive approval. Leave Git writes "
+        "to NeuriCo. Do not run `git add`, `git commit`, or `git push`. "
+        "When the current phase permits edits, save progress directly in "
+        "the files it authorizes.",
+    )

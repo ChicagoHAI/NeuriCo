@@ -123,6 +123,45 @@ def test_experiment_runner_preserves_provider_failure_for_runtime_prompt(tmp_pat
     assert result["return_code"] == 10
 
 
+@pytest.mark.parametrize("full_permissions", [False, True])
+def test_managed_agy_experiment_launches_preserve_resume_instructions(
+    tmp_path, monkeypatch, full_permissions
+):
+    from core.hitl_autoresearch import HitlAutoResearchController, run_hitl_autoresearch_loop
+
+    resume = _load_hitl_template("worker_resume_pending_request.txt").strip()
+    prompts = []
+
+    def capture(**kwargs):
+        prompts.append(kwargs["prompt"].strip())
+        return _launch_result(failed=False, return_code=0)
+
+    monkeypatch.setattr(agent_runner, "run_prebuilt_cli_agent", capture)
+    orchestrator = pipeline.ResearchPipelineOrchestrator(tmp_path, managed_initial_run=True)
+    orchestrator._run_experiment_runner(
+        {}, provider="agy", timeout=None, full_permissions=full_permissions,
+        runtime_prompt=resume, track_pipeline_state=False,
+    )
+
+    def launch_candidate(self, iterations):
+        return self.hitl_comment_mode({}, tmp_path, resume, "candidate", logs_dir=tmp_path)
+
+    monkeypatch.setattr(HitlAutoResearchController, "run", launch_candidate)
+    run_hitl_autoresearch_loop(
+        {}, "study", tmp_path, tmp_path / "history", iterations=1, provider="agy",
+        full_permissions=full_permissions, hitl_manager=object(), hitl_channel=object(),
+    )
+
+    assert len(prompts) == 2
+    assert prompts[0] == prompts[1]
+    if full_permissions:
+        assert prompts[0] == resume
+    else:
+        assert prompts[0].startswith(resume)
+        assert prompts[0].count("Leave Git writes to NeuriCo") == 1
+        assert "When the current phase permits edits" in prompts[0]
+
+
 def test_benchmark_runner_does_not_require_research_report(tmp_path, monkeypatch):
     completed = _launch_result(failed=False, return_code=0)
     monkeypatch.setattr(pipeline, "build_agent_command", lambda *args, **kwargs: "worker")

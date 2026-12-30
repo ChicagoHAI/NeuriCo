@@ -53,6 +53,7 @@ from core.agent_cli import (
     PROVIDER_WORKSPACE_ROOTS,
     build_agent_command,
     build_agent_environment,
+    managed_experiment_prompt,
 )
 from core.scorer import run_scorer
 from core.native_slurm import check_scoring_interruption, service_for
@@ -2332,10 +2333,13 @@ class ResearchPipelineOrchestrator:
                     idea_spec=idea.get("idea", {}),
                     provider=provider,
                     scoring_enabled=scoring_enabled,
+                    full_permissions=full_permissions,
                 )
             else:
                 prompt = runtime_prompt
-                session_instructions = runtime_prompt
+                session_instructions = managed_experiment_prompt(
+                    runtime_prompt, provider=provider, full_permissions=full_permissions
+                )
 
             # Save prompt
             if log_prefix == "execution":
@@ -2418,7 +2422,10 @@ class ResearchPipelineOrchestrator:
                 print("✅ Experiment execution completed successfully!")
                 success = True
             else:
-                print(f"⚠️  Experiment execution finished with return code: {return_code}")
+                if run_result.get("error"):
+                    print(f"⚠️  Experiment execution failed: {run_result['error']}")
+                else:
+                    print(f"⚠️  Experiment execution finished with return code: {return_code}")
                 success = False
 
             result = {
@@ -2431,6 +2438,10 @@ class ResearchPipelineOrchestrator:
                     run_result.get("background_processes_terminated")
                 ),
             }
+            if run_result.get("error"):
+                result["error"] = run_result["error"]
+            if run_result.get("permission_denied"):
+                result["permission_denied"] = True
             if runtime_prompt is not None:
                 result["provider_process_failed"] = bool(
                     run_result.get("provider_process_failed")

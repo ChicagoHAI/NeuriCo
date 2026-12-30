@@ -843,7 +843,8 @@ it fits.
                                        phase_name: str = "experiment_runner",
                                        focused_autoresearch: bool = False,
                                        focused_managed_ordinary: bool = False,
-                                       benchmark_mode: bool = False) -> str:
+                                       benchmark_mode: bool = False,
+                                       full_permissions: bool = True) -> str:
         """
         Generate session instructions from template.
 
@@ -890,6 +891,11 @@ and the general workflow, ALWAYS follow the user's instructions.
         # from the rendered prompt, so it cannot be lost to regex extraction
         priority_section += self._generate_local_resource_contract(
             idea_spec or {}, scoring_enabled=scoring_enabled)
+        priority_section += self._generate_agy_normal_permissions_checkpoint_guidance(
+            provider=provider,
+            full_permissions=full_permissions,
+            benchmark_mode=benchmark_mode,
+        )
 
         # Code workflow instructions depend on whether we're using notebooks or scripts
         if use_scribe:
@@ -946,6 +952,36 @@ and the general workflow, ALWAYS follow the user's instructions.
         if 'RESEARCH STATE CONTRACT' not in rendered:
             rendered = state_contract + "\n" + rendered
         return rendered
+
+    @staticmethod
+    def _generate_agy_normal_permissions_checkpoint_guidance(
+        *,
+        provider: str,
+        full_permissions: bool,
+        benchmark_mode: bool = False,
+    ) -> str:
+        """Preventive file-based checkpoint guidance for headless agy normal permissions."""
+        if provider != "agy" or full_permissions:
+            return ""
+        final_target = (
+            "required task deliverables on disk"
+            if benchmark_mode
+            else "final deliverables including `REPORT.md` on disk"
+        )
+        return f"""
+HEADLESS CHECKPOINTING (NORMAL PERMISSIONS)
+────────────────────────────────────────────────────────────────────────────────
+This session runs headless `agy` without full command-approval bypass. Commands
+requiring interactive approval are auto-denied and can abort the turn.
+
+- Do NOT run `git add`, `git commit`, or other Git write/checkpoint commands.
+  NeuriCo handles repository commits after the session completes.
+- Save durable file-based checkpoints inside the workspace instead: persist
+  intermediate configs, metrics, and artifacts under `results/`, record phase
+  milestones in `planning.md` and your `STATE.md` notes block, and write the
+  {final_target}.
+
+"""
 
     def _generate_local_resource_contract(self, idea_spec: Dict[str, Any],
                                           scoring_enabled: bool = False) -> str:
