@@ -469,7 +469,7 @@ def run_prebuilt_cli_agent(
             try:
                 agy_turn.response()
             except AgyPermissionDeniedError as exc:
-                permission_denial_error = str(exc)
+                permission_denial_error = sanitize_text(str(exc))
                 write_agent_console(permission_denial_error)
             except ValueError as exc:
                 protocol_error = str(exc)
