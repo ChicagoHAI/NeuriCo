@@ -30,6 +30,35 @@ def test_managed_experiment_guidance_preserves_unaffected_prompts():
     assert managed_experiment_prompt("  ", provider="agy", full_permissions=False) == "  "
 
 
+@pytest.mark.parametrize("provider,full_permissions", [
+    ("agy", False), ("agy", True), ("claude", False), ("codex", False),
+])
+def test_legacy_candidate_checkpoint_guidance(tmp_path, monkeypatch, provider, full_permissions):
+    from agents import comment_handler
+    from core.autoresearch import AutoResearchController, run_autoresearch_loop
+
+    prompts = []
+
+    def capture(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return {"success": True, "return_code": 0, "timed_out": False}
+
+    monkeypatch.setattr(comment_handler, "run_prebuilt_cli_agent", capture)
+    idea = {"idea": {"title": "Study", "comments": "Improve the model."}}
+    options = {"provider": provider, "full_permissions": full_permissions}
+    comment_handler.run_comment_handler(idea, tmp_path, **options)
+
+    def run_candidate(self, iterations):
+        return self.comment_mode(idea, tmp_path)
+
+    monkeypatch.setattr(AutoResearchController, "run", run_candidate)
+    run_autoresearch_loop(idea, "study", tmp_path, tmp_path / "history", 1, **options)
+    standalone, candidate = prompts
+    assert "Leave Git writes" not in standalone
+    assert candidate == managed_experiment_prompt(standalone, **options)
+    assert candidate.count("Leave Git writes") == int(provider == "agy" and not full_permissions)
+
+
 def test_agy_command_reads_stream_json_from_stdin(monkeypatch):
     monkeypatch.delenv("NEURICO_AGENT_MODEL", raising=False)
     argv = shlex.split(build_agent_command("agy", full_permissions=True))

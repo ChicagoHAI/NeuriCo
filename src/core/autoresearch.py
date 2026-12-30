@@ -2109,6 +2109,7 @@ def run_autoresearch_loop(
             templates_dir=templates_dir,
             timeout=comment_timeout,
             full_permissions=full_permissions,
+            legacy_candidate=True,
         )
 
     def scorer(score_work_dir: Path) -> Dict[str, Any]:

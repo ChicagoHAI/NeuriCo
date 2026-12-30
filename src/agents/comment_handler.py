@@ -27,6 +27,7 @@ from core.agent_cli import (
     append_prompt_block,
     build_agent_command,
     build_agent_environment,
+    managed_experiment_prompt,
 )
 
 
@@ -160,7 +161,9 @@ def run_comment_handler(
     provider: str = "claude",
     templates_dir: Optional[Path] = None,
     timeout: int = 1800,  # 30 minutes default
-    full_permissions: bool = True
+    full_permissions: bool = True,
+    *,
+    legacy_candidate: bool = False,
 ) -> Dict[str, Any]:
     """
     Launch comment handler agent to make targeted improvements.
@@ -172,6 +175,7 @@ def run_comment_handler(
         templates_dir: Path to templates directory (auto-detected if None)
         timeout: Maximum execution time in seconds (default: 30 min)
         full_permissions: Allow full permissions to CLI agents (default: True)
+        legacy_candidate: Apply experiment guidance for a legacy AutoResearch iteration.
 
     Returns:
         Dictionary with:
@@ -227,6 +231,7 @@ def run_comment_handler(
             timeout=timeout,
             full_permissions=full_permissions,
             dsi_remote_info=dsi_remote_info,
+            legacy_candidate=legacy_candidate,
         )
 
 
@@ -238,6 +243,7 @@ def _run_comment_handler_with_remote_workspace(
     timeout: int,
     full_permissions: bool,
     dsi_remote_info: Optional[Dict[str, str]],
+    legacy_candidate: bool = False,
 ) -> Dict[str, Any]:
     launch = build_comment_handler_launch(
         idea=idea,
@@ -246,6 +252,7 @@ def _run_comment_handler_with_remote_workspace(
         templates_dir=templates_dir,
         full_permissions=full_permissions,
         dsi_remote_info=dsi_remote_info,
+        legacy_candidate=legacy_candidate,
     )
 
     print(f"   Prompt saved to: {launch['prompt_file']}")
@@ -321,6 +328,7 @@ def build_comment_handler_launch(
     dsi_remote_info: Optional[Dict[str, str]],
     prompt_override: str = "",
     prompt_override_only: bool = False,
+    legacy_candidate: bool = False,
     logs_dir: Optional[Path] = None,
     log_prefix: str = "comment_handler",
     env_extra: Optional[Dict[str, str]] = None,
@@ -333,6 +341,10 @@ def build_comment_handler_launch(
         prompt = f"{prompt_override.strip()}\n"
     else:
         prompt = generate_comment_prompt(idea, work_dir, templates_dir, provider=provider)
+        if legacy_candidate:
+            prompt = managed_experiment_prompt(
+                prompt, provider=provider, full_permissions=full_permissions
+            )
     if prompt_override.strip() and not prompt_override_only:
         prompt = append_prompt_block(prompt, prompt_override)
 
