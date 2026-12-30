@@ -223,3 +223,16 @@ def append_prompt_block(prompt: str, block: str) -> str:
     if not block.strip():
         return prompt
     return f"{prompt.rstrip()}\n\n{block.strip()}\n"
+
+
+def managed_experiment_prompt(prompt: str, *, provider: str, full_permissions: bool) -> str:
+    """Add launch-time guidance without changing the stored continuation."""
+    if provider != "agy" or full_permissions or not prompt.strip():
+        return prompt
+    return append_prompt_block(
+        prompt,
+        "Headless agy cannot request interactive approval. Leave Git writes "
+        "to NeuriCo. Do not run `git add`, `git commit`, or `git push`. "
+        "When the current phase permits edits, save progress directly in "
+        "the files it authorizes.",
+    )

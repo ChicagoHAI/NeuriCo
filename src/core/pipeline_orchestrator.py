@@ -53,6 +53,7 @@ from core.agent_cli import (
     PROVIDER_WORKSPACE_ROOTS,
     build_agent_command,
     build_agent_environment,
+    managed_experiment_prompt,
 )
 from core.scorer import run_scorer
 from core.native_slurm import check_scoring_interruption, service_for
@@ -2336,7 +2337,9 @@ class ResearchPipelineOrchestrator:
                 )
             else:
                 prompt = runtime_prompt
-                session_instructions = runtime_prompt
+                session_instructions = managed_experiment_prompt(
+                    runtime_prompt, provider=provider, full_permissions=full_permissions
+                )
 
             # Save prompt
             if log_prefix == "execution":

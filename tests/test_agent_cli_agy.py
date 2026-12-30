@@ -14,8 +14,20 @@ from core.agent_cli import (  # noqa: E402
     build_agent_command,
     agy_final_response,
     encode_agent_prompt,
+    managed_experiment_prompt,
     provider_skill_root,
 )
+
+
+def test_managed_experiment_guidance_preserves_unaffected_prompts():
+    prompt = "  Continue the approved phase.\n\n"
+    for provider, full_permissions in [
+        ("agy", True), ("claude", False), ("codex", False),
+    ]:
+        assert managed_experiment_prompt(
+            prompt, provider=provider, full_permissions=full_permissions
+        ) == prompt
+    assert managed_experiment_prompt("  ", provider="agy", full_permissions=False) == "  "
 
 
 def test_agy_command_reads_stream_json_from_stdin(monkeypatch):
